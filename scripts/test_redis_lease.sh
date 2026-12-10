@@ -33,7 +33,10 @@ while [ "$index" -lt 16 ]; do
   "$work_dir/lease" compete >"$work_dir/out-$index" 2>"$work_dir/err-$index" &
   pids="$pids $!"; index=$((index+1))
 done
-"$work_dir/lease" coordinator
+if ! "$work_dir/lease" coordinator; then
+  cat "$work_dir"/err-* >&2
+  exit 1
+fi
 status=0
 for pid in $pids; do if ! wait "$pid"; then status=1; fi; done
 pids=
