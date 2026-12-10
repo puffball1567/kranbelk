@@ -217,6 +217,7 @@ func TestLiveFeedDemandRejectsPreviousViewingPeriod(t *testing.T) {
 
 func TestManagedSQLBatchStatusesFeed(t *testing.T) {
 	writer, source := batchDatabase(t)
+	execBatchSQL(t, writer, "PRAGMA journal_mode=WAL")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	execBatchSQL(t, writer, "INSERT INTO kranbelk_batch_checkpoints VALUES ('batch',1,1,0),('unrelated',1,1,0)")

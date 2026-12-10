@@ -69,6 +69,15 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
           cache: false
+      - name: Use workspace drive for Windows build inputs
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          build_dir="$(cygpath -u "$RUNNER_TEMP")/kranbelk-build"
+          mkdir -p "$build_dir/go-mod" "$build_dir/tmp"
+          go_modules="$(cygpath -w "$build_dir/go-mod")"
+          go_tmp="$(cygpath -w "$build_dir/tmp")"
+          printf 'GOMODCACHE=%s\nTEMP=%s\nTMP=%s\nTMPDIR=%s\n' "$go_modules" "$go_tmp" "$go_tmp" "$build_dir/tmp" >> "$GITHUB_ENV"
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
       - name: Test
