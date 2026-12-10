@@ -12,6 +12,7 @@ migrate_binary=$(CDPATH= cd -- "$(dirname -- "$migrate_binary")" && pwd)/$(basen
 
 cd "$project_dir"
 mkdir -p "$test_dir/bin" "$test_dir/checks"
+"$keika_command" deps lock
 "$keika_command" check cli/generator.km
 "$keika_command" check cmd/kranbelk/main.km
 "$keika_command" build -o "$test_dir/bin/kranbelk" cmd/kranbelk/main.km

@@ -14,17 +14,25 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$owned_dir/ca.key" -out "$own
 openssl req -newkey rsa:2048 -nodes -keyout "$owned_dir/server.key" -out "$owned_dir/server.csr" -subj '/CN=Kranbelk disposable Redis server' >>"$owned_dir/cert.log" 2>&1
 printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$owned_dir/server.ext"
 openssl x509 -req -in "$owned_dir/server.csr" -CA "$owned_dir/ca.crt" -CAkey "$owned_dir/ca.key" -CAcreateserial -out "$owned_dir/server.crt" -days 1 -extfile "$owned_dir/server.ext" >>"$owned_dir/cert.log" 2>&1
-run_case() {
-  label=$1; uri=$2; insecure=$3; ca=$4; cert_dir=$5; action=$6; expected=$7
+run_case() (
+  label=$1; uri=$2; insecure=$3; ca=$4; action=$5; expected=$6
+  if [ -n "$ca" ]; then
+    # Add the fixture CA while keeping the system certificates available to Go.
+    if [ -n "${SSL_CERT_FILE:-}" ]; then
+      cat "$SSL_CERT_FILE" "$ca" > "$owned_dir/combined-ca.pem"
+      ca="$owned_dir/combined-ca.pem"
+    fi
+    export SSL_CERT_FILE="$ca"
+  fi
   for suite in $suites; do
     script="$project_dir/scripts/test_redis_${suite}.sh"
     if [ "$suite" = scheduler ]; then script="$project_dir/scripts/test_scheduler_lease_cli.sh"; fi
-    if ! KRANBELK_REDIS_URL="$uri" KRANBELK_REDIS_ALLOW_INSECURE="$insecure" SSL_CERT_FILE="$ca" SSL_CERT_DIR="$cert_dir" KRANBELK_REDIS_EXPECT_ERROR="$expected" KRANBELK_RACE=1 GIN_MODE=release sh "$script" "$action" >"$owned_dir/$label-$suite.log" 2>&1; then
+    if ! KRANBELK_REDIS_URL="$uri" KRANBELK_REDIS_ALLOW_INSECURE="$insecure" KRANBELK_REDIS_EXPECT_ERROR="$expected" KRANBELK_RACE=1 GIN_MODE=release sh "$script" "$action" >"$owned_dir/$label-$suite.log" 2>&1; then
       cat "$owned_dir/$label-$suite.log" >&2; return 1
     fi
     cat "$owned_dir/$label-$suite.log"
   done
-}
+)
 for mode in $modes; do
   if [ "$mode" = plain ]; then
     name=$plain
@@ -52,11 +60,11 @@ for mode in $modes; do
   port=${mapping##*:}
   case "$port" in ''|*[!0-9]*) printf 'Redis fixture has no valid published port\n' >&2; exit 1 ;; esac
   if [ "$mode" = plain ]; then
-    run_case plain "redis://:fixture-server-password@127.0.0.1:$port/0" 1 "$owned_dir/ca.crt" "$owned_dir/no-ca" '' ''
+    run_case plain "redis://:fixture-server-password@127.0.0.1:$port/0" 1 '' '' ''
   else
-    run_case tls "rediss://:fixture-server-password@127.0.0.1:$port/0" 0 "$owned_dir/ca.crt" "$owned_dir/no-ca" '' ''
-    run_case untrusted "rediss://:fixture-server-password@127.0.0.1:$port/0" 0 /dev/null "$owned_dir/no-ca" refuse certificate
-    run_case hostname "rediss://:fixture-server-password@localhost:$port/0" 0 "$owned_dir/ca.crt" "$owned_dir/no-ca" refuse certificate
+    run_case tls "rediss://:fixture-server-password@127.0.0.1:$port/0" 0 "$owned_dir/ca.crt" '' ''
+    run_case untrusted "rediss://:fixture-server-password@127.0.0.1:$port/0" 0 '' refuse certificate
+    run_case hostname "rediss://:fixture-server-password@localhost:$port/0" 0 "$owned_dir/ca.crt" refuse certificate
   fi
   printf '%s Redis %s verification passed\n' "$mode" "$suites"
   docker stop "$name" >/dev/null

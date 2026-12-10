@@ -106,15 +106,15 @@ function main(): void {
 EOF
 touch database/migrations/000003_create_memberships.up.sql database/migrations/000003_create_memberships.down.sql
 "$cli_binary" migrate:compile --backend postgres
-rg "SET DEFAULT 'O''Brien'" database/migrations/000001_alter_users.up.sql >/dev/null
-rg 'VARCHAR\(191\) NOT NULL DEFAULT' database/migrations/000001_alter_users.up.sql >/dev/null
-rg 'DROP DEFAULT' database/migrations/000001_alter_users.down.sql >/dev/null
-rg 'CREATE INDEX "ix_users_name_priority" ON "users" \("name", "priority"\)' database/migrations/000001_alter_users.up.sql >/dev/null
-rg 'DROP INDEX "ix_users_name_priority"' database/migrations/000001_alter_users.down.sql >/dev/null
-rg 'CREATE INDEX "ix_events_processed_created" ON "events" \("processed", "created_at"\)' database/migrations/000002_create_events.up.sql >/dev/null
-rg 'CREATE UNIQUE INDEX "uq_events_message_team" ON "events" \("message", "team_id"\)' database/migrations/000002_create_events.up.sql >/dev/null
-rg 'PRIMARY KEY \("team_id", "user_id"\)' database/migrations/000003_create_memberships.up.sql >/dev/null
-if rg '^  "id" |^  "created_at" |^  "updated_at" ' database/migrations/000003_create_memberships.up.sql >/dev/null; then exit 1; fi
+grep -Eq "SET DEFAULT 'O''Brien'" database/migrations/000001_alter_users.up.sql
+grep -Eq 'VARCHAR\(191\) NOT NULL DEFAULT' database/migrations/000001_alter_users.up.sql
+grep -Eq 'DROP DEFAULT' database/migrations/000001_alter_users.down.sql
+grep -Eq 'CREATE INDEX "ix_users_name_priority" ON "users" \("name", "priority"\)' database/migrations/000001_alter_users.up.sql
+grep -Eq 'DROP INDEX "ix_users_name_priority"' database/migrations/000001_alter_users.down.sql
+grep -Eq 'CREATE INDEX "ix_events_processed_created" ON "events" \("processed", "created_at"\)' database/migrations/000002_create_events.up.sql
+grep -Eq 'CREATE UNIQUE INDEX "uq_events_message_team" ON "events" \("message", "team_id"\)' database/migrations/000002_create_events.up.sql
+grep -Eq 'PRIMARY KEY \("team_id", "user_id"\)' database/migrations/000003_create_memberships.up.sql
+if grep -Eq '^  "id" |^  "created_at" |^  "updated_at" ' database/migrations/000003_create_memberships.up.sql; then exit 1; fi
 "$cli_binary" migrate:compile --backend postgres --verify
 up_file=database/migrations/000001_alter_users.up.sql
 printf '%s\n' '-- drift' >> "$up_file"
@@ -126,7 +126,7 @@ case "$verify_output" in
   *'differs from its blueprint'*) ;;
   *) printf 'unexpected migration verification error: %s\n' "$verify_output" >&2; exit 1 ;;
 esac
-rg -- '-- drift' "$up_file" >/dev/null
+grep -Eq -- '-- drift' "$up_file"
 "$cli_binary" migrate:compile --backend postgres
 "$cli_binary" migrate:compile --backend postgres --verify
 down_file=database/migrations/000003_create_memberships.down.sql
@@ -138,14 +138,14 @@ fi
 mv "$down_file.hold" "$down_file"
 "$cli_binary" migrate:compile --backend mysql
 "$cli_binary" migrate:compile --backend mysql --verify
-rg "SET DEFAULT \('O''Brien'\)" database/migrations/000001_alter_users.up.sql >/dev/null
-rg 'SET DEFAULT \(CURRENT_TIMESTAMP\(6\)\)' database/migrations/000001_alter_users.up.sql >/dev/null
-rg 'CREATE UNIQUE INDEX `uq_users_name_active` ON `users` \(`name`, `active`\)' database/migrations/000001_alter_users.up.sql >/dev/null
-rg 'DROP INDEX `ix_users_name_priority` ON `users`' database/migrations/000001_alter_users.down.sql >/dev/null
-rg 'CREATE INDEX `ix_events_processed_created` ON `events` \(`processed`, `created_at`\)' database/migrations/000002_create_events.up.sql >/dev/null
-rg 'CREATE UNIQUE INDEX `uq_events_message_team` ON `events` \(`message`, `team_id`\)' database/migrations/000002_create_events.up.sql >/dev/null
-rg 'PRIMARY KEY \(`team_id`, `user_id`\)' database/migrations/000003_create_memberships.up.sql >/dev/null
-if rg '^  `id` |^  `created_at` |^  `updated_at` ' database/migrations/000003_create_memberships.up.sql >/dev/null; then exit 1; fi
+grep -Eq "SET DEFAULT \('O''Brien'\)" database/migrations/000001_alter_users.up.sql
+grep -Eq 'SET DEFAULT \(CURRENT_TIMESTAMP\(6\)\)' database/migrations/000001_alter_users.up.sql
+grep -Eq 'CREATE UNIQUE INDEX `uq_users_name_active` ON `users` \(`name`, `active`\)' database/migrations/000001_alter_users.up.sql
+grep -Eq 'DROP INDEX `ix_users_name_priority` ON `users`' database/migrations/000001_alter_users.down.sql
+grep -Eq 'CREATE INDEX `ix_events_processed_created` ON `events` \(`processed`, `created_at`\)' database/migrations/000002_create_events.up.sql
+grep -Eq 'CREATE UNIQUE INDEX `uq_events_message_team` ON `events` \(`message`, `team_id`\)' database/migrations/000002_create_events.up.sql
+grep -Eq 'PRIMARY KEY \(`team_id`, `user_id`\)' database/migrations/000003_create_memberships.up.sql
+if grep -Eq '^  `id` |^  `created_at` |^  `updated_at` ' database/migrations/000003_create_memberships.up.sql; then exit 1; fi
 cp "$project_dir/tests/fixtures/fake_migrate.sh" "$test_dir/migrate"
 chmod +x "$test_dir/migrate"
 printf '%s\n' 'invalid blueprint source' > database/migrations/000001_alter_users.km

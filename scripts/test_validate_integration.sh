@@ -26,8 +26,8 @@ fi
 
 cd "$test_dir/app"
 "$keika_command" deps remove github.com/puffball1567/kranbelk
-"$keika_command" deps add --offline --replace ../kranbelk-library github.com/puffball1567/kranbelk@v0.1.0
-"$keika_command" deps add --offline --replace ../validation-library github.com/puffball1567/km-validate@v0.3.0
+"$keika_command" deps add --replace ../kranbelk-library github.com/puffball1567/kranbelk@v0.1.0
+"$keika_command" deps add --replace ../validation-library github.com/puffball1567/km-validate@v0.3.0
 cp "$project_dir/tests/fixtures/validation_v02.km" tests/validation_v02.km
 cp "$project_dir/tests/fixtures/validated_request.km" tests/validated_request.km
 "$keika_command" check tests/validation_v02.km

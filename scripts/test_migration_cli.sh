@@ -40,9 +40,9 @@ test ! -f orm-models/orphan.go
 "$test_dir/kranbelk" make model Team --orm gorm --backend "$migration_backend" --table kranbelk_generated_teams --migration --fields 'name:string:required' --has-many 'Users:User:TeamID'
 "$test_dir/kranbelk" make model User --orm gorm --backend "$migration_backend" --table kranbelk_generated_users --migration --fields 'name:string:required,email:string:unique,active:bool' --belongs-to Team --references 'Team:kranbelk_generated_teams'
 set -- database/migrations/*_create_kranbelk_generated_users.up.sql
-rg 'FOREIGN KEY' "$1" >/dev/null
-rg 'CREATE UNIQUE INDEX' "$1" >/dev/null
-rg 'TableName\(\)' orm-models/user.go >/dev/null
+grep -Eq 'FOREIGN KEY' "$1"
+grep -Eq 'CREATE UNIQUE INDEX' "$1"
+grep -Eq 'TableName\(\)' orm-models/user.go
 "$test_dir/kranbelk" make migration create_events --backend "$migration_backend" --table kranbelk_events --blueprint
 set -- database/migrations/*_create_events.km
 test -f "$1"
@@ -75,10 +75,10 @@ function main(): void {
 EOF
 "$test_dir/kranbelk" migrate:compile --backend "$migration_backend"
 up_file=${1%.km}.up.sql
-rg 'message' "$up_file" >/dev/null
-rg 'FOREIGN KEY' "$up_file" >/dev/null
-rg 'CREATE INDEX .*ix_kranbelk_events_processed_created' "$up_file" >/dev/null
-rg 'CREATE UNIQUE INDEX .*uq_kranbelk_events_message_team' "$up_file" >/dev/null
+grep -Eq 'message' "$up_file"
+grep -Eq 'FOREIGN KEY' "$up_file"
+grep -Eq 'CREATE INDEX .*ix_kranbelk_events_processed_created' "$up_file"
+grep -Eq 'CREATE UNIQUE INDEX .*uq_kranbelk_events_message_team' "$up_file"
 
 "$test_dir/kranbelk" make migration change_events --backend "$migration_backend" --table kranbelk_events --blueprint --alter
 set -- database/migrations/*_change_events.km
@@ -127,17 +127,17 @@ function main(): void {
 EOF
 "$test_dir/kranbelk" migrate:compile --backend "$migration_backend"
 up_file=${1%.km}.up.sql
-rg 'ADD COLUMN' "$up_file" >/dev/null
-rg "DEFAULT 'general'" "$up_file" >/dev/null
-rg "SET DEFAULT 'updated'|SET DEFAULT \('updated'\)" "$up_file" >/dev/null
-rg 'DEFAULT CURRENT_TIMESTAMP' "$up_file" >/dev/null
-rg 'RENAME COLUMN' "$up_file" >/dev/null
-rg 'FOREIGN KEY' "$up_file" >/dev/null
-rg 'CREATE INDEX .*ix_kranbelk_events_processed_priority' "$up_file" >/dev/null
-rg 'CREATE UNIQUE INDEX .*uq_kranbelk_events_external_priority' "$up_file" >/dev/null
+grep -Eq 'ADD COLUMN' "$up_file"
+grep -Eq "DEFAULT 'general'" "$up_file"
+grep -Eq "SET DEFAULT 'updated'|SET DEFAULT \('updated'\)" "$up_file"
+grep -Eq 'DEFAULT CURRENT_TIMESTAMP' "$up_file"
+grep -Eq 'RENAME COLUMN' "$up_file"
+grep -Eq 'FOREIGN KEY' "$up_file"
+grep -Eq 'CREATE INDEX .*ix_kranbelk_events_processed_priority' "$up_file"
+grep -Eq 'CREATE UNIQUE INDEX .*uq_kranbelk_events_external_priority' "$up_file"
 if [ "$migration_backend" = mysql ]; then
-  rg 'DATETIME\(6\) DEFAULT CURRENT_TIMESTAMP\(6\)' "$up_file" >/dev/null
-  rg 'SET DEFAULT \(CURRENT_TIMESTAMP\(6\)\)' "$up_file" >/dev/null
+  grep -Eq 'DATETIME\(6\) DEFAULT CURRENT_TIMESTAMP\(6\)' "$up_file"
+  grep -Eq 'SET DEFAULT \(CURRENT_TIMESTAMP\(6\)\)' "$up_file"
 fi
 
 "$test_dir/kranbelk" make migration rename_events --backend "$migration_backend" --table kranbelk_events --blueprint --alter
@@ -195,8 +195,8 @@ function main(): void {
 EOF
 "$test_dir/kranbelk" migrate:compile --backend "$migration_backend"
 up_file=${1%.km}.up.sql
-rg 'PRIMARY KEY' "$up_file" >/dev/null
-rg 'FOREIGN KEY' "$up_file" >/dev/null
+grep -Eq 'PRIMARY KEY' "$up_file"
+grep -Eq 'FOREIGN KEY' "$up_file"
 "$test_dir/kranbelk" migrate:compile --backend "$migration_backend" --verify
 
 "$test_dir/kranbelk" migrate

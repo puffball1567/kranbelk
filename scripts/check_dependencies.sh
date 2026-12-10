@@ -45,27 +45,27 @@ TOML
   fi
   cd "$work_dir/$preset"
   if [ "$preset" = sqlite ]; then
-    "$keika_command" deps add --offline --replace ../framework/adapters/sql-account github.com/puffball1567/kranbelk/adapters/sql-account@v0.1.0
+    "$keika_command" deps add --replace ../framework/adapters/sql-account github.com/puffball1567/kranbelk/adapters/sql-account@v0.1.0
     "$work_dir/bin/kranbelk" make account-notices --backend sqlite
   fi
   "$keika_command" deps lock
   "$keika_command" build -o "$work_dir/bin/$preset" app/main.km
   if [ "$preset" = api ]; then
-    "$keika_command" deps add --offline --replace ../framework/adapters/cron github.com/puffball1567/kranbelk/adapters/cron@v0.1.0
+    "$keika_command" deps add --replace ../framework/adapters/cron github.com/puffball1567/kranbelk/adapters/cron@v0.1.0
     "$work_dir/bin/kranbelk" make scheduler --backend cron --timezone UTC --force
     "$keika_command" deps lock
     "$keika_command" build -o "$work_dir/bin/cron-worker" app/scheduler.km
     sed 's/go-version = "1.25"/go-version = "1.26.0"/' kinmokusei.toml > "$work_dir/lease-manifest"
     mv "$work_dir/lease-manifest" kinmokusei.toml
-    "$keika_command" deps add --offline --replace ../framework/adapters/redis-client github.com/puffball1567/kranbelk/adapters/redis-client@v0.1.0
-    "$keika_command" deps add --offline --replace ../framework/adapters/redis-lease github.com/puffball1567/kranbelk/adapters/redis-lease@v0.1.0
+    "$keika_command" deps add --replace ../framework/adapters/redis-client github.com/puffball1567/kranbelk/adapters/redis-client@v0.1.0
+    "$keika_command" deps add --replace ../framework/adapters/redis-lease github.com/puffball1567/kranbelk/adapters/redis-lease@v0.1.0
     "$work_dir/bin/kranbelk" make scheduler --backend interval --lease redis --force
     "$keika_command" deps lock
     "$keika_command" build -o "$work_dir/bin/lease-worker" app/scheduler.km
   fi
   if [ "$preset" = sqlite ]; then
     "$keika_command" build -o "$work_dir/bin/account-notices" app/account_notices.km
-    "$keika_command" deps add --offline --replace ../framework/adapters/sql-outbox github.com/puffball1567/kranbelk/adapters/sql-outbox@v0.1.0
+    "$keika_command" deps add --replace ../framework/adapters/sql-outbox github.com/puffball1567/kranbelk/adapters/sql-outbox@v0.1.0
     "$work_dir/bin/kranbelk" make outbox --backend sqlite --force
     "$keika_command" deps lock
     "$keika_command" build -o "$work_dir/bin/portable-outbox" app/outbox.km
