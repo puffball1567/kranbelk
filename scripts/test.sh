@@ -183,47 +183,46 @@ if [ "$seed_output" != 'seed runner ok' ]; then
   exit 1
 fi
 mkdir -p "$test_dir/bin"
-cp "$project_dir/tests/fixtures/fake_migrate.sh" "$test_dir/bin/migrate"
-chmod +x "$test_dir/bin/migrate"
+go build -o "$test_dir/bin/migrate.exe" "$project_dir/tests/fixtures/commands/main.go"
 migrate_trace="$test_dir/migrate-args"
-KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" make migration create_posts
+KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" make migration create_posts
 if [ "$(tr '\n' '|' < "$migrate_trace")" != 'create|-ext|sql|-dir|database/migrations|-seq|create_posts|' ]; then
   printf 'unexpected migration create arguments\n' >&2
   exit 1
 fi
-if KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" make migration ../escape; then
+if KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" make migration ../escape; then
   printf 'migration generator accepted an unsafe name\n' >&2
   exit 1
 fi
 printf 'SELECT 1;\n' > database/migrations/000001_create_posts.up.sql
 printf 'SELECT 1;\n' > database/migrations/000001_create_posts.down.sql
 "$test_dir/kranbelk" migrate:compile --backend postgres --verify
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate --precompiled
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate --precompiled
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|up|' ]; then
   printf 'unexpected precompiled migration arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:rollback --precompiled
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:rollback --precompiled
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|down|1|' ]; then
   printf 'unexpected precompiled rollback arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|up|' ]; then
   printf 'unexpected migration up arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:rollback
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:rollback
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|down|1|' ]; then
   printf 'unexpected migration rollback arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:status
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:status
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|version|' ]; then
   printf 'unexpected migration status arguments\n' >&2
   exit 1
 fi
-if KRANBELK_MIGRATION_DATABASE_URL='' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate; then
+if KRANBELK_MIGRATION_DATABASE_URL='' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate; then
   printf 'migration unexpectedly accepted missing database URL\n' >&2
   exit 1
 fi
@@ -263,8 +262,11 @@ GET      /health" ]; then
 fi
 cp "$test_dir/routes-before-names.km" app/routes.km
 "$test_dir/kranbelk" test
-cp "$project_dir/tests/fixtures/fake_vasest.sh" "$test_dir/bin/vasest"
-chmod +x "$test_dir/bin/vasest"
+vasest_fixture="$test_dir/bin/vasest"
+if [ "$(go env GOOS)" = windows ]; then
+  vasest_fixture="$vasest_fixture.exe"
+fi
+cp "$test_dir/bin/migrate.exe" "$vasest_fixture"
 vasest_marker="$test_dir/vasest-invoked"
 PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_marker" "$test_dir/kranbelk" test --vasest
 test -f "$vasest_marker"

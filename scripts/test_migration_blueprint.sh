@@ -146,17 +146,16 @@ grep -Eq 'CREATE INDEX `ix_events_processed_created` ON `events` \(`processed`, 
 grep -Eq 'CREATE UNIQUE INDEX `uq_events_message_team` ON `events` \(`message`, `team_id`\)' database/migrations/000002_create_events.up.sql
 grep -Eq 'PRIMARY KEY \(`team_id`, `user_id`\)' database/migrations/000003_create_memberships.up.sql
 if grep -Eq '^  `id` |^  `created_at` |^  `updated_at` ' database/migrations/000003_create_memberships.up.sql; then exit 1; fi
-cp "$project_dir/tests/fixtures/fake_migrate.sh" "$test_dir/migrate"
-chmod +x "$test_dir/migrate"
+go build -o "$test_dir/migrate.exe" "$project_dir/tests/fixtures/commands/main.go"
 printf '%s\n' 'invalid blueprint source' > database/migrations/000001_alter_users.km
 migration_url='mysql://test:secret@tcp(127.0.0.1:3306)/unused'
 trace_file="$test_dir/precompiled-trace"
-KRANBELK_MIGRATION_DATABASE_URL="$migration_url" KRANBELK_MIGRATE_BINARY="$test_dir/migrate" KRANBELK_MIGRATE_TRACE="$trace_file" "$cli_binary" migrate --precompiled
+KRANBELK_MIGRATION_DATABASE_URL="$migration_url" KRANBELK_MIGRATE_BINARY="$test_dir/migrate.exe" KRANBELK_MIGRATE_TRACE="$trace_file" "$cli_binary" migrate --precompiled
 if [ "$(tr '\n' '|' < "$trace_file")" != "-path|database/migrations|-database|$migration_url|up|" ]; then
   printf 'precompiled migrate passed unexpected arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL="$migration_url" KRANBELK_MIGRATE_BINARY="$test_dir/migrate" KRANBELK_MIGRATE_TRACE="$trace_file" "$cli_binary" migrate:rollback --precompiled
+KRANBELK_MIGRATION_DATABASE_URL="$migration_url" KRANBELK_MIGRATE_BINARY="$test_dir/migrate.exe" KRANBELK_MIGRATE_TRACE="$trace_file" "$cli_binary" migrate:rollback --precompiled
 if [ "$(tr '\n' '|' < "$trace_file")" != "-path|database/migrations|-database|$migration_url|down|1|" ]; then
   printf 'precompiled rollback passed unexpected arguments\n' >&2
   exit 1
@@ -164,7 +163,7 @@ fi
 up_file=database/migrations/000003_create_memberships.up.sql
 mv "$up_file" "$up_file.hold"
 : > "$up_file"
-if KRANBELK_MIGRATION_DATABASE_URL="$migration_url" KRANBELK_MIGRATE_BINARY="$test_dir/migrate" KRANBELK_MIGRATE_TRACE="$test_dir/should-not-run" "$cli_binary" migrate --precompiled >/dev/null 2>&1; then
+if KRANBELK_MIGRATION_DATABASE_URL="$migration_url" KRANBELK_MIGRATE_BINARY="$test_dir/migrate.exe" KRANBELK_MIGRATE_TRACE="$test_dir/should-not-run" "$cli_binary" migrate --precompiled >/dev/null 2>&1; then
   printf 'precompiled migrate accepted empty SQL\n' >&2
   exit 1
 fi
