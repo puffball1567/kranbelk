@@ -11,7 +11,13 @@ import (
 func main() {
 	switch strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") {
 	case "migrate":
-		write(os.Getenv("KRANBELK_MIGRATE_TRACE"), strings.Join(os.Args[1:], "\n")+"\n")
+		args := os.Args[1:]
+		for i, arg := range args {
+			if (arg == "-path" || arg == "-dir") && i+1 < len(args) {
+				args[i+1] = filepath.ToSlash(args[i+1])
+			}
+		}
+		write(os.Getenv("KRANBELK_MIGRATE_TRACE"), strings.Join(args, "\n")+"\n")
 	case "vasest":
 		write(os.Getenv("KRANBELK_VASEST_MARKER"), "vasest invoked\n")
 		if status := os.Getenv("KRANBELK_VASEST_EXIT"); status != "" {

@@ -4,8 +4,9 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT HUP INT TERM
 keika_command=${KEIKA:-keika}
+executable_suffix=$(go env GOEXE)
 cd "$project_dir"
-cli=${KRANBELK_CLI_BINARY:-$test_dir/kranbelk}
+cli=${KRANBELK_CLI_BINARY:-$test_dir/kranbelk$executable_suffix}
 if [ -z "${KRANBELK_CLI_BINARY:-}" ]; then
   "$keika_command" build -o "$cli" cmd/kranbelk/main.km
 fi
@@ -35,13 +36,13 @@ cd "$test_dir/app"
 cp app/account_notices.km "$test_dir/account-template.km"
 "$keika_command" deps lock
 "$keika_command" check app/outbox.km
-"$keika_command" build -o "$test_dir/producer" tests/outbox_producer.km
+"$keika_command" build -o "$test_dir/producer$executable_suffix" tests/outbox_producer.km
 "$keika_command" check app/account_notices.km
-"$keika_command" build -o "$test_dir/account-producer" tests/account_producer.km
+"$keika_command" build -o "$test_dir/account-producer$executable_suffix" tests/account_producer.km
 "$cli" make outbox --backend sqlite --force
 cp app/outbox.km "$test_dir/sql-template.km"
 "$keika_command" check app/outbox.km
-"$keika_command" build -o "$test_dir/sql-producer" tests/sql_outbox_producer.km
+"$keika_command" build -o "$test_dir/sql-producer$executable_suffix" tests/sql_outbox_producer.km
 cp "$test_dir/template.km" app/outbox.km
 cp "$project_dir/tests/outbox_cli/"*_test.go "$test_dir/checks/"
 . "$project_dir/scripts/compiler_cache.sh"
@@ -63,9 +64,9 @@ for name in $test_names; do
   esac
 done
 export KEIKA="$test_dir/cached-keika.exe" KRANBELK_CLI_BINARY="$cli"
-export KRANBELK_SQL_OUTBOX_TEMPLATE="$test_dir/sql-template.km" KRANBELK_SQL_OUTBOX_PRODUCER="$test_dir/sql-producer"
-export KRANBELK_OUTBOX_APP="$test_dir/app" KRANBELK_OUTBOX_TEMPLATE="$test_dir/template.km" KRANBELK_OUTBOX_PRODUCER="$test_dir/producer"
-export KRANBELK_ACCOUNT_NOTICE_TEMPLATE="$test_dir/account-template.km" KRANBELK_ACCOUNT_NOTICE_PRODUCER="$test_dir/account-producer"
+export KRANBELK_SQL_OUTBOX_TEMPLATE="$test_dir/sql-template.km" KRANBELK_SQL_OUTBOX_PRODUCER="$test_dir/sql-producer$executable_suffix"
+export KRANBELK_OUTBOX_APP="$test_dir/app" KRANBELK_OUTBOX_TEMPLATE="$test_dir/template.km" KRANBELK_OUTBOX_PRODUCER="$test_dir/producer$executable_suffix"
+export KRANBELK_ACCOUNT_NOTICE_TEMPLATE="$test_dir/account-template.km" KRANBELK_ACCOUNT_NOTICE_PRODUCER="$test_dir/account-producer$executable_suffix"
 for group in '^TestAccountNotice' '^TestOutbox' '^Test(Drain|Heartbeat|Portable)'; do
   go test -v -run "$group" -timeout 8m ./...
   if [ "${KRANBELK_RACE:-0}" = "1" ]; then

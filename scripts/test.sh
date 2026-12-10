@@ -88,24 +88,26 @@ KRANBELK_HTML_RUNTIME_EXPECT=allow sh "$project_dir/scripts/test_html_template_r
 cd "$project_dir"
 "$keika_command" build -o "$test_dir/hello" examples/hello/main.km
 "$keika_command" build -o "$test_dir/sql-api" tests/fixtures/sql_api.km
-"$keika_command" build -o "$test_dir/kranbelk" cmd/kranbelk/main.km
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_feature_workflow.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_feature_workflow.sh html
+executable_suffix=$(go env GOEXE)
+cli_binary="$test_dir/kranbelk$executable_suffix"
+"$keika_command" build -o "$cli_binary" cmd/kranbelk/main.km
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_feature_workflow.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_feature_workflow.sh html
 if [ "${KRANBELK_FRONTEND:-0}" = 1 ]; then
-  KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_feature_workflow.sh react
+  KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_feature_workflow.sh react
 fi
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_migration_blueprint.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_background_cli.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_watch_cli.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_assets_cli.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_frontend_preset.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_html_preset.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_request_generator.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_outbox_cli.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_database_project.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_entity_repository.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_entity_relations.sh
-KRANBELK_CLI_BINARY="$test_dir/kranbelk" sh scripts/test_entity_optimistic.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_migration_blueprint.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_background_cli.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_watch_cli.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_assets_cli.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_frontend_preset.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_html_preset.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_request_generator.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_outbox_cli.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_database_project.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_entity_repository.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_entity_relations.sh
+KRANBELK_CLI_BINARY="$cli_binary" sh scripts/test_entity_optimistic.sh
 
 generator_dir="$test_dir/generator"
 mkdir -p "$generator_dir"
@@ -143,8 +145,8 @@ fi
 
 api_app="$test_dir/api-app"
 react_app="$test_dir/react-app"
-"$test_dir/kranbelk" new "$api_app" --module example.com/api-app --preset api
-if "$test_dir/kranbelk" new "$api_app" --module example.com/api-app --preset api; then
+"$cli_binary" new "$api_app" --module example.com/api-app --preset api
+if "$cli_binary" new "$api_app" --module example.com/api-app --preset api; then
   printf 'new unexpectedly overwrote an existing project\n' >&2
   exit 1
 fi
@@ -160,24 +162,24 @@ cp "$project_dir/tests/fixtures/access_logging.km" tests/access-logging.km
 "$keika_command" check app/logging.km
 GIN_MODE=release "$keika_command" run tests/access-logging.km
 
-"$test_dir/kranbelk" make controller Admin/User
-if "$test_dir/kranbelk" make controller Admin/User; then
+"$cli_binary" make controller Admin/User
+if "$cli_binary" make controller Admin/User; then
   printf 'make unexpectedly overwrote an existing controller\n' >&2
   exit 1
 fi
-"$test_dir/kranbelk" make controller Admin/User --force
-"$test_dir/kranbelk" make model Blog/Post
-"$test_dir/kranbelk" make seeder Accounts
-if "$test_dir/kranbelk" db:seed; then
+"$cli_binary" make controller Admin/User --force
+"$cli_binary" make model Blog/Post
+"$cli_binary" make seeder Accounts
+if "$cli_binary" db:seed; then
   printf 'db:seed unexpectedly accepted a missing entrypoint\n' >&2
   exit 1
 fi
 printf 'import go fmt from "fmt";\nfunction main(): void { fmt.Println("seed runner ok"); }\n' > database/seeders/main.km
-if "$test_dir/kranbelk" db:seed; then
+if "$cli_binary" db:seed; then
   printf 'db:seed unexpectedly ran without an environment\n' >&2
   exit 1
 fi
-seed_output=$("$test_dir/kranbelk" db:seed --environment test)
+seed_output=$("$cli_binary" db:seed --environment test)
 if [ "$seed_output" != 'seed runner ok' ]; then
   printf 'unexpected seed runner output: %s\n' "$seed_output" >&2
   exit 1
@@ -185,50 +187,50 @@ fi
 mkdir -p "$test_dir/bin"
 go build -o "$test_dir/bin/migrate.exe" "$project_dir/tests/fixtures/commands/main.go"
 migrate_trace="$test_dir/migrate-args"
-KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" make migration create_posts
+KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" make migration create_posts
 if [ "$(tr '\n' '|' < "$migrate_trace")" != 'create|-ext|sql|-dir|database/migrations|-seq|create_posts|' ]; then
   printf 'unexpected migration create arguments\n' >&2
   exit 1
 fi
-if KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" make migration ../escape; then
+if KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" make migration ../escape; then
   printf 'migration generator accepted an unsafe name\n' >&2
   exit 1
 fi
 printf 'SELECT 1;\n' > database/migrations/000001_create_posts.up.sql
 printf 'SELECT 1;\n' > database/migrations/000001_create_posts.down.sql
-"$test_dir/kranbelk" migrate:compile --backend postgres --verify
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate --precompiled
+"$cli_binary" migrate:compile --backend postgres --verify
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" migrate --precompiled
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|up|' ]; then
   printf 'unexpected precompiled migration arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:rollback --precompiled
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" migrate:rollback --precompiled
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|down|1|' ]; then
   printf 'unexpected precompiled rollback arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" migrate
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|up|' ]; then
   printf 'unexpected migration up arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:rollback
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" migrate:rollback
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|down|1|' ]; then
   printf 'unexpected migration rollback arguments\n' >&2
   exit 1
 fi
-KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate:status
+KRANBELK_MIGRATION_DATABASE_URL='postgres://test:secret@localhost/example' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" migrate:status
 if [ "$(tr '\n' '|' < "$migrate_trace")" != '-path|database/migrations|-database|postgres://test:secret@localhost/example|version|' ]; then
   printf 'unexpected migration status arguments\n' >&2
   exit 1
 fi
-if KRANBELK_MIGRATION_DATABASE_URL='' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$test_dir/kranbelk" migrate; then
+if KRANBELK_MIGRATION_DATABASE_URL='' KRANBELK_MIGRATE_BINARY="$test_dir/bin/migrate.exe" KRANBELK_MIGRATE_TRACE="$migrate_trace" "$cli_binary" migrate; then
   printf 'migration unexpectedly accepted missing database URL\n' >&2
   exit 1
 fi
-"$test_dir/kranbelk" make service Billing
-"$test_dir/kranbelk" make middleware Auth
-if "$test_dir/kranbelk" make model ../Escape; then
+"$cli_binary" make service Billing
+"$cli_binary" make middleware Auth
+if "$cli_binary" make model ../Escape; then
   printf 'make unexpectedly accepted an unsafe component name\n' >&2
   exit 1
 fi
@@ -246,7 +248,7 @@ GIN_MODE=release "$keika_command" run tests/generated-csrf.km
 cp "$project_dir/tests/fixtures/generated_sessions.km" tests/generated-sessions.km
 GIN_MODE=release "$keika_command" run tests/generated-sessions.km
 "$keika_command" check app/middleware/auth_middleware.km
-routes_output=$("$test_dir/kranbelk" routes)
+routes_output=$("$cli_binary" routes)
 if [ "$routes_output" != "GET      /
 GET      /health" ]; then
   printf 'unexpected route output:\n%s\n' "$routes_output" >&2
@@ -254,48 +256,46 @@ GET      /health" ]; then
 fi
 cp app/routes.km "$test_dir/routes-before-names.km"
 cp "$project_dir/tests/fixtures/named_route_listing.km" app/routes.km
-named_routes_output=$("$test_dir/kranbelk" routes)
+named_routes_output=$("$cli_binary" routes)
 if [ "$named_routes_output" != "GET      /  home
 GET      /health" ]; then
   printf 'unexpected named-route output:\n%s\n' "$named_routes_output" >&2
   exit 1
 fi
 cp "$test_dir/routes-before-names.km" app/routes.km
-"$test_dir/kranbelk" test
-vasest_fixture="$test_dir/bin/vasest"
-if [ "$(go env GOOS)" = windows ]; then
-  vasest_fixture="$vasest_fixture.exe"
-fi
+"$cli_binary" test
+vasest_fixture="$test_dir/bin/vasest$executable_suffix"
 cp "$test_dir/bin/migrate.exe" "$vasest_fixture"
 vasest_marker="$test_dir/vasest-invoked"
-PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_marker" "$test_dir/kranbelk" test --vasest
+PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_marker" "$cli_binary" test --vasest
 test -f "$vasest_marker"
-if PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_marker" KRANBELK_VASEST_EXIT=17 "$test_dir/kranbelk" test --vasest; then
+if PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_marker" KRANBELK_VASEST_EXIT=17 "$cli_binary" test --vasest; then
   printf 'test command unexpectedly accepted a failing Vasest runner\n' >&2
   exit 1
 fi
 cp app/routes.km "$test_dir/original-routes.km"
 cp "$project_dir/tests/fixtures/extended_routes.km" app/routes.km
-"$test_dir/kranbelk" test
+"$cli_binary" test
 for scenario in missing-home missing-health wrong-health-method; do
-  if KRANBELK_SMOKE_SCENARIO="$scenario" "$test_dir/kranbelk" test; then
+  if KRANBELK_SMOKE_SCENARIO="$scenario" "$cli_binary" test; then
     printf 'smoke test unexpectedly accepted %s\n' "$scenario" >&2
     exit 1
   fi
 done
 cp "$project_dir/tests/fixtures/broken_health_routes.km" app/routes.km
 vasest_skipped_marker="$test_dir/vasest-skipped"
-if PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_skipped_marker" "$test_dir/kranbelk" test --vasest; then
+if PATH="$test_dir/bin:$PATH" KRANBELK_VASEST_MARKER="$vasest_skipped_marker" "$cli_binary" test --vasest; then
   printf 'smoke test unexpectedly accepted a degraded health response\n' >&2
   exit 1
 fi
 test ! -e "$vasest_skipped_marker"
 cp "$test_dir/original-routes.km" app/routes.km
-"$test_dir/kranbelk" build --output build/api-server
+"$cli_binary" build --output build/api-server
 test -x build/api-server
 
 cp "$project_dir/tests/fixtures/lifecycle_routes.km" app/routes.km
-"$test_dir/kranbelk" build --output build/lifecycle-server
+lifecycle_binary="$api_app/build/lifecycle-server$executable_suffix"
+"$cli_binary" build --output "$lifecycle_binary"
 cp "$test_dir/original-routes.km" app/routes.km
 lifecycle_dir="$test_dir/lifecycle"
 mkdir -p "$lifecycle_dir"
@@ -303,20 +303,20 @@ cp "$project_dir/tests/lifecycle/"*_test.go "$lifecycle_dir/"
 cd "$lifecycle_dir"
 go mod init example.com/kranbelk-lifecycle-test >/dev/null
 go mod edit -go=1.25
-KRANBELK_BINARY="$api_app/build/lifecycle-server" go test ./...
+KRANBELK_BINARY="$lifecycle_binary" go test ./...
 if [ "${KRANBELK_RACE:-0}" = "1" ]; then
-  KRANBELK_BINARY="$api_app/build/lifecycle-server" go test -race ./...
+  KRANBELK_BINARY="$lifecycle_binary" go test -race ./...
 fi
 
 cd "$project_dir"
-"$test_dir/kranbelk" new "$react_app" --module example.com/react-app --preset react
+"$cli_binary" new "$react_app" --module example.com/react-app --preset react
 test -f "$react_app/frontend/package.json"
 test -f "$react_app/frontend/src/App.tsx"
 test ! -e "$api_app/frontend"
 cd "$react_app"
 "$keika_command" deps remove github.com/puffball1567/kranbelk
 "$keika_command" deps add --offline --replace ../library github.com/puffball1567/kranbelk@v0.1.0
-"$test_dir/kranbelk" test
+"$cli_binary" test
 cat > tests/frontend-api.km <<'EOF'
 import { createApplication } from "kranbelk";
 import { registerRoutes } from "../app/routes";
@@ -342,7 +342,7 @@ if [ "${KRANBELK_FRONTEND:-0}" = "1" ]; then
   cd "$react_app/frontend"
   npm install --no-audit --no-fund
   cd "$react_app"
-  "$test_dir/kranbelk" build --frontend
+  "$cli_binary" build --frontend
   test -s frontend/dist/index.html
 fi
 

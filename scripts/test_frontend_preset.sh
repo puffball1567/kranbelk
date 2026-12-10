@@ -4,11 +4,12 @@ project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT HUP INT TERM
 keika_command=${KEIKA:-keika}
+executable_suffix=$(go env GOEXE)
 cd "$project_dir"
 PATH="$(go env GOROOT)/bin:$PATH"
 export PATH
 unset KRANBELK_FRONTEND_DIR
-cli=${KRANBELK_CLI_BINARY:-"$test_dir/kranbelk"}
+cli=${KRANBELK_CLI_BINARY:-"$test_dir/kranbelk$executable_suffix"}
 if [ -z "${KRANBELK_CLI_BINARY:-}" ]; then "$keika_command" build -o "$cli" cmd/kranbelk/main.km; fi
 mkdir -p "$test_dir/library" "$test_dir/checks"
 cp LICENSE kranbelk.km go.mod kinmokusei.lock kinmokusei.toml "$test_dir/library/"
@@ -23,14 +24,14 @@ cp "$project_dir/tests/fixtures/generated_frontend.km" tests/generated-frontend.
 "$keika_command" build -o "$test_dir/frontend-fixture" tests/generated-frontend.km
 GIN_MODE=release "$test_dir/frontend-fixture"
 "$cli" test
-"$cli" build --output "$test_dir/server"
+"$cli" build --output "$test_dir/server$executable_suffix"
 . "$project_dir/scripts/compiler_cache.sh"
 install_test_compiler_cache
 
 cd "$test_dir/checks"
 go mod init example.com/frontend-preset-checks >/dev/null
 go mod edit -go=1.25
-KRANBELK_CLI_BINARY="$cli" KRANBELK_FRONTEND_APP="$test_dir/app" KRANBELK_FRONTEND_SERVER="$test_dir/server" go test -v -timeout 3m ./...
+KRANBELK_CLI_BINARY="$cli" KRANBELK_FRONTEND_APP="$test_dir/app" KRANBELK_FRONTEND_SERVER="$test_dir/server$executable_suffix" go test -v -timeout 3m ./...
 if [ "${KRANBELK_RACE:-0}" = "1" ]; then
-  KRANBELK_CLI_BINARY="$cli" KRANBELK_FRONTEND_APP="$test_dir/app" KRANBELK_FRONTEND_SERVER="$test_dir/server" go test -race -timeout 3m ./...
+  KRANBELK_CLI_BINARY="$cli" KRANBELK_FRONTEND_APP="$test_dir/app" KRANBELK_FRONTEND_SERVER="$test_dir/server$executable_suffix" go test -race -timeout 3m ./...
 fi
