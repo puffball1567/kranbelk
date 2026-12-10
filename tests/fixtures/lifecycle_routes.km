@@ -1,0 +1,12 @@
+import { Application, Context } from "kranbelk";
+import go time from "time";
+
+export function registerRoutes(app: Application): void {
+  app.get("/health", (context: Context): void => { context.text(200, "healthy"); });
+  app.get("/slow", (context: Context): void => {
+    context.text(200, "started\n");
+    context.native().Writer.Flush();
+    time.Sleep(250 * time.Millisecond);
+    context.text(200, "completed\n");
+  });
+}

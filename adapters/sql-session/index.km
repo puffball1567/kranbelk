@@ -1,0 +1,421 @@
+import { SQLDatabase, SQLDialect, Session, SessionAttributeRead, SessionAttributeStore, SessionFlashRead, SessionFlashStore, SessionLifetime, SessionStore, SessionRevocationStore, authenticationRequired } from "github.com/puffball1567/kranbelk";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go random from "crypto/rand";
+import go regexp from "regexp";
+import go strings from "strings";
+import go time from "time";
+
+// crypto/rand.Text uses canonical RFC 4648 base32. Reject a changed case
+// before SQL lookup because common MySQL/MariaDB collations ignore case.
+const sessionIDPattern = regexp.MustCompile("^[A-Z2-7]{26,128}$");
+
+class SQLFlashSnapshot {
+  public values: Map<bstring, bstring>;
+  public version: int64;
+  constructor(values: Map<bstring, bstring>, version: int64) { this.values = values; this.version = version; }
+}
+
+export class SQLSessionStore {
+  private database: SQLDatabase;
+  private dialect: SQLDialect;
+
+  constructor(database: SQLDatabase, dialect: SQLDialect) {
+    this.database = database;
+    this.dialect = dialect;
+  }
+
+  public function adapter(): SessionStore {
+    return SessionStore {
+      create: (context: contextpkg.Context, subject: bstring, lifetime: SessionLifetime): Result<Session | null> => { const value = this.create(context, subject, lifetime)?; return ok(value); },
+      load: (context: contextpkg.Context, id: bstring): Result<Session | null> => { const value = this.load(context, id)?; return ok(value); },
+      rotate: (context: contextpkg.Context, id: bstring, subject: bstring): Result<Session | null> => { const value = this.rotate(context, id, subject)?; return ok(value); },
+      revoke: this.revoke,
+    };
+  }
+
+  public function revocationAdapter(): SessionRevocationStore {
+    return SessionRevocationStore { revokeSubject: this.revokeSubject };
+  }
+
+  public function revokeSubject(context: contextpkg.Context, subject: bstring): Result<int64> {
+    if (subject == "" || len(subject) > 512 || strings.TrimSpace(subject) != subject) { return fail(errors.New("session revocation requires a nonempty subject of at most 512 bytes without surrounding whitespace")); }
+    const pool = this.ready(context)?;
+    const marker = this.markers(1)?;
+    // Account identity is byte-exact even on case/accent-insensitive collations.
+    let predicate = "CAST(subject AS BLOB) = CAST(" + marker[0] + " AS BLOB)";
+    const backend = this.dialect.backend();
+    if (backend == "postgres") { predicate = "convert_to(subject, 'UTF8') = convert_to(" + marker[0] + ", 'UTF8')"; }
+    else if (backend == "mysql" || backend == "mariadb") { predicate = "CAST(subject AS BINARY) = CAST(" + marker[0] + " AS BINARY)"; }
+    const result = pool.ExecContext(context, "DELETE FROM kranbelk_sessions WHERE " + predicate, subject)?;
+    const [removed, failure] = result.RowsAffected();
+    if (failure != nil) { return fail(failure); }
+    if (removed < 0) { return fail(errors.New("SQL session revocation returned a negative count")); }
+    return ok(removed);
+  }
+
+  public function flashAdapter(): SessionFlashStore {
+    return SessionFlashStore {
+      put: (context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<void> => {
+        return this.putFlash(context, id, key, value);
+      },
+      take: (context: contextpkg.Context, id: bstring, key: bstring): Result<SessionFlashRead | null> => {
+        const read = this.takeFlash(context, id, key)?;
+        return ok(read);
+      },
+    };
+  }
+
+  public function attributeAdapter(): SessionAttributeStore {
+    return SessionAttributeStore {
+      put: (context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<void> => { return this.putAttribute(context, id, key, value); },
+      get: (context: contextpkg.Context, id: bstring, key: bstring): Result<SessionAttributeRead | null> => { const value = this.getAttribute(context, id, key)?; return ok(value); },
+      remove: (context: contextpkg.Context, id: bstring, key: bstring): Result<void> => { return this.removeAttribute(context, id, key); },
+    };
+  }
+
+  private function ready(context: contextpkg.Context): Result<*sql.DB> {
+    if (context == nil) { return fail(errors.New("SQL session context must not be nil")); }
+    const canceled = context.Err();
+    if (canceled != nil) { return fail(canceled); }
+    return this.database.native();
+  }
+
+  private function markers(count: int): Result<bstring[]> {
+    let values: bstring[] = [];
+    for (let position = 1; position <= count; position++) {
+      const marker = this.dialect.placeholder(position)?;
+      values = append(values, marker);
+    }
+    return ok(values);
+  }
+
+  private function freshSecret(): bstring {
+    return random.Text() + random.Text();
+  }
+
+  private function validateFlash(context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<*sql.DB> {
+    const pool = this.ready(context)?;
+    if (!sessionIDPattern.MatchString(id)) { return fail(authenticationRequired()); }
+    if (len(key) == 0 || len(key) > 128 || strings.TrimSpace(key) != key) {
+      return fail(errors.New("session flash key must contain 1–128 bytes without surrounding whitespace"));
+    }
+    if (len(value) > 16384) { return fail(errors.New("session flash value must contain at most 16384 bytes")); }
+    return ok(pool);
+  }
+
+  private function flashSnapshot(context: contextpkg.Context, pool: *sql.DB, id: bstring, marker: bstring[]): Result<SQLFlashSnapshot> {
+    let encoded = sql.NullString { String: "", Valid: false };
+    let version: int64 = 0;
+    const now = time.Now().UnixNano();
+    const query = "SELECT flash_json, flash_version FROM kranbelk_sessions WHERE id = " + marker[0] +
+      " AND expires_ns > " + marker[1] + " AND absolute_ns > " + marker[2];
+    const rowError = pool.QueryRowContext(context, query, id, now, now).Scan(&encoded, &version);
+    if (errors.Is(rowError, sql.ErrNoRows)) { return fail(authenticationRequired()); }
+    if (rowError != nil) { return fail(rowError); }
+    let values = makeMap[bstring, bstring]();
+    if (encoded.Valid && encoded.String != "") {
+      const decoded = decodeSQLFlash(encoded.String, values)?;
+      values = decoded;
+      if (values == nil) { return fail(errors.New("SQL session flash data is invalid")); }
+    }
+    if (len(values) > 32) { return fail(errors.New("SQL session flash data exceeds capacity")); }
+    for (const [key, value] of values) {
+      if (len(key) == 0 || len(key) > 128 || strings.TrimSpace(key) != key || len(value) > 16384) {
+        return fail(errors.New("SQL session flash data is invalid"));
+      }
+    }
+    return ok(new SQLFlashSnapshot(values, version));
+  }
+
+  public function putFlash(context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<void> {
+    const pool = this.validateFlash(context, id, key, value)?;
+    const marker = this.markers(5)?;
+    const update = "UPDATE kranbelk_sessions SET flash_json = " + marker[0] +
+      ", flash_version = flash_version + 1 WHERE id = " + marker[1] +
+      " AND flash_version = " + marker[2] + " AND expires_ns > " + marker[3] +
+      " AND absolute_ns > " + marker[4];
+    for (let attempt = 0; attempt < 128; attempt++) {
+      const snapshot = this.flashSnapshot(context, pool, id, marker)?;
+      const values = snapshot.values;
+      const version = snapshot.version;
+      const [_, found] = values[key];
+      if (!found && len(values) >= 32) { return fail(errors.New("session flash capacity exhausted")); }
+      values[key] = value;
+      const [contents, encodeError] = encoding.Marshal(values);
+      if (encodeError != nil) { return fail(encodeError); }
+      const now = time.Now().UnixNano();
+      const [result, updateError] = pool.ExecContext(context, update, bstring(contents), id, version, now, now);
+      if (updateError != nil) { return fail(updateError); }
+      const [changed, countError] = result.RowsAffected();
+      if (countError != nil) { return fail(countError); }
+      if (changed == 1) { return ok(); }
+    }
+    return fail(errors.New("SQL session flash update contention limit exceeded"));
+  }
+
+  public function takeFlash(context: contextpkg.Context, id: bstring, key: bstring): Result<SessionFlashRead> {
+    const pool = this.validateFlash(context, id, key, "")?;
+    const marker = this.markers(5)?;
+    const update = "UPDATE kranbelk_sessions SET flash_json = " + marker[0] +
+      ", flash_version = flash_version + 1 WHERE id = " + marker[1] +
+      " AND flash_version = " + marker[2] + " AND expires_ns > " + marker[3] +
+      " AND absolute_ns > " + marker[4];
+    for (let attempt = 0; attempt < 128; attempt++) {
+      const snapshot = this.flashSnapshot(context, pool, id, marker)?;
+      const values = snapshot.values;
+      const version = snapshot.version;
+      const [value, found] = values[key];
+      if (!found) { return ok(new SessionFlashRead("", false)); }
+      delete(values, key);
+      const [contents, encodeError] = encoding.Marshal(values);
+      if (encodeError != nil) { return fail(encodeError); }
+      const now = time.Now().UnixNano();
+      const [result, updateError] = pool.ExecContext(context, update, bstring(contents), id, version, now, now);
+      if (updateError != nil) { return fail(updateError); }
+      const [changed, countError] = result.RowsAffected();
+      if (countError != nil) { return fail(countError); }
+      if (changed == 1) { return ok(new SessionFlashRead(value, true)); }
+    }
+    return fail(errors.New("SQL session flash update contention limit exceeded"));
+  }
+
+  private function validateAttribute(context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<*sql.DB> {
+    const pool = this.ready(context)?;
+    if (!sessionIDPattern.MatchString(id)) { return fail(authenticationRequired()); }
+    if (len(key) == 0 || len(key) > 128 || strings.TrimSpace(key) != key) {
+      return fail(errors.New("session attribute key must contain 1–128 bytes without surrounding whitespace"));
+    }
+    if (len(value) > 16384) { return fail(errors.New("session attribute value must contain at most 16384 bytes")); }
+    return ok(pool);
+  }
+
+  private function attributeSnapshot(context: contextpkg.Context, pool: *sql.DB, id: bstring, marker: bstring[]): Result<SQLFlashSnapshot> {
+    let encoded = sql.NullString { String: "", Valid: false };
+    let version: int64 = 0;
+    const now = time.Now().UnixNano();
+    const query = "SELECT attributes_json, attributes_version FROM kranbelk_sessions WHERE id = " + marker[0] +
+      " AND expires_ns > " + marker[1] + " AND absolute_ns > " + marker[2];
+    const rowError = pool.QueryRowContext(context, query, id, now, now).Scan(&encoded, &version);
+    if (errors.Is(rowError, sql.ErrNoRows)) { return fail(authenticationRequired()); }
+    if (rowError != nil) { return fail(rowError); }
+    let values = makeMap[bstring, bstring]();
+    if (encoded.Valid && encoded.String != "") {
+      const decoded = decodeSQLFlash(encoded.String, values)?;
+      values = decoded;
+      if (values == nil) { return fail(errors.New("SQL session attribute data is invalid")); }
+    }
+    if (len(values) > 32) { return fail(errors.New("SQL session attribute data exceeds capacity")); }
+    for (const [key, value] of values) {
+      if (len(key) == 0 || len(key) > 128 || strings.TrimSpace(key) != key || len(value) > 16384) {
+        return fail(errors.New("SQL session attribute data is invalid"));
+      }
+    }
+    return ok(new SQLFlashSnapshot(values, version));
+  }
+
+  public function putAttribute(context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<void> {
+    const pool = this.validateAttribute(context, id, key, value)?;
+    const marker = this.markers(5)?;
+    const update = "UPDATE kranbelk_sessions SET attributes_json = " + marker[0] +
+      ", attributes_version = attributes_version + 1 WHERE id = " + marker[1] +
+      " AND attributes_version = " + marker[2] + " AND expires_ns > " + marker[3] +
+      " AND absolute_ns > " + marker[4];
+    for (let attempt = 0; attempt < 128; attempt++) {
+      const snapshot = this.attributeSnapshot(context, pool, id, marker)?;
+      const values = snapshot.values;
+      const [_, found] = values[key];
+      if (!found && len(values) >= 32) { return fail(errors.New("session attribute capacity exhausted")); }
+      values[key] = value;
+      const [contents, encodeError] = encoding.Marshal(values);
+      if (encodeError != nil) { return fail(encodeError); }
+      const now = time.Now().UnixNano();
+      const [result, updateError] = pool.ExecContext(context, update, bstring(contents), id, snapshot.version, now, now);
+      if (updateError != nil) { return fail(updateError); }
+      const [changed, countError] = result.RowsAffected();
+      if (countError != nil) { return fail(countError); }
+      if (changed == 1) { return ok(); }
+    }
+    return fail(errors.New("SQL session attribute update contention limit exceeded"));
+  }
+
+  public function getAttribute(context: contextpkg.Context, id: bstring, key: bstring): Result<SessionAttributeRead> {
+    const pool = this.validateAttribute(context, id, key, "")?;
+    const marker = this.markers(3)?;
+    const snapshot = this.attributeSnapshot(context, pool, id, marker)?;
+    const [value, found] = snapshot.values[key];
+    return ok(new SessionAttributeRead(value, found));
+  }
+
+  public function removeAttribute(context: contextpkg.Context, id: bstring, key: bstring): Result<void> {
+    const pool = this.validateAttribute(context, id, key, "")?;
+    const marker = this.markers(5)?;
+    const update = "UPDATE kranbelk_sessions SET attributes_json = " + marker[0] +
+      ", attributes_version = attributes_version + 1 WHERE id = " + marker[1] +
+      " AND attributes_version = " + marker[2] + " AND expires_ns > " + marker[3] +
+      " AND absolute_ns > " + marker[4];
+    for (let attempt = 0; attempt < 128; attempt++) {
+      const snapshot = this.attributeSnapshot(context, pool, id, marker)?;
+      const values = snapshot.values;
+      const [_, found] = values[key];
+      if (!found) { return ok(); }
+      delete(values, key);
+      const [contents, encodeError] = encoding.Marshal(values);
+      if (encodeError != nil) { return fail(encodeError); }
+      const now = time.Now().UnixNano();
+      const [result, updateError] = pool.ExecContext(context, update, bstring(contents), id, snapshot.version, now, now);
+      if (updateError != nil) { return fail(updateError); }
+      const [changed, countError] = result.RowsAffected();
+      if (countError != nil) { return fail(countError); }
+      if (changed == 1) { return ok(); }
+    }
+    return fail(errors.New("SQL session attribute update contention limit exceeded"));
+  }
+
+  public function create(context: contextpkg.Context, subject: bstring, lifetime: SessionLifetime): Result<Session> {
+    if (lifetime.idleTimeout <= 0 || lifetime.absoluteTimeout <= 0 || lifetime.idleTimeout > lifetime.absoluteTimeout) {
+      return fail(errors.New("session timeouts must be positive, with idle timeout no greater than absolute timeout"));
+    }
+    if (len(subject) > 512 || strings.TrimSpace(subject) != subject) { return fail(errors.New("invalid SQL session subject")); }
+    const pool = this.ready(context)?;
+    const now = time.Now();
+    const absolute = now.Add(lifetime.absoluteTimeout);
+    if (absolute.UnixNano() <= now.UnixNano()) { return fail(errors.New("SQL session deadline is out of range")); }
+    let expires = now.Add(lifetime.idleTimeout);
+    if (absolute.Before(expires)) { expires = absolute; }
+    const id = this.freshSecret();
+    const token = this.freshSecret();
+    const marker = this.markers(7)?;
+    const query = "INSERT INTO kranbelk_sessions (id, subject, csrf_token, created_ns, expires_ns, absolute_ns, idle_ns) VALUES (" +
+      strings.Join(marker, ", ") + ")";
+    const [_, insertError] = pool.ExecContext(context, query, id, subject, token, now.UnixNano(), expires.UnixNano(), absolute.UnixNano(), int64(lifetime.idleTimeout));
+    if (insertError != nil) { return fail(insertError); }
+    return ok(new Session(id, subject, token, now, expires, absolute));
+  }
+
+  public function load(context: contextpkg.Context, id: bstring): Result<Session> {
+    const pool = this.ready(context)?;
+    if (!sessionIDPattern.MatchString(id)) { return fail(authenticationRequired()); }
+    const marker = this.markers(5)?;
+    // SQL CASE keeps a newer deadline if two readers touch the same ID together.
+    const update = "UPDATE kranbelk_sessions SET expires_ns = CASE WHEN expires_ns > " + marker[0] +
+      " THEN expires_ns ELSE " + marker[1] + " END WHERE id = " + marker[2] +
+      " AND expires_ns > " + marker[3] + " AND absolute_ns > " + marker[4];
+    // The idle duration is read from the row; a conditional update below makes
+    // the refresh and validity check atomic across application instances.
+    let idle: int64 = 0; let absoluteDeadline: int64 = 0;
+    const idleQuery = "SELECT idle_ns, absolute_ns FROM kranbelk_sessions WHERE id = " + marker[0];
+    const idleError = pool.QueryRowContext(context, idleQuery, id).Scan(&idle, &absoluteDeadline);
+    if (errors.Is(idleError, sql.ErrNoRows)) { return fail(authenticationRequired()); }
+    if (idleError != nil) { return fail(idleError); }
+    if (idle <= 0) { return fail(errors.New("SQL session row has invalid idle duration")); }
+    const now = time.Now();
+    let target = now.Add(time.Duration(idle)).UnixNano();
+    if (absoluteDeadline < target) { target = absoluteDeadline; }
+    const [_, updateError] = pool.ExecContext(context, update, target, target, id, now.UnixNano(), now.UnixNano());
+    if (updateError != nil) { return fail(updateError); }
+    let subject: bstring = ""; let token: bstring = "";
+    let created: int64 = 0; let expires: int64 = 0; let absolute: int64 = 0;
+    const selectQuery = "SELECT subject, csrf_token, created_ns, expires_ns, absolute_ns FROM kranbelk_sessions WHERE id = " + marker[0] +
+      " AND expires_ns > " + marker[1] + " AND absolute_ns > " + marker[2];
+    const rowError = pool.QueryRowContext(context, selectQuery, id, now.UnixNano(), now.UnixNano()).Scan(&subject, &token, &created, &expires, &absolute);
+    if (errors.Is(rowError, sql.ErrNoRows)) { return fail(authenticationRequired()); }
+    if (rowError != nil) { return fail(rowError); }
+    return ok(new Session(id, subject, token, time.Unix(0, created), time.Unix(0, expires), time.Unix(0, absolute)));
+  }
+
+  public function rotate(context: contextpkg.Context, id: bstring, subject: bstring): Result<Session> {
+    if (len(subject) > 512 || strings.TrimSpace(subject) != subject) { return fail(errors.New("invalid SQL session subject")); }
+    const old = this.load(context, id)?;
+    const pool = this.ready(context)?;
+    const marker = this.markers(8)?;
+    let idle: int64 = 0;
+    const idleQuery = "SELECT idle_ns FROM kranbelk_sessions WHERE id = " + marker[0];
+    const idleError = pool.QueryRowContext(context, idleQuery, id).Scan(&idle);
+    if (errors.Is(idleError, sql.ErrNoRows)) { return fail(authenticationRequired()); }
+    if (idleError != nil) { return fail(idleError); }
+    if (idle <= 0) { return fail(errors.New("SQL session row has invalid idle duration")); }
+    const now = time.Now();
+    let expires = now.Add(time.Duration(idle));
+    if (old.absoluteExpires().Before(expires)) { expires = old.absoluteExpires(); }
+    const replacement = this.freshSecret();
+    const token = this.freshSecret();
+    const update = "UPDATE kranbelk_sessions SET id = " + marker[0] + ", subject = " + marker[1] +
+      ", csrf_token = " + marker[2] + ", expires_ns = " + marker[3] +
+      " WHERE id = " + marker[4] + " AND csrf_token = " + marker[5] +
+      " AND expires_ns > " + marker[6] + " AND absolute_ns > " + marker[7];
+    const [result, updateError] = pool.ExecContext(context, update, replacement, subject, token, expires.UnixNano(), id, old.csrfToken(), now.UnixNano(), now.UnixNano());
+    if (updateError != nil) { return fail(updateError); }
+    const [changed, countError] = result.RowsAffected();
+    if (countError != nil) { return fail(countError); }
+    if (changed != 1) { return fail(authenticationRequired()); }
+    return ok(new Session(replacement, subject, token, old.created(), expires, old.absoluteExpires()));
+  }
+
+  public function revoke(context: contextpkg.Context, id: bstring): Result<void> {
+    const pool = this.ready(context)?;
+    if (!sessionIDPattern.MatchString(id)) { return fail(authenticationRequired()); }
+    const marker = this.markers(1)?;
+    const query = "DELETE FROM kranbelk_sessions WHERE id = " + marker[0];
+    const [_, deleteError] = pool.ExecContext(context, query, id);
+    if (deleteError != nil) { return fail(deleteError); }
+    return ok();
+  }
+
+  public function prune(context: contextpkg.Context): Result<int64> {
+    const pool = this.ready(context)?;
+    const marker = this.markers(2)?;
+    const query = "DELETE FROM kranbelk_sessions WHERE expires_ns <= " + marker[0] + " OR absolute_ns <= " + marker[1];
+    const now = time.Now().UnixNano();
+    const [result, deleteError] = pool.ExecContext(context, query, now, now);
+    if (deleteError != nil) { return fail(deleteError); }
+    const [removed, countError] = result.RowsAffected();
+    if (countError != nil) { return fail(countError); }
+    return ok(removed);
+  }
+
+  // Bound deleted rows per statement; scheduling and repeated passes belong to the caller.
+  public function pruneBatch(context: contextpkg.Context, limit: int): Result<int64> {
+    if (limit < 1 || limit > 1000) { return fail(errors.New("SQL session prune limit must be between 1 and 1000")); }
+    const pool = this.ready(context)?;
+    const now = time.Now().UnixNano();
+    const backend = this.dialect.backend();
+    if (backend == "mysql" || backend == "mariadb") {
+      // Avoid SELECT shared locks followed by DELETE lock upgrades on InnoDB.
+      const result = pool.ExecContext(context,
+        "DELETE FROM kranbelk_sessions WHERE expires_ns <= ? OR absolute_ns <= ? ORDER BY expires_ns,id LIMIT ?", now, now, limit)?;
+      const removed = result.RowsAffected()?;
+      return this.prunedCount(removed, limit);
+    }
+    const marker = this.markers(5)?;
+    const candidates = "SELECT id FROM kranbelk_sessions WHERE expires_ns <= " + marker[0] +
+      " OR absolute_ns <= " + marker[1] + " ORDER BY expires_ns,id LIMIT " + marker[2];
+    const query = "DELETE FROM kranbelk_sessions WHERE id IN (SELECT id FROM (" + candidates +
+      ") AS kranbelk_expired_sessions) AND (expires_ns <= " + marker[3] + " OR absolute_ns <= " + marker[4] + ")";
+    const result = pool.ExecContext(context, query, now, now, limit, now, now)?;
+    const removed = result.RowsAffected()?;
+    return this.prunedCount(removed, limit);
+  }
+
+  private function prunedCount(removed: int64, limit: int): Result<int64> {
+    if (removed < 0 || removed > int64(limit)) { return fail(errors.New("SQL session prune returned an invalid deletion count")); }
+    return ok(removed);
+  }
+}
+
+function decodeSQLFlash(source: bstring, target: Map<bstring, bstring>): Result<Map<bstring, bstring>> {
+  const decodeError = encoding.Unmarshal(bytes.NewBufferString(source).Bytes(), &target);
+  if (decodeError != nil) { return fail(decodeError); }
+  return ok(target);
+}
+
+export function createSQLSessionStore(database: SQLDatabase, backend: bstring): Result<SQLSessionStore> {
+  if (database == nil) { return fail(errors.New("SQL session database must not be nil")); }
+  const pool = database.native()?;
+  const dialect = new SQLDialect(backend);
+  const marker = dialect.placeholder(1)?;
+  return ok(new SQLSessionStore(database, dialect));
+}

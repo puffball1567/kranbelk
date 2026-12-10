@@ -1,0 +1,27 @@
+import { GenerateTask } from "../app/tasks/reports/generate_task";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function run(): Result<void> {
+  const task = new GenerateTask();
+  const [unimplemented] = task.handle(contextpkg.Background());
+  if (unimplemented == nil || !strings.Contains(unimplemented.Error(), "implement GenerateTask.handle")) { return fail(errors.New("unimplemented task succeeded")); }
+  const [canceled, cancel] = contextpkg.WithCancel(contextpkg.Background());
+  cancel();
+  const [cancellation] = task.handle(canceled);
+  const [expired, release] = contextpkg.WithDeadline(contextpkg.Background(), time.Unix(0, 0));
+  defer release();
+  const [deadline] = task.handle(expired);
+  if (!errors.Is(cancellation, contextpkg.Canceled) || !errors.Is(deadline, contextpkg.DeadlineExceeded)) { return fail(errors.New("generated task lost cancellation or deadline")); }
+  fmt.Println("generated task context contract ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

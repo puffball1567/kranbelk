@@ -1,0 +1,152 @@
+import { Application, AuthenticationOptions, Context, Kernel, ServiceProvider, ServiceResolver, SessionFlashStore, SessionManager, authenticationRequired, createViewSet, defaultFormCSRFOptions, putFormFeedback, takeFormFeedback, validatedFormRequest } from "kranbelk";
+import { CreateReportRequest } from "./requests/create_report_request";
+import { CreateReportFormRequest, inputCreateReportFormRequest } from "./requests/create_report_form_request";
+import { WorkflowUser, InputIssue, workflowUserKey, currentUserKey, reportServiceKey, normalizeReportTitle, reportTitleIssues } from "./workflow";
+import { validSubmissionKey, reportSubmissionConflict } from "./report_submissions";
+import go random from "crypto/rand";
+import go contextpkg from "context";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go os from "os";
+import go strconv from "strconv";
+
+const formFeedbackKey = "report.form";
+struct Feedback { public title: bstring; public error: bstring; public notice: bstring; }
+struct FormPage { public title: bstring; public oldTitle: bstring; public error: bstring; public action: bstring; public token: bstring; public key: bstring; }
+struct ConflictPage { public title: bstring; public checkPath: bstring; public newPath: bstring; }
+struct ReceiptPage { public title: bstring; public id: uint64; public savedTitle: bstring; public notice: bstring; public newPath: bstring; }
+
+function emptyFeedback(): Feedback { return Feedback { title: "", error: "", notice: "" }; }
+function decodeFeedback(payload: byte[]): Result<Feedback> {
+  let raw = emptyFeedback();
+  const failure = encoding.Unmarshal(payload, &raw);
+  if (failure != nil) { return fail(failure); }
+  return ok(raw);
+}
+
+function formPath(app: Application, name: bstring, key: bstring): Result<bstring> {
+  let query = makeMap[bstring, bstring[]](); query["submission"] = [key];
+  return app.urlForQuery(name, makeMap[bstring, bstring](), query);
+}
+function receiptPath(app: Application, id: uint64): Result<bstring> {
+  let parameters = makeMap[bstring, bstring](); parameters["id"] = strconv.FormatUint(id, 10);
+  return app.urlFor("report.receipt", parameters);
+}
+
+export function configureReportForms(kernel: Kernel, verify: (context: Context) => Result<WorkflowUser>,
+    sessions: SessionManager, flash: SessionFlashStore): Result<void> {
+  if (verify == nil || sessions == nil || flash.put == nil || flash.take == nil) { return fail(errors.New("report form configuration is incomplete")); }
+  return kernel.add(ServiceProvider {
+    name: "workflow.forms", register: null, shutdown: null,
+    boot: (app: Application, services: ServiceResolver, context: contextpkg.Context): Result<void> => {
+      const views = createViewSet();
+      views.addPage("report.form", os.DirFS("resources/views"), "layouts/*.html", "pages/report_form.html", "layout")?;
+      views.addPage("report.receipt", os.DirFS("resources/views"), "layouts/*.html", "pages/report_receipt.html", "layout")?;
+      views.addPage("report.conflict", os.DirFS("resources/views"), "layouts/*.html", "pages/report_conflict.html", "layout")?;
+      const forms = app.group("/reports");
+      forms.limitBody(4096)?;
+      forms.use((context: Context): void => { context.setHeader("Cache-Control", "no-store"); context.next(); });
+      const options = AuthenticationOptions { challenge: "Session" };
+      forms.authenticate<WorkflowUser>(workflowUserKey, options, verify)?;
+      forms.authorize<WorkflowUser>(workflowUserKey, options, (context: Context, user: WorkflowUser): Result<boolean> => {
+        const [session, failure] = sessions.current(context);
+        if (errors.Is(failure, authenticationRequired())) { return ok(false); }
+        if (failure != nil) { return fail(failure); }
+        return ok(user.canCreate && session.subject() == user.subject);
+      })?;
+      forms.csrfForm(defaultFormCSRFOptions(), (context: Context): Result<bstring> => {
+        const session = sessions.current(context)?;
+        return ok(session.csrfToken());
+      })?;
+      forms.getNamedResult("report.new", "/new", (context: Context): Result<void> => {
+        const keys = context.queryAll("submission");
+        if (len(keys) == 0) {
+          const destination = formPath(app, "report.new", random.Text())?;
+          context.redirect(303, destination); return ok();
+        }
+        if (len(keys) != 1 || !validSubmissionKey(keys[0])) { context.status(400); return ok(); }
+        const key = keys[0];
+        const scope = context.services()?;
+        const user = scope.get(currentUserKey)?;
+        const service = scope.get(reportServiceKey)?;
+        const saved = service.submission(user, key)?;
+        if (saved != null) {
+          const destination = receiptPath(app, saved.id)?;
+          context.redirect(303, destination); return ok();
+        }
+        const session = sessions.current(context)?;
+        const feedback = takeFormFeedback<Feedback>(flash, context, session, formFeedbackKey + "." + key, emptyFeedback(), decodeFeedback)?;
+        const action = formPath(app, "report.submit", key)?;
+        return views.render(context, 200, "report.form", FormPage {
+          title: "Create report", oldTitle: feedback.title, error: feedback.error, action: action, token: session.csrfToken(), key: key,
+        });
+      })?;
+      const submit = validatedFormRequest<CreateReportFormRequest, InputIssue>(inputCreateReportFormRequest(),
+        (context: Context, input: CreateReportFormRequest): Result<InputIssue[]> => {
+          const keys = context.queryAll("submission");
+          if (!validSubmissionKey(bstring(input.submissionKey)) || len(keys) != 1 || keys[0] != bstring(input.submissionKey)) {
+            return ok([InputIssue { field: "submissionKey", code: "invalid_submission_key" }]);
+          }
+          const title = normalizeReportTitle(input.title)?;
+          input.title = title;
+          return ok(reportTitleIssues(input.title));
+        },
+        (context: Context, input: CreateReportFormRequest, issues: InputIssue[]): Result<void> => {
+          if (issues[0].field == "submissionKey") { context.status(400); return ok(); }
+          const session = sessions.current(context)?;
+          let old = b"";
+          if (len(input.title) <= 256) { old = bstring(input.title); }
+          putFormFeedback<Feedback>(flash, context, session, formFeedbackKey + "." + bstring(input.submissionKey),
+            Feedback { title: old, error: "Title must contain 1–80 characters and at most 256 bytes.", notice: "" })?;
+          const destination = formPath(app, "report.new", bstring(input.submissionKey))?;
+          context.redirect(303, destination);
+          return ok();
+        },
+        (context: Context, input: CreateReportFormRequest): Result<void> => {
+          const scope = context.services()?;
+          const user = scope.get(currentUserKey)?;
+          const service = scope.get(reportServiceKey)?;
+          const key = bstring(input.submissionKey);
+          const [result, failure] = service.createOnce(user, new CreateReportRequest(input.title), key);
+          if (errors.Is(failure, reportSubmissionConflict())) {
+            const checkPath = formPath(app, "report.new", key)?;
+            const newPath = app.urlFor("report.new", makeMap[bstring, bstring]())?;
+            return views.render(context, 409, "report.conflict", ConflictPage {
+              title: "Form already submitted", checkPath: checkPath, newPath: newPath,
+            });
+          }
+          if (failure != nil) { return fail(failure); }
+          const id = strconv.FormatUint(result.id, 10);
+          const destination = receiptPath(app, result.id)?;
+          if (result.delivery == "unknown") { context.redirect(303, destination); return ok(); }
+          let notice = b"Notification queued.";
+          if (result.delivery == "pending") { notice = "Notification delivery is pending. Do not submit this report again."; }
+          // Persistence already succeeded. A cosmetic flash failure must not turn it into a retryable creation error.
+          const session = sessions.current(context)?;
+          const [_] = putFormFeedback<Feedback>(flash, context, session, "report.receipt." + id,
+            Feedback { title: "", error: "", notice: notice });
+          context.redirect(303, destination);
+          return ok();
+        })?;
+      forms.postNamedResult("report.submit", "/new", submit)?;
+      forms.getNamedResult("report.receipt", "/:id", (context: Context): Result<void> => {
+        const [id, invalid] = strconv.ParseUint(context.param("id"), 10, 64);
+        if (invalid != nil || id == 0) { context.status(404); return ok(); }
+        const scope = context.services()?;
+        const user = scope.get(currentUserKey)?;
+        const service = scope.get(reportServiceKey)?;
+        const report = service.owned(user, id)?;
+        if (report == null) { context.status(404); return ok(); }
+        const session = sessions.current(context)?;
+        const [feedback, noticeFailure] = takeFormFeedback<Feedback>(flash, context, session, "report.receipt." + strconv.FormatUint(id, 10), emptyFeedback(), decodeFeedback);
+        let notice = b"Delivery status is unavailable here.";
+        if (noticeFailure == nil && feedback.notice != "") { notice = feedback.notice; }
+        const newPath = app.urlFor("report.new", makeMap[bstring, bstring]())?;
+        return views.render(context, 200, "report.receipt", ReceiptPage {
+          title: "Report saved", id: report.id, savedTitle: report.title, notice: notice, newPath: newPath,
+        });
+      })?;
+      return ok();
+    },
+  });
+}

@@ -1,0 +1,141 @@
+import { SQLDatabase, SQLDialect, SQLOrder, SQLPage, defaultSQLPoolOptions, openSQLDatabaseWithOptions, sqlDialect } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysqldriver from "github.com/go-sql-driver/mysql";
+import go pgxstdlib from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go strconv from "strconv";
+import go time from "time";
+
+function registerBackend(backend: bstring): Result<bstring> {
+  if (backend == "postgres") {
+    sql.Register("kranbelk-postgres", pgxstdlib.GetDefaultDriver());
+    return ok("kranbelk-postgres");
+  }
+  if (backend == "mariadb" || backend == "mysql") {
+    sql.Register("kranbelk-mysql", mysqldriver.MySQLDriver {});
+    return ok("kranbelk-mysql");
+  }
+  return fail(errors.New("KRANBELK_SQL_BACKEND must be postgres, mariadb, or mysql"));
+}
+
+function exercise(database: SQLDatabase, context: contextpkg.Context, dialect: SQLDialect, table: bstring): Result<void> {
+  const pool = database.native()?;
+  const insert = dialect.insertStatement(table, ["id", "title", "version"])?;
+  const selectQuery = dialect.selectStatement(table, ["title", "version"], ["id"])?;
+  const update = dialect.updateStatement(table, ["title", "version"], ["id", "version"])?;
+  const remove = dialect.deleteStatement(table, ["id"])?;
+
+  database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const [_, err] = transaction.ExecContext(context, insert, 1, "金木犀", 1);
+    if (err != nil) { return fail(err); }
+    return ok();
+  })?;
+
+  let title: bstring = ""; let version: int64 = 0;
+  const readError = pool.QueryRowContext(context, selectQuery, 1).Scan(&title, &version);
+  if (readError != nil) { return fail(readError); }
+  if (title != "金木犀" || version != 1) { return fail(errors.New("committed insert was not readable")); }
+
+  const [changed, updateError] = pool.ExecContext(context, update, "updated", 2, 1, 1);
+  if (updateError != nil) { return fail(updateError); }
+  const [affected, affectedError] = changed.RowsAffected();
+  if (affectedError != nil) { return fail(affectedError); }
+  if (affected != 1) { return fail(errors.New("optimistic update did not change one row")); }
+  const [stale, staleError] = pool.ExecContext(context, update, "stale", 3, 1, 1);
+  if (staleError != nil) { return fail(staleError); }
+  const [staleCount, staleCountError] = stale.RowsAffected();
+  if (staleCountError != nil) { return fail(staleCountError); }
+  if (staleCount != 0) { return fail(errors.New("stale version changed a row")); }
+
+  const [_, secondError] = pool.ExecContext(context, insert, 4, "second", 1);
+  if (secondError != nil) { return fail(secondError); }
+  const countQuery = dialect.countStatement(table, ["version"])?;
+  let matching: int64 = 0;
+  const countError = pool.QueryRowContext(context, countQuery, 2).Scan(&matching);
+  if (countError != nil || matching != 1) { return fail(errors.New("filtered count did not match the updated row")); }
+  const pageQuery = dialect.selectPageStatement(table, ["id", "title"], [], [SQLOrder { column: "id", descending: false }], SQLPage { limit: 1, offset: 1 })?;
+  let pageID: int64 = 0; let pageTitle: bstring = "";
+  const pageError = pool.QueryRowContext(context, pageQuery).Scan(&pageID, &pageTitle);
+  if (pageError != nil || pageID != 4 || pageTitle != "second") { return fail(errors.New("ordered second page did not select the expected row")); }
+
+  database.withRollbackTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const [_, err] = transaction.ExecContext(context, insert, 2, "temporary", 1);
+    if (err != nil) { return fail(err); }
+    return ok();
+  })?;
+  let absent: bstring = ""; let absentVersion: int64 = 0;
+  const rolledBack = pool.QueryRowContext(context, selectQuery, 2).Scan(&absent, &absentVersion);
+  if (!errors.Is(rolledBack, sql.ErrNoRows)) { return fail(errors.New("rollback-only transaction persisted its insert")); }
+
+  const intentional = errors.New("rollback requested");
+  const [failure] = database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const [_, err] = transaction.ExecContext(context, insert, 3, "failed", 1);
+    if (err != nil) { return fail(err); }
+    return fail(intentional);
+  });
+  if (!errors.Is(failure, intentional)) { return fail(errors.New("transaction callback failure was lost")); }
+  const failedRow = pool.QueryRowContext(context, selectQuery, 3).Scan(&absent, &absentVersion);
+  if (!errors.Is(failedRow, sql.ErrNoRows)) { return fail(errors.New("failed transaction persisted its insert")); }
+
+  const [deleted, deleteError] = pool.ExecContext(context, remove, 1);
+  if (deleteError != nil) { return fail(deleteError); }
+  const [deleteCount, deleteCountError] = deleted.RowsAffected();
+  if (deleteCountError != nil) { return fail(deleteCountError); }
+  if (deleteCount != 1) { return fail(errors.New("delete did not remove one row")); }
+  const deletedRow = pool.QueryRowContext(context, selectQuery, 1).Scan(&absent, &absentVersion);
+  if (!errors.Is(deletedRow, sql.ErrNoRows)) { return fail(errors.New("deleted row was still readable")); }
+  const [_, secondDeleteError] = pool.ExecContext(context, remove, 4);
+  if (secondDeleteError != nil) { return fail(secondDeleteError); }
+
+  const [canceled, stop] = contextpkg.WithCancel(context);
+  stop();
+  const [cancelError] = database.withTransaction(canceled, nil, (transaction: *sql.Tx): Result<void> => {
+    return fail(errors.New("canceled transaction reached its callback"));
+  });
+  if (!errors.Is(cancelError, contextpkg.Canceled)) { return fail(errors.New("canceled transaction was not rejected")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const backend = os.Getenv("KRANBELK_SQL_BACKEND");
+  const source = os.Getenv("KRANBELK_SQL_DSN");
+  if (source == "") { return fail(errors.New("KRANBELK_SQL_DSN must name a disposable test database")); }
+  const driver = registerBackend(backend)?;
+  const dialect = sqlDialect(backend)?;
+  const [context, cancel] = contextpkg.WithTimeout(contextpkg.Background(), 30 * time.Second);
+  defer cancel();
+  let poolOptions = defaultSQLPoolOptions();
+  poolOptions.maxOpenConns = 4;
+  poolOptions.maxIdleConns = 2;
+  poolOptions.connMaxLifetime = 5 * time.Minute;
+  poolOptions.connMaxIdleTime = time.Minute;
+  const database = openSQLDatabaseWithOptions(context, driver, source, poolOptions)?;
+  const pool = database.native()?;
+
+  // This identifier contains only a fixed prefix and decimal digits.
+  const table = "kranbelk_probe_" + strconv.FormatInt(time.Now().UnixNano(), 10);
+  const tableName = dialect.quoteIdentifier(table)?;
+  let create: bstring = "CREATE TABLE " + tableName + " (id BIGINT PRIMARY KEY, title TEXT NOT NULL, version BIGINT NOT NULL)";
+  if (backend != "postgres") {
+    create = "CREATE TABLE " + tableName + " (id BIGINT PRIMARY KEY, title VARCHAR(200) NOT NULL, version BIGINT NOT NULL) ENGINE=InnoDB";
+  }
+  const [_, createError] = pool.ExecContext(context, create);
+  if (createError != nil) { const [_] = database.close(); return fail(createError); }
+  const [workError] = exercise(database, context, dialect, table);
+  const [cleanupContext, cleanupCancel] = contextpkg.WithTimeout(contextpkg.Background(), 5 * time.Second);
+  const [_, dropError] = pool.ExecContext(cleanupContext, "DROP TABLE " + tableName);
+  cleanupCancel();
+  const [closeError] = database.close();
+  const combined = errors.Join(workError, dropError, closeError);
+  if (combined != nil) { return fail(combined); }
+  fmt.Println("kranbelk " + backend + " SQL integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

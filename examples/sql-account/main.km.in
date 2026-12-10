@@ -1,0 +1,1770 @@
+import { PasswordResetTicket, PasswordResetBroker } from "kranbelk";
+import { Context, PasswordHasher, PasswordCredential, PasswordResetChallenge, AccountRole, SQLDatabase, SQLDialect, AuthenticationOptions, PrincipalKey, Session, createMemorySessionStore, createSessionManager, createCredentialSessions, defaultSessionOptions, createApplication, openSQLDatabase, createPBKDF2PasswordHasher, createAccountRegistrar, createPasswordChanger, createAccountRoleChanger, createPasswordResetBrokerWithClock, defaultPasswordResetOptions, accountAlreadyExists, credentialsChanged, accountRoleForbidden, passwordResetRejected } from "kranbelk";
+import { SQLAccountStore, createSQLAccountStore, createSQLAccountStoreWithClock, sqlAccountSchema } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import { RecoveryAddressChallenge, createRecoveryAddressBrokerWithClock, defaultRecoveryAddressOptions, recoveryAddressRejected, createFakeMailTransport, createPasswordResetMailer, PasswordResetMailOptions } from "kranbelk";
+import { sqlAccountRecoverySchema } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import { TOTPFactor, TOTPOptions, createTOTPSecret, totpCode, createTOTPVerifierWithClock, defaultTOTPOptions, authenticationRequired } from "kranbelk";
+import { sqlAccountTOTPSchema } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import { TOTPVerification, createRecoveryCodeVerifier, createRecoveryCodes, recoveryCodeDigest } from "kranbelk";
+import { SQLRecoveryCodeBatch, SQLTOTPSetup, SQLTOTPReplacement, SQLTOTPChange, SQLTOTPSetupOptions, defaultSQLTOTPSetupOptions, sqlAccountTOTPSetupSchema, sqlAccountRecoveryCodeSchema } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import { SQLAccountAuditContext, sqlAccountAuditSchema } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import { OutboxOptions, defaultOutboxOptions, outboxFull, outboxLeaseLost, outboxFailureChanged, SecurityEvent, Notification, createFakeNotificationChannel, createNotificationDispatcher } from "kranbelk";
+import { sqlAccountNotificationSchema, sqlAccountNotificationFailureSchema, createSQLAccountEventOutbox, createSQLAccountEventOutboxWithClock, SQLAccountEventRead, SQLAccountEventLease } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go sha256 from "crypto/sha256";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysql from "github.com/go-sql-driver/mysql";
+import go postgres from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go url from "net/url";
+import go strings from "strings";
+import go sqlite from "modernc.org/sqlite";
+import go time from "time";
+
+function checkedNoticeLease(read: SQLAccountEventRead): Result<SQLAccountEventLease> {
+  const lease = read.lease;
+  if (!read.found || lease == null) { return fail(errors.New("expected a claimed account notice lease")); }
+  return ok(lease);
+}
+
+function checkedCredential(store: SQLAccountStore, context: contextpkg.Context, subject: bstring): Result<PasswordCredential> {
+  const value = store.credential(context, subject)?;
+  if (value == null) { return fail(errors.New("expected an existing fixture account")); }
+  return ok(value);
+}
+
+function checkedRole(store: SQLAccountStore, context: contextpkg.Context, subject: bstring): Result<AccountRole> {
+  const value = store.role(context, subject)?;
+  if (value == null) { return fail(errors.New("expected an existing fixture role")); }
+  return ok(value);
+}
+
+function checkedResetTicket(broker: PasswordResetBroker, subject: bstring): Result<PasswordResetTicket> {
+  const ticket = broker.issue(subject)?;
+  if (ticket == null) { return fail(errors.New("expected a reset ticket for the existing test account")); }
+  return ok(ticket);
+}
+
+function require(value: boolean, message: bstring): Result<void> { if (!value) { return fail(errors.New(message)); } return ok(); }
+function closeDatabase(database: SQLDatabase): void { const [_] = database.close(); }
+function install(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountSchema(backend)?;
+  for (const statement of schema) { const created = pool.Exec(statement)?; }
+  return ok();
+}
+function dropFixture(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_accounts");
+}
+function installRecovery(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountRecoverySchema(backend)?;
+  for (const statement of schema) { const created = pool.Exec(statement)?; }
+  return ok();
+}
+function dropRecovery(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_account_recovery");
+}
+function installTOTP(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountTOTPSchema(backend)?;
+  for (const statement of schema) { const created = pool.Exec(statement)?; }
+  return ok();
+}
+function dropTOTP(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_account_totp");
+}
+function installRecoveryCodes(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountRecoveryCodeSchema(backend)?; let created = 0;
+  for (const statement of schema) {
+    const [_, failure] = pool.Exec(statement);
+    if (failure != nil) {
+      if (created == 1) { const dropped = pool.Exec("DROP TABLE kranbelk_sql_account_backup_sets")?; }
+      return fail(failure);
+    }
+    created += 1;
+  }
+  return ok();
+}
+function dropRecoveryCodes(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, codes] = pool.Exec("DROP TABLE kranbelk_sql_account_backup_codes");
+  const [_, sets] = pool.Exec("DROP TABLE kranbelk_sql_account_backup_sets");
+}
+function installAudit(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountAuditSchema(backend)?;
+  for (const statement of schema) { const created = pool.Exec(statement)?; } return ok();
+}
+function dropAudit(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_account_audit");
+}
+function auditCount(database: SQLDatabase): Result<int> {
+  const pool = database.native()?; let count = 0;
+  pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_audit").Scan(&count)?; return ok(count);
+}
+
+function installTOTPSetups(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountTOTPSetupSchema(backend)?;
+  for (const statement of schema) { const created = pool.Exec(statement)?; }
+  return ok();
+}
+function dropTOTPSetups(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_account_totp_setups");
+}
+function installWriteFailure(database: SQLDatabase, backend: bstring, expectedVersion: bstring): Result<void> {
+  const pool = database.native()?;
+  if (backend == "postgres") {
+    const functionCreated = pool.Exec("CREATE FUNCTION kranbelk_test_account_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.credential_version <> OLD.credential_version THEN RAISE EXCEPTION 'private fixture write failure'; END IF; RETURN NEW; END $$")?;
+    const [_, failure] = pool.Exec("CREATE TRIGGER kranbelk_test_account_failure BEFORE UPDATE ON kranbelk_sql_accounts FOR EACH ROW EXECUTE FUNCTION kranbelk_test_account_failure()");
+    if (failure != nil) { const dropped = pool.Exec("DROP FUNCTION kranbelk_test_account_failure()")?; return fail(failure); }
+  } else if (backend == "mysql") {
+    // MySQL binary logging can require SUPER for triggers. A temporary CHECK
+    // constraint injects the same failure using the fixture's normal ALTER grant.
+    require(len(expectedVersion) == 52 && strings.Trim(expectedVersion, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == "", "invalid failure-fixture version")?;
+    const key = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:recovery-account").Bytes()));
+    const created = pool.Exec("ALTER TABLE kranbelk_sql_accounts ADD CONSTRAINT kranbelk_test_account_failure CHECK (account_ref <> '" + key + "' OR credential_version = '" + expectedVersion + "')")?;
+  } else if (backend == "sqlite") {
+    const created = pool.Exec("CREATE TRIGGER kranbelk_test_account_failure BEFORE UPDATE OF credential_version ON kranbelk_sql_accounts WHEN NEW.credential_version <> OLD.credential_version BEGIN SELECT RAISE(ABORT, 'private fixture write failure'); END")?;
+  } else {
+    const created = pool.Exec("CREATE TRIGGER kranbelk_test_account_failure BEFORE UPDATE ON kranbelk_sql_accounts FOR EACH ROW BEGIN IF NEW.credential_version <> OLD.credential_version THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='private fixture write failure'; END IF; END")?;
+  }
+  return ok();
+}
+function dropWriteFailure(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; let suffix: bstring = ""; if (backend == "postgres") { suffix = " ON kranbelk_sql_accounts"; }
+  if (backend == "mysql") { const dropped = pool.Exec("ALTER TABLE kranbelk_sql_accounts DROP CHECK kranbelk_test_account_failure")?; return ok(); }
+  const dropped = pool.Exec("DROP TRIGGER kranbelk_test_account_failure" + suffix)?;
+  if (backend == "postgres") { const removed = pool.Exec("DROP FUNCTION kranbelk_test_account_failure()")?; }
+  return ok();
+}
+function policy(password: bstring): Result<void> {
+  if (len(password) < 16) { return fail(errors.New("fixture password policy rejected input")); } return ok();
+}
+// Fast deterministic test-only hasher for adversarial/concurrency fixtures.
+// Production wiring below separately uses the framework's PBKDF2 implementation.
+function fixtureHash(password: bstring): Result<bstring> { return ok(fmt.Sprintf("fixture$%x", sha256.Sum256(bytes.NewBufferString(password).Bytes()))); }
+function fixturePasswords(): PasswordHasher {
+  return PasswordHasher {
+    hash: fixtureHash,
+    verify: (password: bstring, encoded: bstring): Result<boolean> => { const value = fixtureHash(password)?; return ok(value == encoded); },
+    needsRehash: (encoded: bstring): Result<boolean> => { return ok(false); },
+  };
+}
+function productionFlow(store: SQLAccountStore, context: contextpkg.Context): Result<void> {
+  const passwords = createPBKDF2PasswordHasher()?;
+  const registrar = createAccountRegistrar(passwords, store.registrationAdapter(context, "reader"), (subject: bstring, password: bstring): Result<void> => { return policy(password); })?;
+  registrar.register("production-example", "first-fixture-password")?;
+  const initial = checkedCredential(store, context, "production-example")?;
+  require(initial.passwordHash() != "first-fixture-password", "registration persisted plaintext")?;
+  const verified = passwords.verify("first-fixture-password", initial.passwordHash())?; require(verified, "stored production hash did not verify")?;
+  const changer = createPasswordChanger(passwords, store.passwordChangeAdapter(context), policy)?;
+  changer.change("production-example", "first-fixture-password", "replacement-fixture-password")?;
+  const changed = checkedCredential(store, context, "production-example")?;
+  const previous = passwords.verify("first-fixture-password", changed.passwordHash())?;
+  const replacement = passwords.verify("replacement-fixture-password", changed.passwordHash())?;
+  require(!previous && replacement && changed.version() != initial.version(), "production password change kept old credentials")?;
+  return ok();
+}
+function verifySessions(store: SQLAccountStore, context: contextpkg.Context, mutate: (subject: bstring) => Result<void>): Result<void> {
+  return verifySessionsFor(store, context, "session-account", mutate);
+}
+function verifySessionsFor(store: SQLAccountStore, context: contextpkg.Context, subject: bstring, mutate: (subject: bstring) => Result<void>): Result<void> {
+  const inserted = store.registrationAdapter(context, "reader").insert(subject, "initial-session-hash")?;
+  const memory = createMemorySessionStore(20)?;
+  let options = defaultSessionOptions(); options.cookieName = "sql-account-session-check"; options.secure = false;
+  const manager = createSessionManager(options, memory.adapter())?;
+  const binding = createCredentialSessions(manager, memory.attributeAdapter(), store.version)?;
+  const app = createApplication();
+  app.getResult("/bootstrap", (request: Context): Result<void> => { const session = manager.start(request, "")?; request.status(204); return ok(); });
+  app.postResult("/login", (request: Context): Result<void> => {
+    const current = checkedCredential(store, request.requestContext(), subject)?;
+    const session = binding.rotate(request, subject, current.version())?; request.status(204); return ok();
+  });
+  const guarded = app.group("/protected");
+  guarded.authenticate<Session>(PrincipalKey<Session> { name: "sql.account.session" }, AuthenticationOptions { challenge: "Session" }, binding.authenticate)?;
+  guarded.getResult("", (request: Context): Result<void> => { request.status(204); return ok(); });
+  const client = app.testClient(); const bootstrap = client.get("/bootstrap")?;
+  const login = client.request("POST", "/login", "", makeMap[bstring, bstring]())?; const before = client.get("/protected")?;
+  mutate(subject)?;
+  const after = client.get("/protected")?;
+  require(bootstrap.status() == 204 && login.status() == 204 && before.status() == 204 && after.status() == 401, "account mutation did not invalidate credential-bound session")?;
+  return ok();
+}
+function exerciseRecovery(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  let now = time.Now().UTC().Truncate(time.Millisecond);
+  const clock = (): time.Time => { return now; };
+  const base = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const store = base.withAudit(strings.Repeat("r", 32), SQLAccountAuditContext { actor: "fixture-operator", source: "192.0.2.66", correlation: "fixture-account-mutation" })?;
+  installAudit(database, backend)?; defer dropAudit(database);
+  const other = createSQLAccountStoreWithClock(peer, backend, clock)?;
+  const [_, absentSchema] = store.passwordResetRecipients(context).load("production-example");
+  require(absentSchema != nil, "recovery factory implicitly installed migration")?;
+  installRecovery(database, backend)?; defer dropRecovery(database);
+  const inserted = store.registrationAdapter(context, "reader").insert("recovery-account", "initial-recovery-hash")?;
+  const initial = checkedCredential(store, context, "recovery-account")?;
+  const recipients = store.passwordResetRecipients(context);
+  const missing = recipients.load("missing")?; const absent = recipients.load("recovery-account")?;
+  require(missing == null && absent == null, "unconfirmed account acquired a reset destination")?;
+  const addresses = store.recoveryAddressAdapter(context);
+  const broker = createRecoveryAddressBrokerWithClock(addresses, defaultRecoveryAddressOptions(), clock)?;
+  verifySessions(store, context, (subject: bstring): Result<void> => {
+    const current = checkedCredential(store, context, subject)?;
+    const ticket = broker.issue(subject, "session@example.test", current.version())?;
+    return broker.confirm(subject, ticket.token(), current.version());
+  })?;
+  verifySessions(store, context, (subject: bstring): Result<void> => {
+    const current = checkedCredential(store, context, subject)?;
+    const removed = store.removeRecoveryAddress(context, current)?;
+    return require(removed, "session removal fixture was absent");
+  })?;
+  const first = broker.issue("recovery-account", "first@example.test", initial.version())?;
+  const second = broker.issue("recovery-account", "second@example.test", initial.version())?;
+  const stillAbsent = recipients.load("recovery-account")?; require(stillAbsent == null, "pending address was published before confirmation")?;
+  const [superseded] = broker.confirm("recovery-account", first.token(), initial.version());
+  require(errors.Is(superseded, recoveryAddressRejected()), "superseded ownership proof remained usable")?;
+  const reset = store.passwordResetAdapter(context);
+  const oldReset = reset.save(initial, strings.Repeat("a", 64), now.Add(time.Minute))?; require(oldReset, "confirmation reset fixture was not saved")?;
+  installWriteFailure(database, backend, initial.version())?;
+  const [writeFailure] = broker.confirm("recovery-account", second.token(), initial.version());
+  dropWriteFailure(database, backend)?;
+  const rollbackRecipient = recipients.load("recovery-account")?;
+  const rollbackProof = addresses.find("recovery-account")?; const rollbackReset = reset.find("recovery-account")?;
+  const rollbackCredential = checkedCredential(store, context, "recovery-account")?;
+  require(writeFailure != nil && rollbackRecipient == null && rollbackProof != null && rollbackReset != null && rollbackCredential.version() == initial.version(), "failed credential write committed earlier destination/proof changes")?;
+  broker.confirm("recovery-account", second.token(), initial.version())?;
+  const confirmed = other.passwordResetRecipients(context).load("recovery-account")?;
+  const current = checkedCredential(store, context, "recovery-account")?;
+  const clearedReset = reset.find("recovery-account")?; const consumed = addresses.find("recovery-account")?;
+  require(confirmed != null && confirmed.address() == "second@example.test" && confirmed.version() == current.version() && current.version() != initial.version() && clearedReset == null && consumed == null, "confirmation did not atomically publish/version/revoke")?;
+  const [replay] = broker.confirm("recovery-account", second.token(), initial.version());
+  require(errors.Is(replay, recoveryAddressRejected()), "ownership proof replay succeeded")?;
+  const pending = broker.issue("recovery-account", "pending@example.test", current.version())?;
+  const existing = recipients.load("recovery-account")?;
+  if (existing == null) { return fail(errors.New("expected a confirmed reset recipient for the test account")); }
+  require(existing.address() == "second@example.test", "unconfirmed replacement hid or changed current destination")?;
+  const changed = store.passwordChangeAdapter(context).replace(current, "changed-recovery-hash")?;
+  const [oldVersion] = broker.confirm("recovery-account", pending.token(), current.version());
+  const stalePending = addresses.find("recovery-account")?;
+  const retained = recipients.load("recovery-account")?;
+  if (retained == null) { return fail(errors.New("expected a confirmed reset recipient for the test account")); }
+  const afterPassword = checkedCredential(store, context, "recovery-account")?;
+  require(changed && errors.Is(oldVersion, recoveryAddressRejected()) && stalePending == null && retained.address() == "second@example.test" && retained.version() == afterPassword.version(), "credential change revived pending proof or lost confirmed destination")?;
+  const expiring = broker.issue("recovery-account", "expiry@example.test", afterPassword.version())?;
+  now = expiring.expires();
+  const [expired] = broker.confirm("recovery-account", expiring.token(), afterPassword.version());
+  require(errors.Is(expired, recoveryAddressRejected()), "exact ownership expiry was accepted")?;
+  now = now.Add(time.Hour);
+  const saved = addresses.save(afterPassword, "Writer@EXAMPLE.test", strings.Repeat("b", 64), now.Add(time.Minute))?; require(saved, "ownership writer fixture not saved")?;
+  const proof = addresses.find("recovery-account")?;
+  if (proof == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  const wrongCase = new RecoveryAddressChallenge(proof.subject(), "writer@example.test", proof.version(), proof.digest(), proof.expires());
+  const wrongDigest = new RecoveryAddressChallenge(proof.subject(), proof.address(), proof.version(), strings.Repeat("c", 64), proof.expires());
+  const wrongExpiry = new RecoveryAddressChallenge(proof.subject(), proof.address(), proof.version(), proof.digest(), proof.expires().Add(time.Millisecond));
+  const caseAccepted = addresses.replace(wrongCase)?; const digestAccepted = addresses.replace(wrongDigest)?; const expiryAccepted = addresses.replace(wrongExpiry)?;
+  require(!caseAccepted && !digestAccepted && !expiryAccepted, "ownership CAS used a SQL-folded/partial proof")?;
+  const late = createSQLAccountStoreWithClock(database, backend, (): time.Time => { return proof.expires(); })?;
+  const lateAccepted = late.recoveryAddressAdapter(context).replace(proof)?; require(!lateAccepted, "ownership writer accepted an expired proof after broker check")?;
+  let sampled = false; let blocked = false;
+  const waiting = createSQLAccountStoreWithClock(peer, backend, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLAccountStoreWithClock(database, backend, (): time.Time => {
+    const [deadline, stop] = contextpkg.WithTimeout(context, 40 * time.Millisecond); defer stop();
+    const [_, failure] = waiting.recoveryAddressAdapter(deadline).save(afterPassword, "blocked@example.test", strings.Repeat("d", 64), now.Add(time.Minute)); blocked = failure != nil;
+    return now;
+  })?;
+  const held = holding.recoveryAddressAdapter(context).save(afterPassword, "Writer@EXAMPLE.test", proof.digest(), proof.expires())?;
+  require(held && blocked && !sampled, "ownership clock ran before acquiring account lock")?;
+  const invalidClock = createSQLAccountStoreWithClock(database, backend, (): time.Time => { return time.Unix(-1, 0); })?;
+  const [_, clockFailure] = invalidClock.recoveryAddressAdapter(context).save(afterPassword, "invalid@example.test", proof.digest(), proof.expires());
+  const afterFailure = addresses.find("recovery-account")?;
+  if (afterFailure == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  require(clockFailure != nil && afterFailure.address() == proof.address() && afterFailure.digest() == proof.digest(), "failed ownership save changed pending proof")?;
+  const [_, badMailbox] = addresses.save(afterPassword, "bad\r\nBcc: bad@example.test", proof.digest(), proof.expires());
+  const [_, longLifetime] = addresses.save(afterPassword, "valid@example.test", proof.digest(), now.Add(2 * time.Hour));
+  const [_, invalidProof] = addresses.replace(new RecoveryAddressChallenge("", "", "", "", time.Time {}));
+  const [_, invalidCredential] = addresses.save(new PasswordCredential("", "", ""), "valid@example.test", proof.digest(), proof.expires());
+  const [_, nilRemoval] = store.removeRecoveryAddress(context, null);
+  const [_, invalidSchema] = sqlAccountRecoverySchema("unknown");
+  require(badMailbox != nil && longLifetime != nil && invalidProof != nil && invalidCredential != nil && nilRemoval != nil && invalidSchema != nil, "ownership accepted invalid inputs")?;
+  const oldRemoval = store.removeRecoveryAddress(context, initial)?; require(!oldRemoval, "stale credential removed destination")?;
+  installWriteFailure(database, backend, afterPassword.version())?;
+  const [_, failedRemoval] = store.removeRecoveryAddress(context, afterPassword);
+  dropWriteFailure(database, backend)?;
+  const keptRecipient = recipients.load("recovery-account")?;
+  if (keptRecipient == null) { return fail(errors.New("expected a confirmed reset recipient for the test account")); }
+  const keptProof = addresses.find("recovery-account")?;
+  require(failedRemoval != nil && keptRecipient.address() == "second@example.test" && keptProof != null, "failed removal committed an earlier destination/proof deletion")?;
+  const removed = store.removeRecoveryAddress(context, afterPassword)?;
+  const afterRemoval = recipients.load("recovery-account")?; const removedPending = addresses.find("recovery-account")?;
+  const removedCredential = checkedCredential(store, context, "recovery-account")?;
+  require(removed && afterRemoval == null && removedPending == null && removedCredential.version() != afterPassword.version(), "removal did not atomically revoke destination/proof/version")?;
+  const repeated = store.removeRecoveryAddress(context, removedCredential)?; require(!repeated, "empty destination removal reported a mutation")?;
+  // A real broker/mail transport composition only selects a confirmed address.
+  const deliveryStore = createSQLAccountStore(database, backend)?;
+  const resetBroker = createPasswordResetBrokerWithClock(fixturePasswords(), deliveryStore.passwordResetAdapter(context), policy, defaultPasswordResetOptions(), (): time.Time => { return time.Now(); })?;
+  const mail = createFakeMailTransport();
+  const mailer = createPasswordResetMailer(resetBroker, recipients, mail.adapter(), PasswordResetMailOptions { sender: "sender@example.test", resetURL: "https://example.test/reset" })?;
+  mailer.send(context, "recovery-account")?; require(len(mail.messages()) == 0, "removed destination received reset mail")?;
+  const finalTicket = broker.issue("recovery-account", "final@example.test", removedCredential.version())?;
+  broker.confirm("recovery-account", finalTicket.token(), removedCredential.version())?;
+  mailer.send(context, "recovery-account")?;
+  const messages = mail.messages(); require(len(messages) == 1 && len(messages[0].to) == 1 && messages[0].to[0] == "final@example.test", "confirmed destination was not selected for reset delivery")?;
+  // Account incarnation is independent of the mutable credential version.
+  // Application deletion/recreation must not inherit an orphaned address.
+  const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?;
+  const key = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:recovery-account").Bytes()));
+  const deleted = pool.Exec("DELETE FROM kranbelk_sql_accounts WHERE account_ref=" + marker, key)?;
+  const recreated = store.registrationAdapter(context, "reader").insert("recovery-account", "recreated-hash")?;
+  const orphaned = recipients.load("recovery-account")?; const orphanedPending = addresses.find("recovery-account")?;
+  require(recreated && orphaned == null && orphanedPending == null, "recreated account inherited orphaned recovery state")?;
+  const recreatedCredential = checkedCredential(store, context, "recovery-account")?;
+  const newTicket = broker.issue("recovery-account", "new-owner@example.test", recreatedCredential.version())?;
+  const notInherited = recipients.load("recovery-account")?; require(notInherited == null, "new pending proof restored old destination")?;
+  broker.confirm("recovery-account", newTicket.token(), recreatedCredential.version())?;
+  const freshRecipient = recipients.load("recovery-account")?;
+  if (freshRecipient == null) { return fail(errors.New("expected a confirmed reset recipient for the test account")); }
+  require(freshRecipient.address() == "new-owner@example.test", "new account incarnation could not enroll destination")?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const altered = pool.Exec("ALTER TABLE kranbelk_sql_account_recovery ENGINE=MyISAM")?;
+    const [_, unsafeRead] = recipients.load("recovery-account");
+    const unsafeCredential = checkedCredential(store, context, "recovery-account")?;
+    const [_, unsafeWrite] = store.removeRecoveryAddress(context, unsafeCredential);
+    const restored = pool.Exec("ALTER TABLE kranbelk_sql_account_recovery ENGINE=InnoDB")?;
+    require(unsafeRead != nil && unsafeWrite != nil, "nontransactional recovery table was accepted")?;
+  }
+  const auditPool = database.native()?; let changedEvents = 0; let removedEvents = 0;
+  auditPool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_audit WHERE action='reset_address_change'").Scan(&changedEvents)?;
+  auditPool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_audit WHERE action='reset_address_remove'").Scan(&removedEvents)?;
+  require(changedEvents > 0 && removedEvents > 0, "recovery destination changes/removal lacked atomic events")?;
+  fmt.Println("kranbelk SQL account confirmed recovery destinations ok: " + backend); return ok();
+}
+function verifyTOTPLogin(store: SQLAccountStore, context: contextpkg.Context, at: time.Time): Result<void> {
+  const passwords = fixturePasswords(); const subject: bstring = "mfa-http-account";
+  const encoded = passwords.hash("mfa-http-fixture-password")?;
+  const inserted = store.registrationAdapter(context, "reader").insert(subject, encoded)?;
+  const initial = checkedCredential(store, context, subject)?; const secret = createTOTPSecret();
+  const id = store.configureTOTP(context, initial, secret)?;
+  const options = TOTPOptions { digits: 8, skew: 0 };
+  const resolve = (account: bstring, version: bstring): Result<bstring> => {
+    if (account != subject || version != id) { return fail(errors.New("unexpected login-factor lookup")); } return ok(secret);
+  };
+  const memory = createMemorySessionStore(20)?;
+  let cookies = defaultSessionOptions(); cookies.cookieName = "sql-totp-login"; cookies.secure = false;
+  const manager = createSessionManager(cookies, memory.adapter())?;
+  const sessions = createCredentialSessions(manager, memory.attributeAdapter(), store.version)?;
+  const app = createApplication();
+  app.onError((request: Context, failure: error): void => {
+    request.setHeader("Cache-Control", "no-store");
+    if (errors.Is(failure, authenticationRequired())) { request.setHeader("WWW-Authenticate", "Session"); request.status(401); return; }
+    request.status(500);
+  });
+  app.getResult("/bootstrap", (request: Context): Result<void> => { const session = manager.start(request, "")?; request.status(204); return ok(); });
+  app.postResult("/login", (request: Context): Result<void> => {
+    // Retain the credential snapshot BEFORE looking up authoritative enrollment.
+    const credential = store.credential(request.requestContext(), subject)?;
+    if (credential == null) { return fail(authenticationRequired()); }
+    const matched = passwords.verify("mfa-http-fixture-password", credential.passwordHash())?;
+    if (!matched) { return fail(authenticationRequired()); }
+    const factorVersion = store.totpVersion(request.requestContext(), subject)?;
+    if (factorVersion != "") {
+      const verifier = createTOTPVerifierWithClock(store.totpAdapter(request.requestContext(), resolve), options, (): time.Time => { return at; })?;
+      const proof = verifier.verify(subject, request.header("X-Fixture-TOTP"))?;
+      if (proof.version() != factorVersion) { return fail(authenticationRequired()); }
+    }
+    const session = sessions.rotate(request, subject, credential.version())?; request.status(204); return ok();
+  });
+  const guarded = app.group("/protected");
+  guarded.authenticate<Session>(PrincipalKey<Session> { name: "sql.totp.login" }, AuthenticationOptions { challenge: "Session" }, sessions.authenticate)?;
+  guarded.getResult("", (request: Context): Result<void> => { request.status(204); return ok(); });
+  const client = app.testClient(); const started = client.get("/bootstrap")?;
+  const noFactor = client.request("POST", "/login", "", makeMap[bstring, bstring]())?;
+  const stillAnonymous = client.get("/protected")?;
+  let headers = makeMap[bstring, bstring](); const code = totpCode(secret, at, options)?; headers["X-Fixture-TOTP"] = code;
+  const login = client.request("POST", "/login", "", headers)?; const protectedResponse = client.get("/protected")?;
+  const replayClient = app.testClient(); const replayStart = replayClient.get("/bootstrap")?;
+  const replay = replayClient.request("POST", "/login", "", headers)?;
+  require(started.status() == 204 && noFactor.status() == 401 && stillAnonymous.status() == 401 && login.status() == 204 && protectedResponse.status() == 204 && replay.status() == 401, fmt.Sprintf("password/TOTP login statuses: bootstrap=%d missing=%d anonymous=%d login=%d protected=%d replay=%d", started.status(), noFactor.status(), stillAnonymous.status(), login.status(), protectedResponse.status(), replay.status()))?;
+  return ok();
+}
+function verifyRecoveryLogin(store: SQLAccountStore, subject: bstring, codes: bstring[], otp: bstring,
+    renew: (request: Context) => Result<SQLRecoveryCodeBatch>): Result<void> {
+  const memory = createMemorySessionStore(20)?; let options = defaultSessionOptions(); options.cookieName = "sql-backup-login"; options.secure = false;
+  const manager = createSessionManager(options, memory.adapter())?;
+  const sessions = createCredentialSessions(manager, memory.attributeAdapter(), store.version)?;
+  const passwords = fixturePasswords(); const app = createApplication();
+  app.onError((request: Context, failure: error): void => {
+    request.setHeader("Cache-Control", "no-store");
+    if (errors.Is(failure, authenticationRequired())) { request.setHeader("WWW-Authenticate", "Session"); request.status(401); return; }
+    request.status(500);
+  });
+  app.getResult("/bootstrap", (request: Context): Result<void> => { const session = manager.start(request, "")?; request.status(204); return ok(); });
+  app.postResult("/login", (request: Context): Result<void> => {
+    const credential = store.credential(request.requestContext(), subject)?;
+    if (credential == null) { return fail(authenticationRequired()); }
+    const matched = passwords.verify("backup-fixture-password", credential.passwordHash())?;
+    if (!matched) { return fail(authenticationRequired()); }
+    const factor = store.totpVersion(request.requestContext(), subject)?;
+    const active = store.recoveryCodeVersion(request.requestContext(), subject)?;
+    if (factor == "" || active == "") { return fail(authenticationRequired()); }
+    const verifier = createRecoveryCodeVerifier(store.recoveryCodeAdapter(request.requestContext()))?;
+    const proof = verifier.verify(subject, active, request.header("X-Fixture-Recovery"))?;
+    if (proof.version() != active) { return fail(authenticationRequired()); }
+    const session = sessions.rotate(request, subject, credential.version())?; request.status(204); return ok();
+  });
+  const guarded = app.group("/protected");
+  guarded.authenticate<Session>(PrincipalKey<Session> { name: "sql.backup.login" }, AuthenticationOptions { challenge: "Session" }, sessions.authenticate)?;
+  guarded.getResult("", (request: Context): Result<void> => { request.status(204); return ok(); });
+  guarded.postResult("/issue", (request: Context): Result<void> => {
+    const batch = renew(request)?;
+    const renewed = sessions.rotate(request, subject, batch.credentialVersion())?;
+    request.setHeader("Cache-Control", "no-store"); request.json(200, { codes: batch.codes(), csrfToken: renewed.csrfToken() }); return ok();
+  });
+  const first = app.testClient(); const second = app.testClient(); const replayClient = app.testClient();
+  const started = first.get("/bootstrap")?; const secondStart = second.get("/bootstrap")?; const replayStart = replayClient.get("/bootstrap")?;
+  const missing = first.request("POST", "/login", "", makeMap[bstring, bstring]())?;
+  let headers = makeMap[bstring, bstring](); headers["X-Fixture-Recovery"] = codes[0];
+  const login = first.request("POST", "/login", "", headers)?;
+  const replay = replayClient.request("POST", "/login", "", headers)?;
+  headers["X-Fixture-Recovery"] = codes[1]; const secondLogin = second.request("POST", "/login", "", headers)?;
+  let proofHeaders = makeMap[bstring, bstring](); proofHeaders["X-Fixture-TOTP"] = otp;
+  const issued = first.request("POST", "/protected/issue", "", proofHeaders)?;
+  const owner = first.get("/protected")?; const oldPeer = second.get("/protected")?;
+  require(started.status() == 204 && secondStart.status() == 204 && replayStart.status() == 204 && missing.status() == 401 && login.status() == 204 && secondLogin.status() == 204 && replay.status() == 401 && issued.status() == 200 && owner.status() == 204 && oldPeer.status() == 401, fmt.Sprintf("backup HTTP statuses: missing=%d login=%d peer=%d replay=%d issue=%d owner=%d stale=%d", missing.status(), login.status(), secondLogin.status(), replay.status(), issued.status(), owner.status(), oldPeer.status()))?;
+  require(issued.header("Cache-Control") == "no-store" && issued.header("Set-Cookie") != "", "backup issue response did not protect/rotate its session")?;
+  return ok();
+}
+function installNotices(database: SQLDatabase, backend: bstring): Result<void> { return installNoticeSchema(database, backend, false); }
+function installNoticeSchema(database: SQLDatabase, backend: bstring, legacy: boolean): Result<void> {
+  const pool = database.native()?; const schema = sqlAccountNotificationSchema(backend)?; let created = 0;
+  const upgrade = sqlAccountNotificationFailureSchema(backend)?;
+  const column = strings.TrimPrefix(upgrade[0], "ALTER TABLE kranbelk_sql_account_notices ADD COLUMN ");
+  for (const source of schema) {
+    let statement = source; if (legacy) { statement = strings.Replace(statement, ", " + column, "", 1); }
+    const [_, failure] = pool.Exec(statement);
+    if (failure != nil) {
+      if (created >= 3) { const removed = pool.Exec("DROP TABLE kranbelk_sql_account_notices")?; }
+      if (created >= 1) { const removedGuard = pool.Exec("DROP TABLE kranbelk_sql_account_notice_guard")?; }
+      return fail(failure);
+    }
+    created += 1;
+  }
+  return ok();
+}
+function dropNotices(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_account_notices");
+  const [_, ignoredGuard] = pool.Exec("DROP TABLE kranbelk_sql_account_notice_guard");
+}
+function noticeCount(database: SQLDatabase): Result<int> {
+  const pool = database.native()?; let count = 0; pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_notices").Scan(&count)?; return ok(count);
+}
+function exerciseNoticeWorker(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring, initial: time.Time): Result<void> {
+  let now = initial; const clock = (): time.Time => { return now; };
+  const options = OutboxOptions { capacity: 2, lease: 2 * time.Second, maxAttempts: 2, retryDelay: time.Second };
+  const base = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const audited = base.withAudit(strings.Repeat("w", 32), SQLAccountAuditContext { actor: "worker-operator", source: "192.0.2.99", correlation: "notice-worker" })?;
+  const store = audited.withNotifications(options)?;
+  const outbox = createSQLAccountEventOutboxWithClock(database, backend, options, clock)?;
+  const other = createSQLAccountEventOutboxWithClock(peer, backend, options, clock)?;
+  const queued = store.registrationAdapter(context, "reader").insert("notice-renewal", "private-fixture-hash")?;
+  const first = outbox.claim(context)?; const firstClaimedLease = checkedNoticeLease(first)?; require(queued && first.found, "renewal fixture did not reserve one event")?;
+  let shorterOptions = options; shorterOptions.lease = time.Second;
+  const shorter = createSQLAccountEventOutboxWithClock(peer, backend, shorterOptions, clock)?;
+  const kept = shorter.renew(context, firstClaimedLease)?;
+  const forged = new SQLAccountEventLease(new SecurityEvent(firstClaimedLease.id(), now, "forged", "changed", "", "", "", "", ""), firstClaimedLease.leaseToken(), 10, time.Unix(0, 0));
+  const authoritative = other.renew(context, forged)?;
+  require(kept.expires().Equal(firstClaimedLease.expires()) && authoritative.event().action() == "registration" && authoritative.attempt() == 1 && len(authoritative.event().subject()) == 64, "renewal shortened ownership or trusted receipt payload/attempt/deadline")?;
+  now = now.Add(time.Second); const target = now.Add(options.lease);
+  const leases = goChannel[SQLAccountEventLease | null](8); const failures = goChannel[error](8);
+  const extend = (): void => { const [lease, failure] = other.renew(context, firstClaimedLease); if (failure != nil) { leases <- null; failures <- failure; return; } leases <- lease; failures <- nil; };
+  for (let index = 0; index < 8; index += 1) { go extend(); }
+  for (let index = 0; index < 8; index += 1) {
+    const [lease, leaseReceived] = <-leases; if (!leaseReceived || lease == null) { return fail(errors.New("renewal did not return its lease")); } const [failure, failureReceived] = <-failures; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure != nil) { return fail(failure); }
+    require(lease.id() == firstClaimedLease.id() && lease.leaseToken() == firstClaimedLease.leaseToken() && lease.attempt() == 1 && lease.expires().Equal(target), "parallel renewals accumulated a lease or reset ownership/budget")?;
+  }
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [_, canceledRenewal] = other.renew(canceled, firstClaimedLease);
+  const [_, nilRenewal] = other.renew(context, null);
+  const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?;
+  const corrupt = pool.Exec("UPDATE kranbelk_sql_account_notices SET action='invalid' WHERE event_id=" + marker, firstClaimedLease.id())?;
+  const [_, corruptRenewal] = other.renew(context, firstClaimedLease);
+  const restored = pool.Exec("UPDATE kranbelk_sql_account_notices SET action='registration' WHERE event_id=" + marker, firstClaimedLease.id())?;
+  const unchanged = other.renew(context, firstClaimedLease)?;
+  require(errors.Is(canceledRenewal, contextpkg.Canceled) && nilRenewal != nil && corruptRenewal != nil && unchanged.expires().Equal(target), "failed/canceled renewal changed the deadline or accepted corrupt metadata")?;
+  now = firstClaimedLease.expires(); const unavailable = other.claim(context)?;
+  require(!unavailable.found, "renewed event was reclaimed at its original deadline")?;
+  // The database deadline is authoritative; the unchanged original receipt can ack.
+  other.acknowledge(context, firstClaimedLease)?;
+  const expiredQueued = store.registrationAdapter(context, "reader").insert("notice-renew-expiry", "private-fixture-hash")?;
+  const expiredLease = outbox.claim(context)?; const expiredLeaseClaimedLease = checkedNoticeLease(expiredLease)?; now = expiredLeaseClaimedLease.expires();
+  const [_, expired] = other.renew(context, expiredLeaseClaimedLease);
+  const reassigned = other.claim(context)?; const reassignedClaimedLease = checkedNoticeLease(reassigned)?;
+  const [_, stale] = outbox.renew(context, expiredLeaseClaimedLease);
+  require(expiredQueued && errors.Is(expired, outboxLeaseLost()) && reassigned.found && reassignedClaimedLease.attempt() == 2 && errors.Is(stale, outboxLeaseLost()), "expired/stale renewal revived ownership")?;
+  other.acknowledge(context, reassignedClaimedLease)?;
+  // A blocked renewal must not sample its clock or revive a lease after waiting.
+  const blockedQueued = store.registrationAdapter(context, "reader").insert("notice-renew-guard", "private-fixture-hash")?;
+  const blockedLease = outbox.claim(context)?; const blockedLeaseClaimedLease = checkedNoticeLease(blockedLease)?; let sampled = false; let blocked = false;
+  const waiting = createSQLAccountEventOutboxWithClock(peer, backend, options, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLAccountEventOutboxWithClock(database, backend, options, (): time.Time => {
+    const [deadline, end] = contextpkg.WithTimeout(context, 40 * time.Millisecond); defer end();
+    const [_, failure] = waiting.renew(deadline, blockedLeaseClaimedLease); blocked = failure != nil; return now;
+  })?;
+  const held = holding.renew(context, blockedLeaseClaimedLease)?;
+  require(blockedQueued && blocked && !sampled && held.expires().Equal(blockedLeaseClaimedLease.expires()), "renewal clock ran before acquiring the guard")?;
+  outbox.acknowledge(context, blockedLeaseClaimedLease)?;
+  const deliver = (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { return ok(); };
+  const [nilContext] = outbox.run(nil, time.Millisecond, deliver);
+  const [nilCallback] = outbox.run(context, time.Millisecond, null);
+  const [tinyPoll] = outbox.run(context, time.Nanosecond, deliver);
+  const [largePoll] = outbox.run(context, time.Minute + time.Millisecond, deliver);
+  const [canceledRun] = outbox.run(canceled, time.Millisecond, deliver);
+  require(nilContext != nil && nilCallback != nil && tinyPoll != nil && largePoll != nil && errors.Is(canceledRun, contextpkg.Canceled), "invalid/canceled poller ran")?;
+  let idleCalls = 0; let idleDeliveries = 0;
+  const idle = createSQLAccountEventOutboxWithClock(database, backend, options, (): time.Time => { idleCalls += 1; return now; })?;
+  const [idleContext, stopIdle] = contextpkg.WithTimeout(context, 80 * time.Millisecond); defer stopIdle();
+  const [idleFailure] = idle.run(idleContext, 10 * time.Millisecond, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { idleDeliveries += 1; return ok(); });
+  require(errors.Is(idleFailure, contextpkg.DeadlineExceeded) && idleDeliveries == 0 && idleCalls <= 100, "empty poller ignored cancellation or spun without waiting")?;
+  // Start idle, enqueue through another connection, then stop on the claim AFTER
+  // its successful ack. All worker-clock bookkeeping belongs to that goroutine.
+  const [runContext, stopRun] = contextpkg.WithTimeout(context, 5 * time.Second); defer stopRun();
+  const ready = goChannel[boolean](1); const finished = goChannel[error](1);
+  let announced = false; let received: SecurityEvent | null = null; let afterDelivery = 0; let delivered = 0;
+  const continuous = createSQLAccountEventOutboxWithClock(peer, backend, options, (): time.Time => {
+    if (!announced) { announced = true; ready <- true; }
+    if (received != null) { afterDelivery += 1; if (afterDelivery == 2) { stopRun(); } }
+    return now;
+  })?;
+  const run = (): void => { const [failure] = continuous.run(runContext, 2 * time.Millisecond, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { received = event; delivered += 1; return ok(); }); finished <- failure; };
+  go run();
+  select {
+    case <-ready {}
+    case const [failure, received] = <-finished { if (!received) { return fail(errors.New("operation result channel closed")); } if (failure != nil) { return fail(failure); } return fail(errors.New("poller stopped before becoming ready")); }
+    case <-runContext.Done() { return fail(runContext.Err()); }
+  }
+  const later = store.registrationAdapter(context, "reader").insert("notice-poll-later", "private-fixture-hash")?;
+  const [stopped, stoppedReceived] = <-finished; if (!stoppedReceived) { return fail(errors.New("operation result channel closed")); } const remaining = noticeCount(database)?;
+  const capturedReceived = received;
+  if (capturedReceived == null) { return fail(errors.New("expected a completed received receipt")); }
+  require(later && errors.Is(stopped, contextpkg.Canceled) && delivered == 1 && capturedReceived.action() == "registration" && remaining == 0, "poller failed to observe committed work/ack before stopping")?;
+  const failedQueued = store.registrationAdapter(context, "reader").insert("notice-poll-error", "private-fixture-hash")?;
+  const cause = errors.New("private fixture polling delivery failure");
+  const [runFailure] = other.run(context, time.Millisecond, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { return fail(cause); });
+  const delayed = outbox.claim(context)?; now = now.Add(options.retryDelay); const retried = outbox.claim(context)?; const retriedClaimedLease = checkedNoticeLease(retried)?;
+  require(failedQueued && errors.Is(runFailure, cause) && !delayed.found && retried.found && retriedClaimedLease.attempt() == 2, "poller hid delivery failure or bypassed saved retry delay/budget")?;
+  outbox.acknowledge(context, retriedClaimedLease)?;
+  fmt.Println("kranbelk SQL account notification renew/polling ok: " + backend); return ok();
+}
+
+function exerciseNotices(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  let now = time.Unix(2000020000, 0); const clock = (): time.Time => { return now; };
+  const base = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const audited = base.withAudit(strings.Repeat("n", 32), SQLAccountAuditContext { actor: "notice-operator", source: "192.0.2.88", correlation: "notice-fixture" })?;
+  const options = OutboxOptions { capacity: 2, lease: 2 * time.Second, maxAttempts: 2, retryDelay: time.Second };
+  const store = audited.withNotifications(options)?;
+  const outbox = createSQLAccountEventOutboxWithClock(database, backend, options, clock)?;
+  const other = createSQLAccountEventOutboxWithClock(peer, backend, options, clock)?;
+  const [_, unbound] = base.withNotifications(options);
+  const [_, nilDatabase] = createSQLAccountEventOutboxWithClock(null, backend, options, clock);
+  const [_, nilClock] = createSQLAccountEventOutboxWithClock(database, backend, options, null);
+  const [_, badBackend] = sqlAccountNotificationSchema("unknown");
+  let invalid = options; invalid.capacity = 0;
+  const [_, badOptions] = audited.withNotifications(invalid);
+  require(unbound != nil && nilDatabase != nil && nilClock != nil && badBackend != nil && badOptions != nil, "invalid notification factory was accepted")?;
+  installAudit(database, backend)?; defer dropAudit(database);
+  const [_, missingSchema] = store.registrationAdapter(context, "reader").insert("notice-first", "private-fixture-hash");
+  const missingAccount = base.credential(context, "notice-first")?; const missingAudit = auditCount(peer)?;
+  require(missingSchema != nil && missingAccount == null && missingAudit == 0, "missing notification schema committed account/audit")?;
+  installNoticeSchema(database, backend, true)?; defer dropNotices(database);
+  const first = store.registrationAdapter(context, "reader").insert("notice-first", "private-fixture-hash")?;
+  const second = store.registrationAdapter(context, "reader").insert("notice-second", "private-fixture-hash")?;
+  const plainAudit = audited.registrationAdapter(context, "reader").insert("notice-unbound", "private-fixture-hash")?;
+  const [_, full] = store.registrationAdapter(context, "reader").insert("notice-full", "private-fixture-hash");
+  const absent = base.credential(context, "notice-full")?; const auditRows = auditCount(peer)?; const rows = noticeCount(peer)?;
+  require(first && second && plainAudit && errors.Is(full, outboxFull()) && absent == null && auditRows == 3 && rows == 2, "notification capacity failed to roll back account/audit or leaked into root binding")?;
+  const reads = goChannel[SQLAccountEventRead](8); const failures = goChannel[error](8);
+  const claim = (): void => { const [value, failure] = other.claim(context); reads <- value; failures <- failure; };
+  for (let index = 0; index < 8; index += 1) { go claim(); }
+  let one: SQLAccountEventLease | null = null; let two: SQLAccountEventLease | null = null; let admitted = 0; let empty = 0;
+  for (let index = 0; index < 8; index += 1) {
+    const value = <-reads; const [failure, failureReceived] = <-failures; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure != nil) { return fail(failure); }
+    if (value.found) { if (one == null) { one = value.lease; } else { two = value.lease; } admitted += 1; } else { empty += 1; }
+  }
+  const firstOwner = one; const secondOwner = two;
+  if (firstOwner == null || secondOwner == null) { return fail(errors.New("expected two independent notice owners")); }
+  require(admitted == 2 && empty == 6 && firstOwner.id() != secondOwner.id() && firstOwner.attempt() == 1 && len(firstOwner.event().subject()) == 64 && firstOwner.event().subject() != "notice-first", "concurrent notification claim duplicated or exposed an event")?;
+  const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?; let matching = 0;
+  pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_audit WHERE event_id=" + marker, firstOwner.id()).Scan(&matching)?;
+  require(matching == 1, "notification ID did not match the atomic audit event")?;
+  const retainedSnapshot = pool.Exec("DELETE FROM kranbelk_sql_account_audit WHERE event_id=" + marker, secondOwner.id())?;
+  const [invalidLease] = other.acknowledge(context, null); require(invalidLease != nil, "nil notification lease was accepted")?;
+  const legacyRenewed = other.renew(context, firstOwner)?; require(legacyRenewed.expires().Equal(firstOwner.expires()), "renewal required administration schema or added to the deadline")?;
+  other.acknowledge(context, firstOwner)?;
+  const [doubleAck] = outbox.acknowledge(context, firstOwner); require(errors.Is(doubleAck, outboxLeaseLost()), "duplicate notification acknowledgment succeeded")?;
+  const rebound = store.withAudit(strings.Repeat("n", 32), SQLAccountAuditContext { actor: "notice-owner", source: "", correlation: "rebound-notice" })?;
+  const third = rebound.registrationAdapter(context, "reader").insert("notice-third", "private-fixture-hash")?;
+  other.retry(context, secondOwner)?;
+  const thirdRead = outbox.claim(context)?; const thirdReadClaimedLease = checkedNoticeLease(thirdRead)?; require(third && thirdRead.found && thirdReadClaimedLease.id() != secondOwner.id(), "rebound audit lost notification binding or delayed retry ran early")?;
+  outbox.acknowledge(context, thirdReadClaimedLease)?;
+  const delayed = other.claim(context)?; require(!delayed.found, "retry ignored its delay")?;
+  now = now.Add(time.Second);
+  const retried = other.claim(context)?; const retriedClaimedLease = checkedNoticeLease(retried)?;
+  const [staleAck] = outbox.acknowledge(context, secondOwner);
+  require(retried.found && retriedClaimedLease.id() == secondOwner.id() && retriedClaimedLease.attempt() == 2 && retriedClaimedLease.leaseToken() != secondOwner.leaseToken() && errors.Is(staleAck, outboxLeaseLost()), "retry did not replace lease ownership")?;
+  outbox.retry(context, retriedClaimedLease)?;
+  const exhausted = other.claim(context)?; let failed = 0;
+  pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_notices WHERE state='failed'").Scan(&failed)?;
+  require(!exhausted.found && failed == 1, "exhausted notification was redelivered or discarded")?;
+  // Failure details stay in the Result, never in a durable payload.
+  const queued = store.registrationAdapter(context, "reader").insert("notice-delivery", "private-fixture-hash")?;
+  const cause = errors.New("private fixture delivery outage");
+  const [_, deliveryFailure] = outbox.deliverOne(context, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { return fail(cause); });
+  require(queued && errors.Is(deliveryFailure, cause), "delivery failure was hidden")?;
+  now = now.Add(time.Second);
+  const channel = createFakeNotificationChannel(); defer channel.close();
+  const dispatcher = createNotificationDispatcher(); defer dispatcher.close(); dispatcher.register("security", channel.adapter())?;
+  const deliver = (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { return dispatcher.sendVia(["security"], delivery, new Notification("private-operator", event.action(), event.id())); };
+  const delivered = other.deliverOne(context, deliver)?; const messages = channel.notifications();
+  require(delivered && len(messages) == 1 && messages[0].title == "registration", "restarted notification dispatcher did not deliver retry")?;
+  const afterSend = store.registrationAdapter(context, "reader").insert("notice-ack-failure", "private-fixture-hash")?;
+  let sentID: bstring = "";
+  const [_, lost] = outbox.deliverOne(context, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { sentID = event.id(); deliver(delivery, event)?; now = now.Add(options.lease); return ok(); });
+  require(afterSend && errors.Is(lost, outboxLeaseLost()), "acknowledgment after lease expiry succeeded")?;
+  const redelivered = other.deliverOne(context, deliver)?; const duplicates = channel.notifications();
+  require(redelivered && len(duplicates) == 3 && duplicates[1].body == sentID && duplicates[2].body == sentID, "delivery after lost acknowledgment did not retain the idempotency ID")?;
+  const queuedCancel = store.registrationAdapter(context, "reader").insert("notice-cancel", "private-fixture-hash")?;
+  const [canceled, cancel] = contextpkg.WithCancel(context);
+  const [_, canceledDelivery] = outbox.deliverOne(canceled, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { cancel(); return ok(); });
+  now = now.Add(options.lease); const resumed = other.claim(context)?; const resumedClaimedLease = checkedNoticeLease(resumed)?;
+  require(queuedCancel && canceledDelivery == contextpkg.Canceled && resumed.found && resumedClaimedLease.attempt() == 2, "canceled worker lost or refunded its attempt")?;
+  other.acknowledge(context, resumedClaimedLease)?;
+  const mixedQueued = store.registrationAdapter(context, "reader").insert("notice-mixed-cancel", "private-fixture-hash")?;
+  const [mixedContext, stopMixed] = contextpkg.WithCancel(context);
+  const [_, mixedFailure] = outbox.deliverOne(mixedContext, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { stopMixed(); return fail(cause); });
+  now = now.Add(options.lease); const recoveredMixed = other.claim(context)?; const recoveredMixedClaimedLease = checkedNoticeLease(recoveredMixed)?;
+  require(mixedQueued && errors.Is(mixedFailure, contextpkg.Canceled) && errors.Is(mixedFailure, cause) && mixedFailure != contextpkg.Canceled && recoveredMixed.found, "cancellation normalization hid a real delivery failure")?;
+  other.acknowledge(context, recoveredMixedClaimedLease)?;
+  // Exhausting the final lease without ack/retry must retain a failed row too.
+  const queuedCrash = store.registrationAdapter(context, "reader").insert("notice-crash", "private-fixture-hash")?;
+  const crash = outbox.claim(context)?; const crashClaimedLease = checkedNoticeLease(crash)?; now = now.Add(options.lease); const crashRetry = other.claim(context)?; const crashRetryClaimedLease = checkedNoticeLease(crashRetry)?;
+  const [oldOwner] = outbox.retry(context, crashClaimedLease); now = now.Add(options.lease); const finalExpiry = other.claim(context)?;
+  require(queuedCrash && crashRetry.found && crashRetryClaimedLease.attempt() == 2 && errors.Is(oldOwner, outboxLeaseLost()) && !finalExpiry.found, "crashed worker lease ownership/exhaustion failed")?;
+  const [_, failedFull] = store.registrationAdapter(context, "reader").insert("notice-failed-full", "private-fixture-hash"); require(errors.Is(failedFull, outboxFull()), "failed rows bypassed capacity")?;
+  const [_, missingAdmin] = outbox.failed(context, 10); require(missingAdmin != nil, "failure listing implicitly installed its migration")?;
+  const upgrade = sqlAccountNotificationFailureSchema(backend)?;
+  for (const statement of upgrade) { const upgraded = pool.Exec(statement)?; }
+  const [_, badLimit] = outbox.failed(context, 0); const [_, largeLimit] = outbox.failed(context, 101);
+  const [badID] = outbox.retryFailed(context, "invalid", strings.Repeat("A", 52));
+  const [badVersion] = outbox.discardFailed(context, firstOwner.id(), "invalid");
+  require(badLimit != nil && largeLimit != nil && badID != nil && badVersion != nil, "invalid notification administration input was accepted")?;
+  const adminMarker = new SQLDialect(backend).placeholder(2)?;
+  const damaged = pool.Exec("UPDATE kranbelk_sql_account_notices SET failure_version=" + marker + " WHERE event_id=" + adminMarker, strings.Repeat("x", 52), secondOwner.id())?;
+  const [_, corruptFailure] = outbox.failed(context, 10);
+  const fixed = pool.Exec("UPDATE kranbelk_sql_account_notices SET failure_version='' WHERE event_id=" + marker, secondOwner.id())?;
+  require(corruptFailure != nil, "corrupt notification failure generation was accepted")?;
+  const failedRows = outbox.failed(context, 10)?; const limited = other.failed(context, 1)?;
+  require(len(failedRows) == 2 && len(limited) == 1 && failedRows[0].id() == limited[0].id() && failedRows[0].version() == limited[0].version() && len(failedRows[0].version()) == 52 && failedRows[0].version() != failedRows[1].version() && failedRows[0].attempts() == 2 && failedRows[0].maxAttempts() == 2 && failedRows[0].action() == "registration" && failedRows[0].at().Equal(time.UnixMilli(failedRows[0].at().UnixMilli())), "legacy failure adoption lost metadata, stable ordering or generation")?;
+  const [adminCanceled, cancelAdmin] = contextpkg.WithCancel(context); cancelAdmin();
+  const [_, canceledList] = other.failed(adminCanceled, 10);
+  const [canceledRepair] = other.retryFailed(adminCanceled, failedRows[0].id(), failedRows[0].version());
+  const [canceledDiscard] = other.discardFailed(adminCanceled, failedRows[0].id(), failedRows[0].version());
+  require(errors.Is(canceledList, contextpkg.Canceled) && errors.Is(canceledRepair, contextpkg.Canceled) && errors.Is(canceledDiscard, contextpkg.Canceled), "canceled notification administration modified state")?;
+  const beforeRepairAudit = auditCount(database)?;
+  const initialFailure = failedRows[0]; const discardedFailure = failedRows[1];
+  other.retryFailed(context, initialFailure.id(), initialFailure.version())?;
+  const [repeatedRepair] = outbox.retryFailed(context, initialFailure.id(), initialFailure.version());
+  const [pendingDelete] = outbox.discardFailed(context, initialFailure.id(), initialFailure.version());
+  const revived = other.claim(context)?; const revivedClaimedLease = checkedNoticeLease(revived)?; require(revived.found && revivedClaimedLease.id() == initialFailure.id() && revivedClaimedLease.attempt() == 1 && errors.Is(repeatedRepair, outboxFailureChanged()) && errors.Is(pendingDelete, outboxFailureChanged()), "requeue changed identity/budget or stale administration touched live work")?;
+  const [leasedDelete] = outbox.discardFailed(context, initialFailure.id(), initialFailure.version());
+  other.retry(context, revivedClaimedLease)?; now = now.Add(options.retryDelay); const lastAttempt = outbox.claim(context)?; const lastAttemptClaimedLease = checkedNoticeLease(lastAttempt)?;
+  now = now.Add(options.lease);
+  const [staleBeforeListing] = other.retryFailed(context, initialFailure.id(), initialFailure.version());
+  const nextFailures = other.failed(context, 10)?;
+  let generation: bstring = "";
+  for (const item of nextFailures) { if (item.id() == initialFailure.id()) { generation = item.version(); } }
+  const [staleRepair] = outbox.retryFailed(context, initialFailure.id(), initialFailure.version());
+  const [staleDelete] = outbox.discardFailed(context, initialFailure.id(), initialFailure.version());
+  require(lastAttempt.found && lastAttemptClaimedLease.attempt() == 2 && len(nextFailures) == 2 && generation != "" && generation != initialFailure.version() && errors.Is(leasedDelete, outboxFailureChanged()) && errors.Is(staleBeforeListing, outboxFailureChanged()) && errors.Is(staleRepair, outboxFailureChanged()) && errors.Is(staleDelete, outboxFailureChanged()), "failure generation was reused or inspection failed to settle an exhausted lease")?;
+  const repairs = goChannel[error](8);
+  const repair = (): void => { const [failure] = other.retryFailed(context, initialFailure.id(), generation); repairs <- failure; };
+  for (let index = 0; index < 8; index += 1) { go repair(); }
+  let repaired = 0; let conflicts = 0;
+  for (let index = 0; index < 8; index += 1) { const [failure, failureReceived] = <-repairs; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure == nil) { repaired += 1; } else if (errors.Is(failure, outboxFailureChanged())) { conflicts += 1; } else { return fail(failure); } }
+  require(repaired == 1 && conflicts == 7, "parallel failed-event requeue admitted multiple operators")?;
+  const replayed = outbox.claim(context)?; const replayedClaimedLease = checkedNoticeLease(replayed)?; require(replayed.found && replayedClaimedLease.id() == initialFailure.id() && replayedClaimedLease.attempt() == 1, "requeued notification did not retain ID/reset budget")?;
+  outbox.acknowledge(context, replayedClaimedLease)?;
+  const deletions = goChannel[error](8);
+  const remove = (): void => { const [failure] = other.discardFailed(context, discardedFailure.id(), discardedFailure.version()); deletions <- failure; };
+  for (let index = 0; index < 8; index += 1) { go remove(); }
+  let removed = 0; conflicts = 0;
+  for (let index = 0; index < 8; index += 1) { const [failure, failureReceived] = <-deletions; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure == nil) { removed += 1; } else if (errors.Is(failure, outboxFailureChanged())) { conflicts += 1; } else { return fail(failure); } }
+  const cleared = noticeCount(peer)?; const retainedAudit = auditCount(peer)?;
+  require(removed == 1 && conflicts == 7 && cleared == 0 && retainedAudit == beforeRepairAudit, "parallel discard removed active work/audit or failed to release capacity")?;
+  const queuedDeadline = store.registrationAdapter(context, "reader").insert("notice-dispatch-deadline", "private-fixture-hash")?;
+  let clockReads = 0; let calledExpired = false;
+  const deadlineOutbox = createSQLAccountEventOutboxWithClock(database, backend, options, (): time.Time => { clockReads += 1; if (clockReads == 1) { return now; } return now.Add(options.lease); })?;
+  const [_, beforeDispatch] = deadlineOutbox.deliverOne(context, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { calledExpired = true; return ok(); });
+  now = now.Add(options.lease); const recoveredDeadline = other.claim(context)?; const recoveredDeadlineClaimedLease = checkedNoticeLease(recoveredDeadline)?;
+  require(queuedDeadline && errors.Is(beforeDispatch, outboxLeaseLost()) && !calledExpired && recoveredDeadline.found && recoveredDeadlineClaimedLease.attempt() == 2, "expired pre-dispatch lease invoked delivery or lost its event")?;
+  other.acknowledge(context, recoveredDeadlineClaimedLease)?;
+  exerciseNoticeWorker(database, peer, context, backend, now)?;
+  const [alreadyCanceled, stop] = contextpkg.WithCancel(context); stop();
+  const [_, canceledClaim] = other.claim(alreadyCanceled); require(errors.Is(canceledClaim, contextpkg.Canceled), "pre-canceled notification claim ran")?;
+  let sampled = false; let blocked = false;
+  const waiting = createSQLAccountEventOutboxWithClock(peer, backend, options, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLAccountEventOutboxWithClock(database, backend, options, (): time.Time => {
+    const [deadline, end] = contextpkg.WithTimeout(context, 40 * time.Millisecond); defer end();
+    const [_, failure] = waiting.claim(deadline); blocked = failure != nil; return now;
+  })?;
+  const held = holding.claim(context)?; require(!held.found && blocked && !sampled, "notification time was sampled before guard lock")?;
+  const missingGuard = pool.Exec("DELETE FROM kranbelk_sql_account_notice_guard")?;
+  const [_, guardFailure] = outbox.claim(context); const restoredGuard = pool.Exec("INSERT INTO kranbelk_sql_account_notice_guard (id) VALUES (1)")?;
+  require(guardFailure != nil, "notification guard was silently recreated")?;
+  if (backend == "mysql" || backend == "mariadb") {
+    for (const table of ["kranbelk_sql_account_notice_guard", "kranbelk_sql_account_notices"]) {
+      const altered = pool.Exec("ALTER TABLE " + table + " ENGINE=MyISAM")?;
+      const [_, unsafe] = outbox.claim(context);
+      const [_, unsafeWrite] = store.registrationAdapter(context, "reader").insert("notice-unsafe", "private-fixture-hash");
+      const restored = pool.Exec("ALTER TABLE " + table + " ENGINE=InnoDB")?;
+      const absentUnsafe = base.credential(context, "notice-unsafe")?;
+      require(unsafe != nil && unsafeWrite != nil && absentUnsafe == null, "nontransactional notice storage was accepted")?;
+    }
+  }
+  fmt.Println("kranbelk SQL account notification failure administration ok: " + backend);
+  fmt.Println("kranbelk SQL account durable notifications ok: " + backend); return ok();
+}
+
+function exerciseAudit(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  const base = createSQLAccountStore(database, backend)?;
+  const details = SQLAccountAuditContext { actor: "audit-operator", source: "::ffff:192.0.2.44", correlation: "audit-fixture-request" };
+  const store = base.withAudit(strings.Repeat("a", 32), details)?;
+  const [_, shortKey] = base.withAudit("short", details);
+  const [_, badActor] = base.withAudit(strings.Repeat("a", 32), SQLAccountAuditContext { actor: " padded ", source: "", correlation: "" });
+  const [_, badSource] = base.withAudit(strings.Repeat("a", 32), SQLAccountAuditContext { actor: "", source: "192.0.2.1:80", correlation: "" });
+  const [_, badCorrelation] = base.withAudit(strings.Repeat("a", 32), SQLAccountAuditContext { actor: "", source: "", correlation: strings.Repeat("c", 129) });
+  const [_, badBackend] = sqlAccountAuditSchema("unknown");
+  require(shortKey != nil && badActor != nil && badSource != nil && badCorrelation != nil && badBackend != nil, "invalid audit binding was accepted")?;
+  const [_, unavailable] = store.registrationAdapter(context, "reader").insert("audit-subject", "initial-audit-hash");
+  const absent = base.credential(context, "audit-subject")?;
+  require(unavailable != nil && absent == null, "missing audit schema committed registration")?;
+  installAudit(database, backend)?; defer dropAudit(database);
+  const created = store.registrationAdapter(context, "reader").insert("audit-subject", "initial-audit-hash")?;
+  const duplicate = store.registrationAdapter(context, "reader").insert("audit-subject", "other-audit-hash")?;
+  const first = checkedCredential(store, context, "audit-subject")?;
+  const changed = store.passwordChangeAdapter(context).replace(first, "replacement-audit-hash")?;
+  const stale = store.passwordChangeAdapter(context).replace(first, "stale-audit-hash")?;
+  const role = checkedRole(store, context, "audit-subject")?;
+  const changedRole = store.roleAdapter(context).replace(role, "writer")?;
+  const current = checkedCredential(store, context, "audit-subject")?;
+  const expires = time.Now().UTC().Truncate(time.Millisecond).Add(time.Minute);
+  const saved = store.passwordResetAdapter(context).save(current, strings.Repeat("d", 64), expires)?;
+  const proof = store.passwordResetAdapter(context).find("audit-subject")?;
+  if (proof == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  const reset = store.passwordResetAdapter(context).replace(proof, "reset-audit-hash")?;
+  const replay = store.passwordResetAdapter(context).replace(proof, "replayed-audit-hash")?;
+  const count = auditCount(peer)?;
+  require(created && !duplicate && changed && !stale && changedRole && saved && reset && !replay && count == 4, "successful/duplicate/stale mutations produced incorrect audit rows")?;
+  const pool = database.native()?;
+  let action: bstring = ""; let actor: bstring = ""; let subject: bstring = ""; let source: bstring = ""; let correlation: bstring = ""; let key: bstring = "";
+  pool.QueryRow("SELECT action,actor_ref,subject_ref,source_ref,correlation_ref,key_id FROM kranbelk_sql_account_audit WHERE action='registration'").Scan(&action, &actor, &subject, &source, &correlation, &key)?;
+  require(actor != subject && len(actor) == 64 && len(subject) == 64 && len(source) == 64 && len(correlation) == 64 && len(key) == 64 && !strings.Contains(actor, "operator") && !strings.Contains(subject, "subject"), "audit copied plaintext context or lost identity domains")?;
+  // Per-request binding copies must not contaminate another request or the root.
+  const other = base.withAudit(strings.Repeat("a", 32), SQLAccountAuditContext { actor: "audit-subject", source: "192.0.2.44", correlation: "other-request" })?;
+  const ownerCredential = checkedCredential(other, context, "audit-subject")?;
+  const ownerChanged = other.passwordChangeAdapter(context).replace(ownerCredential, "owner-audit-hash")?;
+  let ownerActor: bstring = ""; let ownerSubject: bstring = ""; let ownerSource: bstring = "";
+  pool.QueryRow("SELECT actor_ref,subject_ref,source_ref FROM kranbelk_sql_account_audit WHERE actor_ref=subject_ref").Scan(&ownerActor, &ownerSubject, &ownerSource)?;
+  const rootInsert = base.registrationAdapter(context, "reader").insert("unaudited-fixture", "root-fixture-hash")?;
+  const afterRoot = auditCount(peer)?;
+  require(ownerChanged && ownerActor == subject && ownerSubject == subject && ownerSource == source && rootInsert && afterRoot == 5, "request audit context leaked or root store was mutated")?;
+  const beforeOutage = checkedCredential(store, context, "audit-subject")?;
+  const pendingSaved = store.passwordResetAdapter(context).save(beforeOutage, strings.Repeat("e", 64), time.Now().UTC().Truncate(time.Millisecond).Add(time.Minute))?;
+  const pendingReset = store.passwordResetAdapter(context).find("audit-subject")?;
+  if (pendingReset == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  const renamed = pool.Exec("ALTER TABLE kranbelk_sql_account_audit RENAME TO kranbelk_test_retained_audit")?;
+  const [_, outage] = store.passwordChangeAdapter(context).replace(beforeOutage, "outage-audit-hash");
+  const [_, resetOutage] = store.passwordResetAdapter(context).replace(pendingReset, "outage-reset-hash");
+  const restored = pool.Exec("ALTER TABLE kranbelk_test_retained_audit RENAME TO kranbelk_sql_account_audit")?;
+  const retained = checkedCredential(store, context, "audit-subject")?; const afterOutage = auditCount(peer)?;
+  const retainedReset = store.passwordResetAdapter(context).find("audit-subject")?;
+  require(pendingSaved && outage != nil && resetOutage != nil && retainedReset != null && retainedReset.digest() == pendingReset.digest() && retainedReset.version() == pendingReset.version() && retained.passwordHash() == beforeOutage.passwordHash() && retained.version() == beforeOutage.version() && afterOutage == 5, "audit outage committed password/version/proof or changed prior records")?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const altered = pool.Exec("ALTER TABLE kranbelk_sql_account_audit ENGINE=MyISAM")?;
+    const [_, unsafe] = store.passwordChangeAdapter(context).replace(retained, "unsafe-audit-hash");
+    const restoredEngine = pool.Exec("ALTER TABLE kranbelk_sql_account_audit ENGINE=InnoDB")?;
+    const kept = checkedCredential(store, context, "audit-subject")?;
+    require(unsafe != nil && kept.version() == retained.version(), "nontransactional audit storage was accepted")?;
+  }
+  fmt.Println("kranbelk SQL account atomic audit ok: " + backend); return ok();
+}
+
+function exerciseTOTPLifecycle(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring, initialSecret: bstring, initialFactor: bstring): Result<void> {
+  let now = time.Unix(2000010000, 0); const clock = (): time.Time => { return now; };
+  const base = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const audited = base.withAudit(strings.Repeat("m", 32), SQLAccountAuditContext { actor: "recovery-account", source: "192.0.2.55", correlation: "mfa-lifecycle-request" })?;
+  const store = audited.withNotifications(defaultOutboxOptions())?;
+  const other = createSQLAccountStoreWithClock(peer, backend, clock)?;
+  const subject: bstring = "recovery-account";
+  let options = defaultSQLTOTPSetupOptions(); options.totp = TOTPOptions { digits: 8, skew: 0 };
+  const before = checkedCredential(store, context, subject)?;
+  const [_, missingSchema] = store.prepareTOTP(context, before, options); require(missingSchema != nil, "TOTP preparation silently migrated storage")?;
+  installTOTPSetups(database, backend)?; defer dropTOTPSetups(database);
+  const passwords = fixturePasswords(); const matched = passwords.verify("backup-fixture-password", before.passwordHash())?; require(matched, "factor lifecycle password was not verified")?;
+  let keys = makeMap[bstring, bstring](); keys[initialFactor] = initialSecret;
+  const resolve = (account: bstring, id: bstring): Result<bstring> => {
+    const [key, found] = keys[id]; if (account != subject || !found) { return fail(errors.New("private lifecycle key lookup failed")); } return ok(key);
+  };
+  const adapter = store.totpAdapter(context, resolve);
+  const verifier = createTOTPVerifierWithClock(adapter, options.totp, clock)?;
+  const deniedOTP = totpCode(initialSecret, now, options.totp)?;
+  const oldGeneration = store.recoveryCodeVersion(context, subject)?;
+  const [_, auditOutage] = store.issueRecoveryCodes(context, before, deniedOTP, verifier.verify, 4);
+  const oldCredential = checkedCredential(store, context, subject)?;
+  const retainedGeneration = store.recoveryCodeVersion(context, subject)?;
+  const [_, spentOutageProof] = verifier.verify(subject, deniedOTP);
+  require(auditOutage != nil && oldCredential.version() == before.version() && retainedGeneration == oldGeneration && errors.Is(spentOutageProof, authenticationRequired()), "backup audit outage committed replacement or refunded its proof")?;
+  installAudit(database, backend)?; defer dropAudit(database);
+  installNotices(database, backend)?; defer dropNotices(database);
+  now = now.Add(30 * time.Second);
+  const firstOTP = totpCode(initialSecret, now, options.totp)?;
+  const batch = store.issueRecoveryCodes(context, before, firstOTP, verifier.verify, 4)?;
+  const backups = batch.codes(); const recovery = createRecoveryCodeVerifier(store.recoveryCodeAdapter(context))?;
+  const expected = checkedCredential(store, context, subject)?;
+  const first = store.prepareTOTP(context, expected, options)?;
+  const second = store.prepareTOTP(context, expected, options)?;
+  keys[first.version()] = first.secret(); keys[second.version()] = second.secret();
+  const afterPrepare = checkedCredential(store, context, subject)?;
+  const activeBefore = store.totpVersion(context, subject)?;
+  const [_, superseded] = store.restoreTOTPSetup(context, expected, first.version(), first.secret());
+  const [_, wrongKey] = store.restoreTOTPSetup(context, expected, second.version(), createTOTPSecret());
+  const restored = other.restoreTOTPSetup(context, expected, second.version(), second.secret())?;
+  require(afterPrepare.version() == expected.version() && activeBefore == initialFactor && superseded != nil && wrongKey != nil && restored.version() == second.version() && restored.options().digits == 8, "preparation changed active MFA or accepted superseded/wrong-key state")?;
+  const candidateCode = totpCode(second.secret(), now, second.options())?;
+  const [_, bypass] = store.enableTOTP(context, expected, SQLTOTPReplacement { setup: second, code: candidateCode });
+  require(bypass != nil, "enable silently replaced an active factor")?;
+  now = second.expires(); const expiredOTP = totpCode(initialSecret, now, options.totp)?;
+  const expiredCandidate = totpCode(second.secret(), now, second.options())?;
+  const [_, expired] = store.replaceTOTP(context, expected, expiredOTP, verifier.verify, SQLTOTPReplacement { setup: second, code: expiredCandidate });
+  const [_, expiredRestore] = store.restoreTOTPSetup(context, expected, second.version(), second.secret());
+  require(errors.Is(expired, authenticationRequired()) && errors.Is(expiredRestore, authenticationRequired()), "exact setup expiry was accepted")?;
+  now = now.Add(30 * time.Second);
+  const setup = store.prepareTOTP(context, expected, options)?; keys[setup.version()] = setup.secret();
+  const actual = totpCode(setup.secret(), now, setup.options())?;
+  let wrong: bstring = "0" + actual[1:]; if (actual[0] == 48) { wrong = "1" + actual[1:]; }
+  const authorizing = totpCode(initialSecret, now, options.totp)?;
+  const [_, badCandidate] = store.replaceTOTP(context, expected, authorizing, verifier.verify, SQLTOTPReplacement { setup: setup, code: wrong });
+  const stillActive = store.totpVersion(context, subject)?;
+  const [_, spent] = verifier.verify(subject, authorizing);
+  const pendingAfterFailure = other.restoreTOTPSetup(context, expected, setup.version(), setup.secret())?;
+  require(errors.Is(badCandidate, authenticationRequired()) && stillActive == initialFactor && errors.Is(spent, authenticationRequired()) && pendingAfterFailure.version() == setup.version(), "bad candidate changed MFA or refunded authorization")?;
+  now = now.Add(30 * time.Second);
+  const outageOTP = totpCode(initialSecret, now, options.totp)?; const outageCandidate = totpCode(setup.secret(), now, setup.options())?;
+  const auditPool = database.native()?;
+  const hiddenAudit = auditPool.Exec("ALTER TABLE kranbelk_sql_account_audit RENAME TO kranbelk_test_retained_audit")?;
+  const [_, replacementAuditFailure] = store.replaceTOTP(context, expected, outageOTP, verifier.verify, SQLTOTPReplacement { setup: setup, code: outageCandidate });
+  const restoredAudit = auditPool.Exec("ALTER TABLE kranbelk_test_retained_audit RENAME TO kranbelk_sql_account_audit")?;
+  const outageFactor = store.totpVersion(context, subject)?;
+  const outageSetup = store.restoreTOTPSetup(context, expected, setup.version(), setup.secret())?;
+  const outageCount = auditCount(peer)?;
+  const [_, outageSpent] = verifier.verify(subject, outageOTP);
+  require(replacementAuditFailure != nil && outageFactor == initialFactor && outageSetup.version() == setup.version() && outageCount == 1 && errors.Is(outageSpent, authenticationRequired()), "failed audit committed replacement/setup consumption or refunded authorization")?;
+  now = now.Add(30 * time.Second);
+  let limitedOptions = defaultOutboxOptions(); limitedOptions.capacity = 1;
+  const constrained = store.withNotifications(limitedOptions)?;
+  const capacityOTP = totpCode(initialSecret, now, options.totp)?; const capacityCandidate = totpCode(setup.secret(), now, setup.options())?;
+  const [_, capacityFailure] = constrained.replaceTOTP(context, expected, capacityOTP, verifier.verify, SQLTOTPReplacement { setup: setup, code: capacityCandidate });
+  const capacitySetup = store.restoreTOTPSetup(context, expected, setup.version(), setup.secret())?;
+  const capacityFactor = store.totpVersion(context, subject)?; const capacityAudit = auditCount(peer)?; const capacityNotices = noticeCount(peer)?;
+  const [_, capacityProofSpent] = verifier.verify(subject, capacityOTP);
+  require(errors.Is(capacityFailure, outboxFull()) && capacitySetup.version() == setup.version() && capacityFactor == initialFactor && capacityAudit == 1 && capacityNotices == 1 && errors.Is(capacityProofSpent, authenticationRequired()), "notification capacity failure committed factor/setup/audit state or refunded TOTP")?;
+  now = now.Add(30 * time.Second); const failingOTP = totpCode(initialSecret, now, options.totp)?;
+  const failingCandidate = totpCode(setup.secret(), now, setup.options())?;
+  installWriteFailure(database, backend, expected.version())?;
+  const [_, failure] = store.replaceTOTP(context, expected, failingOTP, verifier.verify, SQLTOTPReplacement { setup: setup, code: failingCandidate });
+  dropWriteFailure(database, backend)?;
+  const rollbackFactor = store.totpVersion(context, subject)?; const rollbackCredential = checkedCredential(store, context, subject)?;
+  const rollbackSetup = other.restoreTOTPSetup(context, expected, setup.version(), setup.secret())?;
+  const rollbackBatch = store.recoveryCodeVersion(context, subject)?;
+  const retainedBackup = recovery.verify(subject, batch.version(), backups[0])?;
+  const [_, proofSpent] = verifier.verify(subject, failingOTP);
+  require(failure != nil && rollbackFactor == initialFactor && rollbackCredential.version() == expected.version() && rollbackSetup.version() == setup.version() && rollbackBatch == batch.version() && retainedBackup.version() == batch.version() && errors.Is(proofSpent, authenticationRequired()), "failed factor replacement committed its factor/setup/credential state")?;
+  now = now.Add(30 * time.Second);
+  const oldFactor = adapter.load(subject)?;
+  if (oldFactor == null) { return fail(errors.New("expected an existing fixture TOTP factor")); }
+  const currentOTP = totpCode(initialSecret, now, options.totp)?; const newOTP = totpCode(setup.secret(), now, setup.options())?;
+  let replaced: SQLTOTPChange | null = null;
+  verifySessionsFor(store, context, subject, (account: bstring): Result<void> => {
+    const value = store.replaceTOTP(context, expected, currentOTP, verifier.verify, SQLTOTPReplacement { setup: setup, code: newOTP })?; replaced = value; return ok();
+  })?;
+  const current = checkedCredential(store, context, subject)?; const newFactor = store.totpVersion(context, subject)?;
+  const retired = adapter.consume(oldFactor, now.Unix() / 30 + 1)?;
+  const retiredBatch = store.recoveryCodeVersion(context, subject)?;
+  const [_, retiredCode] = recovery.verify(subject, batch.version(), backups[1]);
+  const [_, setupReplay] = store.restoreTOTPSetup(context, current, setup.version(), setup.secret());
+  const [_, setupCodeReplay] = verifier.verify(subject, newOTP);
+  const capturedReplaced = replaced;
+  if (capturedReplaced == null) { return fail(errors.New("expected a completed replaced receipt")); }
+  require(capturedReplaced.subject() == subject && capturedReplaced.previousFactorVersion() == initialFactor && capturedReplaced.factorVersion() == setup.version() && capturedReplaced.credentialVersion() == current.version() && newFactor == setup.version() && !retired && retiredBatch == "" && errors.Is(retiredCode, authenticationRequired()) && errors.Is(setupReplay, authenticationRequired()) && errors.Is(setupCodeReplay, authenticationRequired()), "replacement failed to retire old MFA/backups or consume the candidate proof")?;
+  now = now.Add(30 * time.Second);
+  const freshOTP = totpCode(setup.secret(), now, setup.options())?;
+  const freshBatch = store.issueRecoveryCodes(context, current, freshOTP, verifier.verify, 2)?; const freshCodes = freshBatch.codes();
+  const beforeDisable = checkedCredential(store, context, subject)?;
+  const abandoned = store.prepareTOTP(context, beforeDisable, options)?; keys[abandoned.version()] = abandoned.secret();
+  now = now.Add(30 * time.Second); const failedDisableOTP = totpCode(setup.secret(), now, setup.options())?;
+  installWriteFailure(database, backend, beforeDisable.version())?;
+  const [_, disableFailure] = store.disableTOTP(context, beforeDisable, failedDisableOTP, verifier.verify);
+  dropWriteFailure(database, backend)?;
+  const stillEnabled = store.totpVersion(context, subject)?;
+  const restoredPending = store.restoreTOTPSetup(context, beforeDisable, abandoned.version(), abandoned.secret())?;
+  const keptBackup = recovery.verify(subject, freshBatch.version(), freshCodes[0])?;
+  require(disableFailure != nil && stillEnabled == setup.version() && restoredPending.version() == abandoned.version() && keptBackup.version() == freshBatch.version(), "failed removal committed MFA/setup invalidation")?;
+  now = now.Add(30 * time.Second); const disableOTP = totpCode(setup.secret(), now, setup.options())?;
+  let disabled: SQLTOTPChange | null = null;
+  verifySessionsFor(store, context, subject, (account: bstring): Result<void> => {
+    const value = store.disableTOTP(context, beforeDisable, disableOTP, verifier.verify)?; disabled = value; return ok();
+  })?;
+  const unenrolled = store.totpVersion(context, subject)?; const noBackups = store.recoveryCodeVersion(context, subject)?;
+  const afterDisable = checkedCredential(store, context, subject)?;
+  const [_, removedCode] = recovery.verify(subject, freshBatch.version(), freshCodes[1]);
+  const [_, abandonedReplay] = store.restoreTOTPSetup(context, afterDisable, abandoned.version(), abandoned.secret());
+  const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?;
+  const key = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:" + subject).Bytes()));
+  let pendingCount = 0; pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_totp_setups WHERE account_ref=" + marker, key).Scan(&pendingCount)?;
+  const capturedDisabled = disabled;
+  if (capturedDisabled == null) { return fail(errors.New("expected a completed disabled receipt")); }
+  require(capturedDisabled.factorVersion() == "" && capturedDisabled.previousFactorVersion() == setup.version() && capturedDisabled.credentialVersion() == afterDisable.version() && unenrolled == "" && noBackups == "" && pendingCount == 0 && errors.Is(removedCode, authenticationRequired()) && errors.Is(abandonedReplay, authenticationRequired()), "removal retained an active factor/backup/setup or wrong credential version")?;
+  const reusedCode = totpCode(second.secret(), now, second.options())?;
+  const [_, reusedSetup] = store.enableTOTP(context, afterDisable, SQLTOTPReplacement { setup: second, code: reusedCode }); require(reusedSetup != nil, "old setup was resurrected after removal")?;
+  const reenroll = store.prepareTOTP(context, afterDisable, options)?; keys[reenroll.version()] = reenroll.secret();
+  const badProfile = new SQLTOTPSetup(subject, reenroll.version(), reenroll.secret(), reenroll.expires(), TOTPOptions { digits: 6, skew: 1 });
+  const badProfileCode = totpCode(reenroll.secret(), now, badProfile.options())?;
+  const [_, profileChange] = store.enableTOTP(context, afterDisable, SQLTOTPReplacement { setup: badProfile, code: badProfileCode });
+  const alteredExpiry = new SQLTOTPSetup(subject, reenroll.version(), reenroll.secret(), reenroll.expires().Add(time.Millisecond), reenroll.options());
+  const reenrollCode = totpCode(reenroll.secret(), now, reenroll.options())?;
+  const [_, expiryChange] = store.enableTOTP(context, afterDisable, SQLTOTPReplacement { setup: alteredExpiry, code: reenrollCode });
+  require(errors.Is(profileChange, authenticationRequired()) && errors.Is(expiryChange, authenticationRequired()), "activation accepted a modified saved profile/expiry")?;
+  let enabled: SQLTOTPChange | null = null;
+  verifySessionsFor(store, context, subject, (account: bstring): Result<void> => {
+    const value = store.enableTOTP(context, afterDisable, SQLTOTPReplacement { setup: reenroll, code: reenrollCode })?; enabled = value; return ok();
+  })?;
+  const enabledFactor = store.totpVersion(context, subject)?;
+  const [_, enablingProofReplay] = verifier.verify(subject, reenrollCode);
+  const capturedEnabled = enabled;
+  if (capturedEnabled == null) { return fail(errors.New("expected a completed enabled receipt")); }
+  require(capturedEnabled.previousFactorVersion() == "" && capturedEnabled.factorVersion() == reenroll.version() && enabledFactor == reenroll.version() && errors.Is(enablingProofReplay, authenticationRequired()), "reenrollment failed or did not consume its candidate code")?;
+  const latest = checkedCredential(store, context, subject)?;
+  now = now.Add(30 * time.Second);
+  const shortOptions = SQLTOTPSetupOptions { lifetime: time.Minute, totp: options.totp };
+  const crossing = store.prepareTOTP(context, latest, shortOptions)?; keys[crossing.version()] = crossing.secret();
+  let reads = 0;
+  const expiring = createSQLAccountStoreWithClock(database, backend, (): time.Time => { reads += 1; if (reads == 1) { return now; } return crossing.expires(); })?;
+  const crossingCurrent = totpCode(reenroll.secret(), now, reenroll.options())?; const crossingNew = totpCode(crossing.secret(), now, crossing.options())?;
+  const [_, crossed] = expiring.replaceTOTP(context, latest, crossingCurrent, verifier.verify, SQLTOTPReplacement { setup: crossing, code: crossingNew });
+  const stayed = store.totpVersion(context, subject)?;
+  require(errors.Is(crossed, authenticationRequired()) && stayed == reenroll.version(), "setup expiry during proof work activated a new factor")?;
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [_, canceledPrepare] = store.prepareTOTP(canceled, latest, options);
+  const [_, canceledRestore] = store.restoreTOTPSetup(canceled, latest, crossing.version(), crossing.secret());
+  const [_, nilSetup] = store.enableTOTP(context, latest, SQLTOTPReplacement { setup: null, code: "00000000" });
+  const [_, badSchema] = sqlAccountTOTPSetupSchema("unknown");
+  const [_, noTOTPDisable] = store.disableTOTP(context, latest, freshCodes[1], verifier.verify);
+  require(errors.Is(canceledPrepare, contextpkg.Canceled) && errors.Is(canceledRestore, contextpkg.Canceled) && nilSetup != nil && badSchema != nil && errors.Is(noTOTPDisable, authenticationRequired()), "invalid lifecycle input/cancellation or backup-only removal was accepted")?;
+  let sampled = false; let blocked = false;
+  const waiting = createSQLAccountStoreWithClock(peer, backend, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLAccountStoreWithClock(database, backend, (): time.Time => {
+    const [deadline, stop] = contextpkg.WithTimeout(context, 40 * time.Millisecond); defer stop();
+    const [_, failure] = waiting.restoreTOTPSetup(deadline, latest, crossing.version(), crossing.secret()); blocked = failure != nil; return now;
+  })?;
+  const held = holding.prepareTOTP(context, latest, options)?;
+  require(held != nil && blocked && !sampled, "preparation clock ran before acquiring the base row lock")?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const altered = pool.Exec("ALTER TABLE kranbelk_sql_account_totp_setups ENGINE=MyISAM")?;
+    const [_, unsafe] = store.restoreTOTPSetup(context, latest, held.version(), held.secret());
+    const restoredEngine = pool.Exec("ALTER TABLE kranbelk_sql_account_totp_setups ENGINE=InnoDB")?;
+    require(unsafe != nil, "TOTP lifecycle accepted a nontransactional preparation table")?;
+  }
+  const auditRows = auditCount(peer)?; const auditPoolFinal = database.native()?;
+  let lifecycleRows = 0;
+  auditPoolFinal.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_audit WHERE action IN ('mfa_enable','mfa_replace','mfa_disable') AND actor_ref=subject_ref").Scan(&lifecycleRows)?;
+  const noticeRows = noticeCount(peer)?;
+  require(auditRows == 5 && lifecycleRows == 3 && noticeRows == 5, "failed lifecycle mutations left audit/notice records or successful changes lacked them")?;
+  fmt.Println("kranbelk SQL account TOTP enable/replace/disable ok: " + backend); return ok();
+}
+function exerciseRecoveryCodes(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  let at = time.Unix(2000000400, 0); const clock = (): time.Time => { return at; };
+  const store = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const other = createSQLAccountStoreWithClock(peer, backend, clock)?;
+  const subject: bstring = "recovery-account";
+  const [_, missingSchema] = store.recoveryCodeVersion(context, subject); require(missingSchema != nil, "backup-code factory implicitly migrated storage")?;
+  installRecoveryCodes(database, backend)?; defer dropRecoveryCodes(database);
+  const unconfigured = store.recoveryCodeVersion(context, subject)?; require(unconfigured == "", "unenrolled account had backup codes")?;
+  const passwords = fixturePasswords(); const encoded = passwords.hash("backup-fixture-password")?;
+  const beforePassword = checkedCredential(store, context, subject)?;
+  const changedPassword = store.passwordChangeAdapter(context).replace(beforePassword, encoded)?; require(changedPassword, "backup password fixture was not replaced")?;
+  const beforeFactor = checkedCredential(store, context, subject)?; const secret = createTOTPSecret();
+  const id = store.configureTOTP(context, beforeFactor, secret)?;
+  const resolve = (account: bstring, version: bstring): Result<bstring> => {
+    if (account != subject || version != id) { return fail(errors.New("unexpected backup TOTP key lookup")); } return ok(secret);
+  };
+  const options = TOTPOptions { digits: 8, skew: 0 };
+  const totp = createTOTPVerifierWithClock(store.totpAdapter(context, resolve), options, clock)?;
+  const initial = checkedCredential(store, context, subject)?;
+  const matched = passwords.verify("backup-fixture-password", initial.passwordHash())?; require(matched, "backup issuance did not use verified credentials")?;
+  const firstCode = totpCode(secret, at, options)?;
+  const [_, invalidCount] = store.issueRecoveryCodes(context, initial, firstCode, totp.verify, 0);
+  const [_, nilVerifier] = store.issueRecoveryCodes(context, initial, firstCode, null, 4);
+  const [_, invalidCredential] = store.issueRecoveryCodes(context, null, firstCode, totp.verify, 4);
+  require(invalidCount != nil && nilVerifier != nil && invalidCredential != nil, "invalid backup issuance dependencies were accepted")?;
+  const first = store.issueRecoveryCodes(context, initial, firstCode, totp.verify, 4)?;
+  let exposed = first.codes(); const original = exposed[0]; exposed[0] = "caller-mutated";
+  const freshCopy = first.codes();
+  const current = checkedCredential(store, context, subject)?;
+  const active = other.recoveryCodeVersion(context, subject)?;
+  const factor = store.totpVersion(context, subject)?;
+  require(len(freshCopy) == 4 && freshCopy[0] == original && active == first.version() && factor == id && first.factorVersion() == id && current.version() == first.credentialVersion() && current.version() != initial.version() && current.passwordHash() == initial.passwordHash(), "backup issuance changed factor/hash, leaked slice ownership or lost generation/credential binding")?;
+  const [_, usedTOTP] = totp.verify(subject, firstCode); require(errors.Is(usedTOTP, authenticationRequired()), "issuing backup codes reset TOTP replay protection")?;
+  const configured = store.configureTOTP(context, current, secret)?;
+  const afterConfigure = store.recoveryCodeVersion(context, subject)?;
+  require(configured == id && afterConfigure == active, "same TOTP configuration replaced the backup set")?;
+  const verifier = createRecoveryCodeVerifier(store.recoveryCodeAdapter(context))?;
+  const normalized = "  " + strings.ToLower(original) + "  ";
+  const receipt = verifier.verify(subject, active, normalized)?;
+  const [_, replay] = verifier.verify(subject, active, original);
+  const [_, wrongBinding] = verifier.verify(subject, id, freshCopy[1]);
+  require(receipt.subject() == subject && receipt.version() == active && errors.Is(replay, authenticationRequired()) && errors.Is(wrongBinding, authenticationRequired()), "backup normalization/replay/generation binding failed")?;
+  const results = goChannel[error](8);
+  const consume = (): void => { const [_, failure] = verifier.verify(subject, active, freshCopy[1]); results <- failure; };
+  for (let index = 0; index < 8; index += 1) { go consume(); }
+  let accepted = 0; let refused = 0;
+  for (let index = 0; index < 8; index += 1) { const [failure, failureReceived] = <-results; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure == nil) { accepted += 1; } else if (errors.Is(failure, authenticationRequired())) { refused += 1; } else { return fail(failure); } }
+  require(accepted == 1 && refused == 7, "parallel backup consumption admitted more than one writer")?;
+  const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?;
+  const key = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:" + subject).Bytes()));
+  let count = 0; let stored: bstring = "";
+  pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker, key).Scan(&count)?;
+  pool.QueryRow("SELECT digest FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker + " LIMIT 1", key).Scan(&stored)?;
+  require(count == 2 && len(stored) == 64 && !strings.Contains(stored, freshCopy[2]), "backup SQL storage held plaintext or lost consumption")?;
+  at = at.Add(30 * time.Second); const nextCode = totpCode(secret, at, options)?;
+  const second = other.issueRecoveryCodes(context, current, nextCode, totp.verify, 3)?;
+  const next = second.codes(); const nextVersion = second.version();
+  const [_, oldGeneration] = verifier.verify(subject, active, freshCopy[2]);
+  const [_, reboundOldCode] = verifier.verify(subject, nextVersion, freshCopy[2]);
+  const factorAfter = store.totpVersion(context, subject)?;
+  require(nextVersion != active && second.factorVersion() == id && factorAfter == id && errors.Is(oldGeneration, authenticationRequired()) && errors.Is(reboundOldCode, authenticationRequired()), "backup replacement retained old codes or changed protected-key lookup ID")?;
+  // Backup verification does not require the TOTP secret resolver to be online.
+  const unavailable = store.totpAdapter(context, (account: bstring, version: bstring): Result<bstring> => { return fail(errors.New("private fixture secret resolver unavailable")); });
+  const [_, keyFailure] = unavailable.load(subject);
+  const backupWhileOffline = verifier.verify(subject, nextVersion, next[0])?;
+  require(keyFailure != nil && backupWhileOffline.version() == nextVersion, "backup verification depended on an unavailable authenticator key")?;
+  const beforeFailure = checkedCredential(store, context, subject)?;
+  at = at.Add(30 * time.Second); const failingCode = totpCode(secret, at, options)?;
+  installWriteFailure(database, backend, beforeFailure.version())?;
+  const [_, failure] = store.issueRecoveryCodes(context, beforeFailure, failingCode, totp.verify, 5);
+  dropWriteFailure(database, backend)?;
+  const afterFailure = checkedCredential(store, context, subject)?;
+  const retained = store.recoveryCodeVersion(context, subject)?;
+  pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker, key).Scan(&count)?;
+  const [_, consumedProof] = totp.verify(subject, failingCode);
+  require(failure != nil && afterFailure.version() == beforeFailure.version() && retained == nextVersion && count == 2 && errors.Is(consumedProof, authenticationRequired()), "failed batch replacement committed metadata/codes or refunded the TOTP proof")?;
+  const oldSurvives = verifier.verify(subject, nextVersion, next[1])?;
+  require(oldSurvives.version() == nextVersion, "failed batch replacement deleted an old unspent code")?;
+  at = at.Add(30 * time.Second); const finalCode = totpCode(secret, at, options)?;
+  const [_, stale] = store.issueRecoveryCodes(context, initial, finalCode, totp.verify, 2);
+  require(errors.Is(stale, credentialsChanged()), "stale password snapshot issued backup codes")?;
+  const third = store.issueRecoveryCodes(context, beforeFailure, finalCode, totp.verify, 2)?;
+  const thirdCodes = third.codes();
+  const beforeMinting = checkedCredential(store, context, subject)?;
+  const [_, backupMinting] = store.issueRecoveryCodes(context, beforeMinting, thirdCodes[0], totp.verify, 2);
+  require(errors.Is(backupMinting, authenticationRequired()), "a backup code was accepted as a fresh TOTP issuance proof")?;
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const canceledVerifier = createRecoveryCodeVerifier(store.recoveryCodeAdapter(canceled))?;
+  const [_, cancellation] = canceledVerifier.verify(subject, third.version(), thirdCodes[0]);
+  const preserved = verifier.verify(subject, third.version(), thirdCodes[0])?;
+  require(errors.Is(cancellation, contextpkg.Canceled) && preserved.version() == third.version(), "canceled backup consumption deleted its code")?;
+  const [_, invalidSchema] = sqlAccountRecoveryCodeSchema("unknown");
+  const [_, invalidDigest] = store.recoveryCodeAdapter(context).consume(subject, third.version(), "invalid");
+  require(invalidSchema != nil && invalidDigest != nil, "invalid backup schema/digest was accepted")?;
+  // A retired factor's generation cannot be attached to a recreated account.
+  const deleted = pool.Exec("DELETE FROM kranbelk_sql_accounts WHERE account_ref=" + marker, key)?;
+  const recreated = store.registrationAdapter(context, "reader").insert(subject, encoded)?;
+  const freshCredential = checkedCredential(store, context, subject)?; const newSecret = createTOTPSecret();
+  const newFactor = store.configureTOTP(context, freshCredential, newSecret)?;
+  const noOldBatch = store.recoveryCodeVersion(context, subject)?;
+  const [_, retiredCode] = verifier.verify(subject, third.version(), thirdCodes[1]);
+  require(recreated && newFactor != id && noOldBatch == "" && errors.Is(retiredCode, authenticationRequired()), "recreated account inherited retired backup codes")?;
+  const latest = checkedCredential(store, context, subject)?;
+  const newResolve = (account: bstring, version: bstring): Result<bstring> => {
+    if (account != subject || version != newFactor) { return fail(errors.New("unexpected fresh backup factor")); } return ok(newSecret);
+  };
+  const newTOTP = createTOTPVerifierWithClock(store.totpAdapter(context, newResolve), options, clock)?;
+  const freshOTP = totpCode(newSecret, at, options)?;
+  const freshBatch = store.issueRecoveryCodes(context, latest, freshOTP, newTOTP.verify, 3)?;
+  const freshCodes = freshBatch.codes();
+  const freshReceipt = verifier.verify(subject, freshBatch.version(), freshCodes[0])?;
+  require(freshReceipt.version() == freshBatch.version(), "recreated account could not issue its own backup codes")?;
+  at = at.Add(30 * time.Second); const httpOTP = totpCode(newSecret, at, options)?;
+  verifyRecoveryLogin(store, subject, [freshCodes[1], freshCodes[2]], httpOTP, (request: Context): Result<SQLRecoveryCodeBatch> => {
+    const credential = store.credential(request.requestContext(), subject)?;
+    if (credential == null) { return fail(authenticationRequired()); }
+    const matched = passwords.verify("backup-fixture-password", credential.passwordHash())?;
+    if (!matched) { return fail(authenticationRequired()); }
+    const proof = createTOTPVerifierWithClock(store.totpAdapter(request.requestContext(), newResolve), options, clock)?;
+    return store.issueRecoveryCodes(request.requestContext(), credential, request.header("X-Fixture-TOTP"), proof.verify, 2);
+  })?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const tables: bstring[] = ["kranbelk_sql_account_backup_sets", "kranbelk_sql_account_backup_codes"];
+    for (const table of tables) {
+      const altered = pool.Exec("ALTER TABLE " + table + " ENGINE=MyISAM")?;
+      const [_, unsafe] = store.recoveryCodeVersion(context, subject);
+      const restored = pool.Exec("ALTER TABLE " + table + " ENGINE=InnoDB")?;
+      require(unsafe != nil, "backup codes accepted a nontransactional table")?;
+    }
+  }
+  exerciseTOTPLifecycle(database, peer, context, backend, newSecret, newFactor)?;
+  fmt.Println("kranbelk SQL account recovery-code batches and single use ok: " + backend); return ok();
+}
+function exerciseTOTP(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  let now = time.Unix(2000000010, 0); const clock = (): time.Time => { return now; };
+  const base = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const store = base.withAudit(strings.Repeat("r", 32), SQLAccountAuditContext { actor: "fixture-operator", source: "192.0.2.66", correlation: "fixture-account-mutation" })?;
+  installAudit(database, backend)?; defer dropAudit(database);
+  const other = createSQLAccountStoreWithClock(peer, backend, clock)?;
+  const [_, missingSchema] = store.totpVersion(context, "production-example"); require(missingSchema != nil, "MFA factory implicitly installed schema")?;
+  installTOTP(database, backend)?; defer dropTOTP(database);
+  const inserted = store.registrationAdapter(context, "reader").insert("totp-account", "totp-initial-hash")?;
+  const initial = checkedCredential(store, context, "totp-account")?;
+  const unconfigured = store.totpVersion(context, "totp-account")?; require(unconfigured == "", "unenrolled account required MFA")?;
+  const secret = createTOTPSecret(); const changedSecret = createTOTPSecret();
+  const resolve = (subject: bstring, version: bstring): Result<bstring> => {
+    if (subject != "totp-account" || len(version) != 52) { return fail(errors.New("unexpected protected secret lookup")); } return ok(secret);
+  };
+  const adapter = store.totpAdapter(context, resolve);
+  const absent = adapter.load("totp-account")?; const missing = adapter.load("unknown")?;
+  require(absent == null && missing == null, "missing factor was fabricated")?;
+  const savedReset = store.passwordResetAdapter(context).save(initial, strings.Repeat("a", 64), now.Add(time.Minute))?; require(savedReset, "MFA reset fixture missing")?;
+  const id = store.configureTOTP(context, initial, secret)?;
+  const current = checkedCredential(store, context, "totp-account")?;
+  const cleared = store.passwordResetAdapter(context).find("totp-account")?;
+  const observed = other.totpVersion(context, "totp-account")?;
+  require(id == observed && current.version() != initial.version() && current.passwordHash() == initial.passwordHash() && cleared == null, "MFA provisioning did not bind/revoke credentials atomically")?;
+  const repeated = other.configureTOTP(context, current, secret)?;
+  const unchanged = checkedCredential(store, context, "totp-account")?;
+  require(repeated == id && unchanged.version() == current.version(), "same MFA configuration changed factor/version")?;
+  const [_, stale] = store.configureTOTP(context, initial, secret);
+  const [_, mismatch] = store.configureTOTP(context, current, changedSecret);
+  require(errors.Is(stale, credentialsChanged()) && mismatch != nil, "MFA configuration overwrote a stale/mismatched factor")?;
+  const wrong = store.totpAdapter(context, (subject: bstring, version: bstring): Result<bstring> => { return ok(changedSecret); });
+  const unavailable = store.totpAdapter(context, (subject: bstring, version: bstring): Result<bstring> => { return fail(errors.New("private fixture key service unavailable")); });
+  const [_, wrongKey] = wrong.load("totp-account"); const [_, missingKey] = unavailable.load("totp-account");
+  const [_, nilResolver] = store.totpAdapter(context, null).load("totp-account");
+  require(wrongKey != nil && missingKey != nil && nilResolver != nil, "MFA silently bypassed missing or changed protected configuration")?;
+  const [resolverContext, cancelResolver] = contextpkg.WithCancel(context);
+  const canceling = store.totpAdapter(resolverContext, (subject: bstring, version: bstring): Result<bstring> => { cancelResolver(); return ok(secret); });
+  const [_, resolverCanceled] = canceling.load("totp-account"); require(errors.Is(resolverCanceled, contextpkg.Canceled), "secret resolver cancellation was ignored")?;
+  const options = TOTPOptions { digits: 8, skew: 0 }; const verifier = createTOTPVerifierWithClock(adapter, options, clock)?;
+  const code = totpCode(secret, now, options)?;
+  const receipt = verifier.verify("totp-account", code)?;
+  const [_, replay] = verifier.verify("totp-account", code);
+  require(receipt.subject() == "totp-account" && receipt.version() == id && errors.Is(replay, authenticationRequired()), "MFA replay was accepted")?;
+  const repeatedAfterUse = store.configureTOTP(context, current, secret)?;
+  const [_, afterConfigure] = verifier.verify("totp-account", code);
+  require(repeatedAfterUse == id && errors.Is(afterConfigure, authenticationRequired()), "reconfiguration reset the consumed counter")?;
+  const factor = adapter.load("totp-account")?;
+  if (factor == null) { return fail(errors.New("expected an existing fixture TOTP factor")); }
+  const step = now.Unix() / 30;
+  const future = adapter.consume(factor, step + 2)?; const old = adapter.consume(factor, step - 2)?;
+  require(!future && !old, "MFA counter could be advanced outside the bounded live window")?;
+  now = now.Add(30 * time.Second);
+  let sampled = false; let blocked = false;
+  const waiting = createSQLAccountStoreWithClock(peer, backend, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLAccountStoreWithClock(database, backend, (): time.Time => {
+    const [deadline, stop] = contextpkg.WithTimeout(context, 40 * time.Millisecond); defer stop();
+    const [_, failure] = waiting.totpAdapter(deadline, resolve).consume(factor, now.Unix() / 30); blocked = failure != nil;
+    return now;
+  })?;
+  const held = holding.totpAdapter(context, resolve).consume(factor, now.Unix() / 30)?;
+  require(held && blocked && !sampled, "MFA clock ran before the writer/row lock")?;
+  now = now.Add(30 * time.Second);
+  const parallelCode = totpCode(secret, now, options)?; const results = goChannel[error](8);
+  const verify = (): void => { const [_, failure] = verifier.verify("totp-account", parallelCode); results <- failure; };
+  for (let index = 0; index < 8; index += 1) { go verify(); }
+  let accepted = 0; let refused = 0;
+  for (let index = 0; index < 8; index += 1) {
+    const [failure, failureReceived] = <-results; if (!failureReceived) { return fail(errors.New("operation result channel closed")); }
+    if (failure == nil) { accepted += 1; } else if (errors.Is(failure, authenticationRequired())) { refused += 1; } else { return fail(failure); }
+  }
+  require(accepted == 1 && refused == 7, "parallel MFA verification did not consume a code exactly once")?;
+  const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?;
+  const key = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:totp-account").Bytes()));
+  let stored: bstring = ""; let counter: int64 = 0;
+  pool.QueryRow("SELECT secret_fingerprint,last_counter FROM kranbelk_sql_account_totp WHERE account_ref=" + marker, key).Scan(&stored, &counter)?;
+  require(len(stored) == 64 && !strings.Contains(stored, secret) && counter == now.Unix() / 30, "MFA persistence exposed the secret or lost the watermark")?;
+  const changedPassword = store.passwordChangeAdapter(context).replace(current, "totp-changed-hash")?;
+  const retained = store.totpVersion(context, "totp-account")?;
+  const [_, afterPassword] = verifier.verify("totp-account", parallelCode);
+  require(changedPassword && retained == id && errors.Is(afterPassword, authenticationRequired()), "password change disabled MFA or reset its replay state")?;
+  now = now.Add(30 * time.Second);
+  const invalidClock = createSQLAccountStoreWithClock(database, backend, (): time.Time => { return time.Unix(-1, 0); })?;
+  const [_, invalidTime] = invalidClock.totpAdapter(context, resolve).consume(factor, now.Unix() / 30);
+  pool.QueryRow("SELECT last_counter FROM kranbelk_sql_account_totp WHERE account_ref=" + marker, key).Scan(&counter)?;
+  require(invalidTime != nil && counter == now.Unix() / 30 - 1, "invalid MFA clock committed a counter")?;
+  const expiredStep = now.Unix() / 30; now = now.Add(60 * time.Second);
+  const expiredCounter = adapter.consume(factor, expiredStep)?; require(!expiredCounter, "MFA accepted a greater but expired counter after waiting")?;
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [_, cancellation] = store.totpAdapter(canceled, resolve).consume(factor, now.Unix() / 30);
+  const [_, invalidFactor] = adapter.consume(new TOTPFactor("", "", ""), 1);
+  const [_, negativeCounter] = adapter.consume(factor, -1);
+  const [_, invalidCredential] = store.configureTOTP(context, null, secret);
+  const [_, badSecret] = store.configureTOTP(context, current, "not-a-secret");
+  const [_, badSchema] = sqlAccountTOTPSchema("unknown");
+  require(errors.Is(cancellation, contextpkg.Canceled) && invalidFactor != nil && negativeCounter != nil && invalidCredential != nil && badSecret != nil && badSchema != nil, "invalid MFA inputs/dependencies were accepted")?;
+  // A missing active row is an outage/inconsistency, not password-only fallback.
+  const removed = pool.Exec("DELETE FROM kranbelk_sql_account_totp WHERE account_ref=" + marker, key)?;
+  const [_, lostFactor] = store.totpVersion(context, "totp-account");
+  const newest = checkedCredential(store, context, "totp-account")?;
+  const [_, recreatedFactor] = store.configureTOTP(context, newest, secret);
+  require(lostFactor != nil && recreatedFactor != nil, "missing active factor silently disabled or re-created MFA")?;
+  // Provisioning a new factor must roll back its row and binding if the later
+  // credential-version write fails. This fixture account is targeted by the
+  // existing backend-specific failure injection helper.
+  const beforeFailure = checkedCredential(store, context, "recovery-account")?;
+  installWriteFailure(database, backend, beforeFailure.version())?;
+  const [_, failedProvision] = store.configureTOTP(context, beforeFailure, changedSecret);
+  dropWriteFailure(database, backend)?;
+  const stillUnconfigured = store.totpVersion(context, "recovery-account")?;
+  const afterFailure = checkedCredential(store, context, "recovery-account")?;
+  require(failedProvision != nil && stillUnconfigured == "" && afterFailure.version() == beforeFailure.version(), "failed MFA provisioning committed its factor/binding")?;
+  verifySessions(store, context, (subject: bstring): Result<void> => {
+    const expected = checkedCredential(store, context, subject)?;
+    const configured = store.configureTOTP(context, expected, changedSecret)?; return ok();
+  })?;
+  verifyTOTPLogin(store, context, now)?;
+  // A new account cannot inherit the same subject's retired enrollment. Require
+  // a fresh secret before provisioning a new incarnation of that account.
+  const former = store.totpVersion(context, "session-account")?;
+  const formerKey = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:session-account").Bytes()));
+  const deleted = pool.Exec("DELETE FROM kranbelk_sql_accounts WHERE account_ref=" + marker, formerKey)?;
+  const recreated = store.registrationAdapter(context, "reader").insert("session-account", "recreated-mfa-hash")?;
+  const noEnrollment = store.totpVersion(context, "session-account")?;
+  const noFactor = adapter.load("session-account")?;
+  const newCredential = checkedCredential(store, context, "session-account")?;
+  const [_, reusedSecret] = store.configureTOTP(context, newCredential, changedSecret);
+  const freshSecret = createTOTPSecret(); const freshID = store.configureTOTP(context, newCredential, freshSecret)?;
+  const retired = new TOTPFactor("session-account", former, changedSecret);
+  const oldFactor = store.totpAdapter(context, resolve).consume(retired, now.Unix() / 30)?;
+  require(recreated && noEnrollment == "" && noFactor == null && reusedSecret != nil && freshID != former && !oldFactor, "recreated account inherited/reused retired MFA state")?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const altered = pool.Exec("ALTER TABLE kranbelk_sql_account_totp ENGINE=MyISAM")?;
+    const [_, unsafe] = store.totpVersion(context, "session-account");
+    const restored = pool.Exec("ALTER TABLE kranbelk_sql_account_totp ENGINE=InnoDB")?;
+    require(unsafe != nil, "MFA accepted a nontransactional factor table")?;
+  }
+  const auditPool = database.native()?; let provisionEvents = 0;
+  auditPool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_audit WHERE action='mfa_enable'").Scan(&provisionEvents)?;
+  require(provisionEvents > 0, "operator provisioning did not record an atomic event")?;
+  dropAudit(database);
+  exerciseRecoveryCodes(database, peer, context, backend)?;
+  fmt.Println("kranbelk SQL account TOTP storage and replay protection ok: " + backend); return ok();
+}
+function expectAccountConfigurationError(failure: error, prefix: bstring): Result<void> {
+  if (failure == nil || !strings.HasPrefix(failure.Error(), prefix)) { return fail(errors.New("missing account configuration reached storage or was accepted")); }
+  return ok();
+}
+function exerciseMissingConfiguration(database: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  let sampled = 0;
+  const now = time.Unix(2000000000, 0);
+  const clock = (): time.Time => { sampled += 1; return now; };
+  const store = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const outbox = createSQLAccountEventOutboxWithClock(database, backend, defaultOutboxOptions(), clock)?;
+  const credential = new PasswordCredential("configuration-fixture", "fixture-hash", strings.Repeat("A", 52));
+  const setup = new SQLTOTPSetup(credential.subject(), strings.Repeat("B", 52), createTOTPSecret(), now.Add(time.Minute), defaultTOTPOptions());
+  const replacement = SQLTOTPReplacement { setup: setup, code: "000000" };
+  const [_, missingDatabase] = createSQLAccountStore(null, backend);
+  const [_, missingClock] = createSQLAccountStoreWithClock(database, backend, null);
+  expectAccountConfigurationError(missingDatabase, "SQL account store requires database and clock")?;
+  expectAccountConfigurationError(missingClock, "SQL account store requires database and clock")?;
+  const [_, missingOutboxDatabase] = createSQLAccountEventOutbox(null, backend, defaultOutboxOptions());
+  const [_, missingOutboxClock] = createSQLAccountEventOutboxWithClock(database, backend, defaultOutboxOptions(), null);
+  expectAccountConfigurationError(missingOutboxDatabase, "SQL account notification requires bounded database/clock")?;
+  expectAccountConfigurationError(missingOutboxClock, "SQL account notification requires bounded database/clock")?;
+  const [_, missingLease] = outbox.renew(context, null);
+  const [missingAck] = outbox.acknowledge(context, null);
+  const [missingRetry] = outbox.retry(context, null);
+  expectAccountConfigurationError(missingLease, "SQL account notification lease is invalid")?;
+  expectAccountConfigurationError(missingAck, "SQL account notification lease is invalid")?;
+  expectAccountConfigurationError(missingRetry, "SQL account notification lease is invalid")?;
+  const [_, missingDelivery] = outbox.deliverOne(context, null);
+  const [missingPollDelivery] = outbox.run(context, time.Millisecond, null);
+  expectAccountConfigurationError(missingDelivery, "SQL account notification requires a delivery callback")?;
+  expectAccountConfigurationError(missingPollDelivery, "SQL account notification polling requires context, callback")?;
+  const [_, missingProvisioningCredential] = store.configureTOTP(context, null, setup.secret());
+  const [_, missingPreparationCredential] = store.prepareTOTP(context, null, defaultSQLTOTPSetupOptions());
+  const [_, missingRestoreCredential] = store.restoreTOTPSetup(context, null, setup.version(), setup.secret());
+  expectAccountConfigurationError(missingProvisioningCredential, "invalid SQL account TOTP provisioning credential")?;
+  expectAccountConfigurationError(missingPreparationCredential, "TOTP preparation requires current credentials")?;
+  expectAccountConfigurationError(missingRestoreCredential, "invalid TOTP preparation restore input")?;
+  const [_, missingSetup] = store.enableTOTP(context, credential, SQLTOTPReplacement { setup: null, code: "000000" });
+  const [_, missingReplacementVerifier] = store.replaceTOTP(context, credential, "000000", null, replacement);
+  const [_, missingRemovalVerifier] = store.disableTOTP(context, credential, "000000", null);
+  const [_, missingBackupVerifier] = store.issueRecoveryCodes(context, credential, "000000", null, 4);
+  expectAccountConfigurationError(missingSetup, "TOTP change requires a prepared setup")?;
+  expectAccountConfigurationError(missingReplacementVerifier, "TOTP change requires current verified credentials and a fresh TOTP verifier")?;
+  expectAccountConfigurationError(missingRemovalVerifier, "TOTP change requires current verified credentials and a fresh TOTP verifier")?;
+  expectAccountConfigurationError(missingBackupVerifier, "recovery-code issuance requires current credentials")?;
+  if (sampled != 0) { return fail(errors.New("missing account configuration sampled the clock")); }
+  return ok();
+}
+
+function exercise(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  exerciseMissingConfiguration(database, context, backend)?;
+  let now = time.Unix(2000000000, 0);
+  const clock = (): time.Time => { return now; };
+  const store = createSQLAccountStoreWithClock(database, backend, clock)?;
+  const other = createSQLAccountStoreWithClock(peer, backend, clock)?;
+  const [_, missingSchema] = store.credential(context, "missing"); require(missingSchema != nil, "factory implicitly installed schema")?;
+  install(database, backend)?; defer dropFixture(database);
+  const pool = database.native()?;
+  const missing = store.credential(context, "missing")?; const missingRole = store.role(context, "missing")?;
+  require(missing == null && missingRole == null, "missing account was fabricated")?;
+  const passwords = fixturePasswords();
+  const registrar = createAccountRegistrar(passwords, store.registrationAdapter(context, "reader"), (subject: bstring, password: bstring): Result<void> => { return policy(password); })?;
+  registrar.register("Alice", "initial-fixture-password")?;
+  const [duplicate] = registrar.register("Alice", "different-fixture-password"); require(errors.Is(duplicate, accountAlreadyExists()), "duplicate registration replaced account")?;
+  registrar.register("alice", "lowercase-fixture-password")?;
+  registrar.register("álîce", "accented-fixture-password")?;
+  registrar.register("x' OR 1=1 --", "parameterized-fixture-password")?;
+  const initial = checkedCredential(other, context, "Alice")?;
+  const assigned = checkedRole(other, context, "Alice")?;
+  const lowercase = checkedCredential(store, context, "alice")?;
+  require(assigned.role() == "reader" && assigned.version() == initial.version() && lowercase.passwordHash() != initial.passwordHash(), "SQL collation folded account identity or pool did not see registration")?;
+  const initialProofs = store.passwordResetAdapter(context);
+  const absentTicket = initialProofs.find("missing")?; require(absentTicket == null, "unknown account had a proof")?;
+  const expectedDigest = strings.Repeat("a", 64);
+  const proofSaved = initialProofs.save(initial, expectedDigest, now.Add(time.Minute))?; require(proofSaved, "reset proof was not saved")?;
+  const proof = initialProofs.find("Alice")?;
+  if (proof == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  require(proof.digest() == expectedDigest && proof.version() == initial.version(), "proof did not retain credential binding")?;
+  const changer = createPasswordChanger(passwords, other.passwordChangeAdapter(context), policy)?;
+  const [wrongPassword] = changer.change("Alice", "wrong-fixture-password", "replacement-fixture-password"); require(wrongPassword != nil, "wrong password changed credentials")?;
+  changer.change("Alice", "initial-fixture-password", "replacement-fixture-password")?;
+  const changed = checkedCredential(store, context, "Alice")?;
+  const cleared = initialProofs.find("Alice")?;
+  const oldWrite = store.passwordChangeAdapter(context).replace(initial, "forged-stale-hash")?;
+  const oldIssue = initialProofs.save(initial, expectedDigest, now.Add(time.Minute))?;
+  require(changed.version() != initial.version() && cleared == null && !oldWrite && !oldIssue, "password CAS/proof invalidation failed")?;
+  // Case-only changes to a hash or a version must not bypass CAS on MySQL.
+  const hashCase = new PasswordCredential("Alice", strings.ToUpper(changed.passwordHash()), changed.version());
+  const versionCase = new PasswordCredential("Alice", changed.passwordHash(), strings.ToLower(changed.version()));
+  const wrongCase = store.passwordChangeAdapter(context).replace(hashCase, "case-bypass")?;
+  const [_, wrongVersion] = store.passwordChangeAdapter(context).replace(versionCase, "version-bypass");
+  require(!wrongCase && wrongVersion != nil, "case-insensitive SQL comparison bypassed credential CAS")?;
+  const roleChanger = createAccountRoleChanger(store.roleAdapter(context), (expected: AccountRole, replacement: bstring): Result<boolean> => { return ok(replacement == "editor"); }, (role: bstring): Result<void> => { return ok(); })?;
+  const [forbidden] = roleChanger.change("Alice", "admin"); require(errors.Is(forbidden, accountRoleForbidden()), "role authorization was bypassed")?;
+  const beforeRole = checkedRole(store, context, "Alice")?;
+  const savedForRole = initialProofs.save(changed, expectedDigest, now.Add(time.Minute))?; require(savedForRole, "role fixture proof missing")?;
+  roleChanger.change("Alice", "editor")?;
+  const afterRole = checkedRole(other, context, "Alice")?; const roleCleared = initialProofs.find("Alice")?;
+  const staleRole = store.roleAdapter(context).replace(beforeRole, "admin")?;
+  require(afterRole.role() == "editor" && afterRole.version() != changed.version() && roleCleared == null && !staleRole, "role CAS/version/proof invalidation failed")?;
+  const broker = createPasswordResetBrokerWithClock(passwords, store.passwordResetAdapter(context), policy, defaultPasswordResetOptions(), clock)?;
+  const unknown = broker.issue("unknown")?; require(unknown == null, "unknown reset account produced a ticket")?;
+  const first = checkedResetTicket(broker, "Alice")?; const second = checkedResetTicket(broker, "Alice")?;
+  const [superseded] = broker.reset("Alice", first.token(), "reset-fixture-password"); require(errors.Is(superseded, passwordResetRejected()), "superseded proof remained usable")?;
+  const beforeReset = checkedCredential(store, context, "Alice")?;
+  broker.reset("Alice", second.token(), "reset-fixture-password")?;
+  const [replay] = broker.reset("Alice", second.token(), "replayed-fixture-password"); require(errors.Is(replay, passwordResetRejected()), "reset proof replay succeeded")?;
+  const afterReset = checkedCredential(other, context, "Alice")?;
+  require(afterReset.version() != beforeReset.version(), "reset did not rotate credential version")?;
+  const expiring = checkedResetTicket(broker, "Alice")?;
+  now = expiring.expires();
+  const [expired] = broker.reset("Alice", expiring.token(), "expired-fixture-password"); require(errors.Is(expired, passwordResetRejected()), "exact expiry was accepted")?;
+  now = now.Add(time.Hour);
+  const live = checkedCredential(store, context, "Alice")?;
+  const reset = store.passwordResetAdapter(context);
+  const oldClock = createSQLAccountStoreWithClock(database, backend, (): time.Time => { return time.Unix(-1, 0); })?;
+  const [_, badClock] = oldClock.passwordResetAdapter(context).save(live, expectedDigest, now.Add(time.Minute));
+  const [_, longProof] = reset.save(live, expectedDigest, now.Add(2 * time.Hour));
+  const [_, submillisecond] = reset.save(live, expectedDigest, now.Add(time.Nanosecond));
+  require(badClock != nil && longProof != nil && submillisecond != nil, "invalid reset clock/expiry was accepted")?;
+  const [_, nilContext] = store.credential(nil, "Alice");
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [_, canceledRead] = store.credential(canceled, "Alice");
+  const [_, canceledWrite] = store.registrationAdapter(canceled, "reader").insert("canceled", "fixture-hash");
+  require(nilContext != nil && errors.Is(canceledRead, contextpkg.Canceled) && errors.Is(canceledWrite, contextpkg.Canceled), "store ignored context cancellation")?;
+  const invalidSubjects: bstring[] = ["", " trailing ", strings.Repeat("x", 513), "bad\x00subject"];
+  for (const subject of invalidSubjects) {
+    const [_, failure] = store.registrationAdapter(context, "reader").insert(subject, "fixture-hash"); require(failure != nil, "invalid subject accepted")?;
+  }
+  const [_, emptyHash] = store.registrationAdapter(context, "reader").insert("invalid-hash", "");
+  const [_, emptyRole] = store.registrationAdapter(context, "").insert("invalid-role", "hash");
+  const [_, invalidExpected] = store.passwordChangeAdapter(context).replace(new PasswordCredential("", "", ""), "hash");
+  const [_, invalidRole] = store.roleAdapter(context).replace(new AccountRole("", "", ""), "reader");
+  const [_, invalidReset] = reset.replace(new PasswordResetChallenge("", "", "", time.Time {}), "hash");
+  const [_, invalidSave] = reset.save(new PasswordCredential("", "", ""), expectedDigest, now.Add(time.Minute));
+  const [_, nilDatabase] = createSQLAccountStore(null, backend);
+  const [_, nilClock] = createSQLAccountStoreWithClock(database, backend, null);
+  const [_, invalidBackend] = createSQLAccountStore(database, "unknown");
+  const [_, invalidSchema] = sqlAccountSchema("unknown");
+  require(emptyHash != nil && emptyRole != nil && invalidExpected != nil && invalidRole != nil && invalidReset != nil && invalidSave != nil && nilDatabase != nil && nilClock != nil && invalidBackend != nil && invalidSchema != nil, "invalid dependencies/input were accepted")?;
+  // Both identity reference verification and corrupt-record validation fail
+  // closed. Values are deliberately changed without satisfying adapter policy.
+  const marker = new SQLDialect(backend).placeholder(1)?;
+  const lowercaseReference = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:alice").Bytes()));
+  const corrupt = pool.Exec("UPDATE kranbelk_sql_accounts SET subject='different' WHERE account_ref=" + marker, lowercaseReference)?;
+  const [_, identityFailure] = store.credential(context, "alice"); require(identityFailure != nil, "mismatched reference/subject accepted")?;
+  const restored = pool.Exec("UPDATE kranbelk_sql_accounts SET subject='alice' WHERE account_ref=" + marker, lowercaseReference)?;
+  const corruptHash = pool.Exec("UPDATE kranbelk_sql_accounts SET password_hash='' WHERE account_ref=" + marker, lowercaseReference)?;
+  const [_, recordFailure] = store.credential(context, "alice"); require(recordFailure != nil, "corrupt password record accepted")?;
+  // Prove the writer/row lock is held when the clock runs. The second
+  // connection must time out BEFORE invoking its own clock callback.
+  let sampled = false; let blocked = false;
+  const waiting = createSQLAccountStoreWithClock(peer, backend, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLAccountStoreWithClock(database, backend, (): time.Time => {
+    const [deadline, stop] = contextpkg.WithTimeout(context, 40 * time.Millisecond); defer stop();
+    const [_, failure] = waiting.passwordResetAdapter(deadline).save(live, expectedDigest, now.Add(time.Minute)); blocked = failure != nil;
+    return now;
+  })?;
+  const held = holding.passwordResetAdapter(context).save(live, expectedDigest, now.Add(time.Minute))?;
+  require(held && blocked && !sampled, "reset clock was sampled before acquiring the write lock")?;
+  // A failure after the lock must preserve the entire previous proof.
+  const beforeFailure = reset.find("Alice")?;
+  if (beforeFailure == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  const [_, rejectedClock] = oldClock.passwordResetAdapter(context).save(live, strings.Repeat("b", 64), now.Add(time.Minute));
+  const afterFailure = reset.find("Alice")?;
+  if (afterFailure == null) { return fail(errors.New("expected a saved fixture challenge")); }
+  require(rejectedClock != nil && afterFailure.digest() == beforeFailure.digest(), "failed reset save changed existing proof")?;
+  const late = createSQLAccountStoreWithClock(database, backend, (): time.Time => { return beforeFailure.expires(); })?;
+  const [lateAccepted, lateFailure] = late.passwordResetAdapter(context).replace(beforeFailure, "late-hash");
+  require(lateFailure == nil && !lateAccepted, "writer accepted a proof expired after broker pre-check")?;
+  const deniedExpiry = new PasswordResetChallenge("Alice", live.version(), beforeFailure.digest(), beforeFailure.expires().Add(time.Millisecond));
+  const deniedDigest = new PasswordResetChallenge("Alice", live.version(), strings.Repeat("b", 64), beforeFailure.expires());
+  const wrongExpiry = reset.replace(deniedExpiry, "wrong-expiry-hash")?;
+  const wrongDigest = reset.replace(deniedDigest, "wrong-digest-hash")?;
+  require(!wrongExpiry && !wrongDigest, "reset compared only part of the proof")?;
+  now = beforeFailure.expires().Add(-time.Millisecond);
+  const finalMillisecond = reset.replace(beforeFailure, "last-millisecond-hash")?; require(finalMillisecond, "last live millisecond was rejected")?;
+  const registerResults = goChannel[error](8);
+  const raceRegistrar = createAccountRegistrar(passwords, store.registrationAdapter(context, "reader"), (subject: bstring, password: bstring): Result<void> => { return ok(); })?;
+  const register = (): void => { const [failure] = raceRegistrar.register("parallel", "parallel-fixture-password"); registerResults <- failure; };
+  for (let index = 0; index < 8; index += 1) { go register(); }
+  let inserted = 0; let duplicates = 0;
+  for (let index = 0; index < 8; index += 1) { const [failure, failureReceived] = <-registerResults; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure == nil) { inserted += 1; } else if (errors.Is(failure, accountAlreadyExists())) { duplicates += 1; } else { return fail(failure); } }
+  require(inserted == 1 && duplicates == 7, "parallel registration did not produce one account")?;
+  const parallel = checkedResetTicket(broker, "parallel")?;
+  const resetResults = goChannel[error](8);
+  const redeem = (): void => { const [failure] = broker.reset("parallel", parallel.token(), "parallel-replacement-password"); resetResults <- failure; };
+  for (let index = 0; index < 8; index += 1) { go redeem(); }
+  let succeeded = 0; let rejected = 0;
+  for (let index = 0; index < 8; index += 1) { const [failure, failureReceived] = <-resetResults; if (!failureReceived) { return fail(errors.New("operation result channel closed")); } if (failure == nil) { succeeded += 1; } else if (errors.Is(failure, passwordResetRejected())) { rejected += 1; } else { return fail(failure); } }
+  require(succeeded == 1 && rejected == 7, "parallel reset did not consume proof once")?;
+  productionFlow(store, context)?;
+  verifySessions(store, context, (subject: bstring): Result<void> => {
+    const currentRole = checkedRole(store, context, subject)?;
+    const changed = store.roleAdapter(context).replace(currentRole, "editor")?;
+    return require(changed, "session role fixture did not change");
+  })?;
+  exerciseAudit(database, peer, context, backend)?;
+  exerciseNotices(database, peer, context, backend)?;
+  exerciseRecovery(database, peer, context, backend)?;
+  exerciseTOTP(database, peer, context, backend)?;
+  // Request-local binding composes with the existing service layer; no native
+  // transaction or SQL statement reaches the handler.
+  const app = createApplication();
+  app.postResult("/register", (request: Context): Result<void> => {
+    const service = createAccountRegistrar(passwords, store.registrationAdapter(request.requestContext(), "reader"), (subject: bstring, password: bstring): Result<void> => { return policy(password); })?;
+    service.register("http-fixture", "http-fixture-password")?; request.status(201); return ok();
+  });
+  const response = app.testClient().request("POST", "/register", "", makeMap[bstring, bstring]())?; require(response.status() == 201, "HTTP registration failed")?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const altered = pool.Exec("ALTER TABLE kranbelk_sql_accounts ENGINE=MyISAM")?;
+    const [_, engineFailure] = store.registrationAdapter(context, "reader").insert("unsafe-engine", "hash");
+    const restoredEngine = pool.Exec("ALTER TABLE kranbelk_sql_accounts ENGINE=InnoDB")?;
+    require(engineFailure != nil, "nontransactional table accepted")?;
+  }
+  fmt.Println("kranbelk SQL account contracts ok: " + backend); return ok();
+}
+
+function processAudit(base: SQLAccountStore): Result<SQLAccountStore> {
+  const audited = base.withAudit(strings.Repeat("p", 32), SQLAccountAuditContext { actor: "process-account", source: "192.0.2.77", correlation: "private-process-fixture" })?;
+  return audited.withNotifications(defaultOutboxOptions());
+}
+
+function run(): Result<void> {
+  if (len(os.Args) != 2) { return fail(errors.New("expected exercise, init, register, prepare-reset, redeem, verify or cleanup")); }
+  const backend = os.Getenv("KRANBELK_SQL_BACKEND"); let dsn = os.Getenv("KRANBELK_SQL_DSN"); let driver: bstring = "sql-account-sqlite";
+  if (backend == "sqlite") { let native = sqlite.Driver {}; sql.Register(driver, &native); dsn = os.Getenv("KRANBELK_ACCOUNT_DB") + "?_pragma=busy_timeout(5000)"; }
+  else if (backend == "postgres") { driver = "sql-account-postgres"; sql.Register(driver, postgres.GetDefaultDriver()); }
+  else if (backend == "mysql" || backend == "mariadb") { driver = "sql-account-mysql"; sql.Register(driver, mysql.MySQLDriver {}); }
+  else { return fail(errors.New("unsupported SQL account test backend")); }
+  if (backend == "postgres") {
+    const parsed = url.Parse(dsn)?;
+    if ((parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Path != "/kranbelk_test" || parsed.RawQuery != "sslmode=disable") { return fail(errors.New("PostgreSQL fixture requires the exact disposable database path and sslmode=disable only")); }
+  } else if (backend == "mysql" || backend == "mariadb") {
+    const parsed = mysql.ParseDSN(dsn)?;
+    if (parsed.DBName != "kranbelk_test") { return fail(errors.New("MySQL fixture requires the exact disposable kranbelk_test database")); }
+  }
+  const context = contextpkg.Background(); const database = openSQLDatabase(context, driver, dsn)?; defer closeDatabase(database);
+  const action = os.Args[1];
+  if (action == "exercise") {
+    const peer = openSQLDatabase(context, driver, dsn)?; defer closeDatabase(peer);
+    return exercise(database, peer, context, backend);
+  }
+  if (action == "cleanup") { dropNotices(database); dropAudit(database); dropTOTPSetups(database); dropRecoveryCodes(database); dropTOTP(database); dropRecovery(database); dropFixture(database); return ok(); }
+  if (action == "init") {
+    install(database, backend)?;
+    const [failure] = installRecovery(database, backend);
+    if (failure != nil) { dropFixture(database); return fail(failure); }
+    const [totpFailure] = installTOTP(database, backend);
+    if (totpFailure != nil) { dropRecovery(database); dropFixture(database); return fail(totpFailure); }
+    const [backupFailure] = installRecoveryCodes(database, backend);
+    if (backupFailure != nil) { dropTOTP(database); dropRecovery(database); dropFixture(database); return fail(backupFailure); }
+    const [setupFailure] = installTOTPSetups(database, backend);
+    if (setupFailure != nil) { dropRecoveryCodes(database); dropTOTP(database); dropRecovery(database); dropFixture(database); return fail(setupFailure); }
+    const [auditFailure] = installAudit(database, backend);
+    if (auditFailure != nil) { dropTOTPSetups(database); dropRecoveryCodes(database); dropTOTP(database); dropRecovery(database); dropFixture(database); return fail(auditFailure); }
+    const [noticeFailure] = installNotices(database, backend);
+    if (noticeFailure != nil) { dropAudit(database); dropTOTPSetups(database); dropRecoveryCodes(database); dropTOTP(database); dropRecovery(database); dropFixture(database); return fail(noticeFailure); }
+    return ok();
+  }
+  const base = createSQLAccountStore(database, backend)?; const store = processAudit(base)?;
+  if (action == "register") {
+    const inserted = store.registrationAdapter(context, "reader").insert("process-account", "process-initial-hash")?;
+    if (inserted) { fmt.Println("inserted"); } else { fmt.Println("duplicate"); } return ok();
+  }
+  if (action == "prepare-reset") {
+    const current = checkedCredential(store, context, "process-account")?;
+    const saved = store.passwordResetAdapter(context).save(current, strings.Repeat("a", 64), time.Now().UTC().Truncate(time.Millisecond).Add(time.Minute))?;
+    require(saved, "process proof not saved")?;
+    const proof = store.passwordResetAdapter(context).find("process-account")?;
+    if (proof == null) { return fail(errors.New("expected a saved fixture challenge")); }
+    // Private fixture file: no plaintext reset token/password is written.
+    const content = fmt.Sprintf("%s\n%d\n", proof.version(), proof.expires().UnixMilli());
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_PROOF"), bytes.NewBufferString(content).Bytes(), 0600)?; return ok();
+  }
+  if (action == "redeem") {
+    const content = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_PROOF"))?;
+    let version: bstring = ""; let expires: int64 = 0;
+    const count = fmt.Sscanf(bstring(content), "%s\n%d\n", &version, &expires)?;
+    require(count == 2, "invalid process proof fixture")?;
+    const proof = new PasswordResetChallenge("process-account", version, strings.Repeat("a", 64), time.UnixMilli(expires));
+    const changed = store.passwordResetAdapter(context).replace(proof, "process-replacement-hash")?;
+    if (changed) { fmt.Println("changed"); } else { fmt.Println("rejected"); } return ok();
+  }
+  if (action == "verify") {
+    const current = checkedCredential(store, context, "process-account")?;
+    const proof = store.passwordResetAdapter(context).find("process-account")?;
+    require(current.passwordHash() == "process-replacement-hash" && proof == null, "process result did not survive restart")?;
+    fmt.Println("kranbelk SQL account process/restart ok: " + backend); return ok();
+  }
+  if (action == "prepare-address") {
+    const current = checkedCredential(store, context, "process-account")?;
+    const reset = store.passwordResetAdapter(context).save(current, strings.Repeat("c", 64), time.Now().UTC().Truncate(time.Millisecond).Add(time.Minute))?;
+    const saved = store.recoveryAddressAdapter(context).save(current, "process@example.test", strings.Repeat("b", 64), time.Now().UTC().Truncate(time.Millisecond).Add(time.Minute))?;
+    require(reset && saved, "process ownership proof was not saved")?;
+    const proof = store.recoveryAddressAdapter(context).find("process-account")?;
+    if (proof == null) { return fail(errors.New("expected a saved fixture challenge")); }
+    const content = fmt.Sprintf("%s\n%d\n", proof.version(), proof.expires().UnixMilli());
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_PROOF"), bytes.NewBufferString(content).Bytes(), 0600)?; return ok();
+  }
+  if (action == "confirm-address") {
+    const content = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_PROOF"))?;
+    let version: bstring = ""; let expires: int64 = 0;
+    const count = fmt.Sscanf(bstring(content), "%s\n%d\n", &version, &expires)?; require(count == 2, "invalid process ownership fixture")?;
+    const proof = new RecoveryAddressChallenge("process-account", "process@example.test", version, strings.Repeat("b", 64), time.UnixMilli(expires));
+    const changed = store.recoveryAddressAdapter(context).replace(proof)?;
+    if (changed) { fmt.Println("confirmed"); } else { fmt.Println("rejected"); } return ok();
+  }
+  if (action == "verify-address") {
+    const recipient = store.passwordResetRecipients(context).load("process-account")?;
+    const current = checkedCredential(store, context, "process-account")?;
+    const pending = store.recoveryAddressAdapter(context).find("process-account")?;
+    const reset = store.passwordResetAdapter(context).find("process-account")?;
+    require(recipient != null && recipient.address() == "process@example.test" && recipient.version() == current.version() && pending == null && reset == null, "process confirmation did not persist/revoke proofs")?;
+    fmt.Println("kranbelk SQL account ownership process/restart ok: " + backend); return ok();
+  }
+  if (action == "prepare-totp") {
+    const current = checkedCredential(store, context, "process-account")?;
+    const secret = createTOTPSecret(); const id = store.configureTOTP(context, current, secret)?;
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_TOTP_SECRET"), bytes.NewBufferString(secret).Bytes(), 0600)?; return ok();
+  }
+  if (action == "verify-totp" || action == "check-totp") {
+    const material = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_TOTP_SECRET"))?; const secret = bstring(material);
+    let at = time.Unix(2000000010, 0); if (action == "check-totp") { at = at.Add(30 * time.Second); }
+    const clock = (): time.Time => { return at; };
+    const timedBase = createSQLAccountStoreWithClock(database, backend, clock)?; const timed = processAudit(timedBase)?;
+    const adapter = timed.totpAdapter(context, (subject: bstring, id: bstring): Result<bstring> => { return ok(secret); });
+    const options = TOTPOptions { digits: 8, skew: 0 }; const verifier = createTOTPVerifierWithClock(adapter, options, clock)?;
+    const code = totpCode(secret, at, options)?;
+    const [receipt, failure] = verifier.verify("process-account", code);
+    if (action == "verify-totp") {
+      if (failure == nil) { fmt.Println("verified"); } else if (errors.Is(failure, authenticationRequired())) { fmt.Println("rejected"); } else { return fail(failure); }
+      return ok();
+    }
+    if (failure != nil) { return fail(failure); }
+    const configured = timed.totpVersion(context, "process-account")?;
+    require(receipt.version() == configured, "persisted TOTP factor changed across processes")?;
+    fmt.Println("kranbelk SQL account TOTP process/restart ok: " + backend); return ok();
+  }
+  if (action == "prepare-backups") {
+    const material = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_TOTP_SECRET"))?; const secret = bstring(material);
+    const at = time.Unix(2000000070, 0); const clock = (): time.Time => { return at; };
+    const timedBase = createSQLAccountStoreWithClock(database, backend, clock)?; const timed = processAudit(timedBase)?;
+    const current = checkedCredential(timed, context, "process-account")?;
+    const options = TOTPOptions { digits: 8, skew: 0 };
+    const totp = createTOTPVerifierWithClock(timed.totpAdapter(context, (subject: bstring, id: bstring): Result<bstring> => { return ok(secret); }), options, clock)?;
+    const proof = totpCode(secret, at, options)?;
+    const batch = timed.issueRecoveryCodes(context, current, proof, totp.verify, 2)?;
+    const codes = batch.codes(); const content = batch.version() + "\n" + codes[0] + "\n";
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_BACKUP_FILE"), bytes.NewBufferString(content).Bytes(), 0600)?; return ok();
+  }
+  if (action == "verify-backup" || action == "check-backups") {
+    const content = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_BACKUP_FILE"))?;
+    let version: bstring = ""; let code: bstring = "";
+    const count = fmt.Sscanf(bstring(content), "%s\n%s\n", &version, &code)?; require(count == 2, "invalid private backup fixture")?;
+    if (action == "verify-backup") {
+      const verifier = createRecoveryCodeVerifier(store.recoveryCodeAdapter(context))?;
+      const [receipt, failure] = verifier.verify("process-account", version, code);
+      if (failure == nil) { fmt.Println("used"); } else if (errors.Is(failure, authenticationRequired())) { fmt.Println("rejected"); } else { return fail(failure); }
+      return ok();
+    }
+    const active = store.recoveryCodeVersion(context, "process-account")?;
+    const key = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:process-account").Bytes()));
+    const marker = new SQLDialect(backend).placeholder(1)?; const pool = database.native()?; let remaining = 0;
+    pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker, key).Scan(&remaining)?;
+    require(active == version && remaining == 1, "backup single-use/generation state did not survive reopening")?;
+    fmt.Println("kranbelk SQL account recovery-code process/restart ok: " + backend); return ok();
+  }
+  if (action == "prepare-lifecycle") {
+    const at = time.Unix(2000000100, 0); const timedBase = createSQLAccountStoreWithClock(database, backend, (): time.Time => { return at; })?; const timed = processAudit(timedBase)?;
+    const expected = checkedCredential(timed, context, "process-account")?; const previous = timed.totpVersion(context, "process-account")?;
+    let options = defaultSQLTOTPSetupOptions(); options.totp = TOTPOptions { digits: 8, skew: 0 };
+    const setup = timed.prepareTOTP(context, expected, options)?;
+    const content = setup.version() + "\n" + setup.secret() + "\n" + previous + "\n" + expected.version() + "\n";
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_TOTP_SETUP"), bytes.NewBufferString(content).Bytes(), 0600)?; return ok();
+  }
+  if (action == "replace-lifecycle" || action == "check-lifecycle" || action == "disable-lifecycle" || action == "check-disabled") {
+    const material = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_TOTP_SETUP"))?;
+    let id: bstring = ""; let secret: bstring = ""; let previous: bstring = ""; let original: bstring = "";
+    const read = fmt.Sscanf(bstring(material), "%s\n%s\n%s\n%s\n", &id, &secret, &previous, &original)?; require(read == 4, "invalid private lifecycle fixture")?;
+    const oldMaterial = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_TOTP_SECRET"))?; const oldSecret = bstring(oldMaterial);
+    let at = time.Unix(2000000100, 0); if (action == "disable-lifecycle") { at = at.Add(60 * time.Second); }
+    const clock = (): time.Time => { return at; }; const timedBase = createSQLAccountStoreWithClock(database, backend, clock)?; const timed = processAudit(timedBase)?;
+    const options = TOTPOptions { digits: 8, skew: 0 };
+    const adapter = timed.totpAdapter(context, (subject: bstring, version: bstring): Result<bstring> => {
+      if (version == id) { return ok(secret); } if (version == previous) { return ok(oldSecret); } return fail(errors.New("unexpected lifecycle factor lookup"));
+    });
+    const verifier = createTOTPVerifierWithClock(adapter, options, clock)?;
+    const expected = checkedCredential(timed, context, "process-account")?;
+    if (action == "replace-lifecycle") {
+      const [setup, restoreFailure] = timed.restoreTOTPSetup(context, expected, id, secret);
+      if (restoreFailure != nil) {
+        if (errors.Is(restoreFailure, authenticationRequired()) || errors.Is(restoreFailure, credentialsChanged())) { fmt.Println("rejected"); return ok(); }
+        return fail(restoreFailure);
+      }
+      const currentCode = totpCode(oldSecret, at, options)?; const candidateCode = totpCode(secret, at, setup.options())?;
+      const [changed, failure] = timed.replaceTOTP(context, expected, currentCode, verifier.verify, SQLTOTPReplacement { setup: setup, code: candidateCode });
+      if (failure == nil) { fmt.Println("replaced"); }
+      else if (errors.Is(failure, authenticationRequired()) || errors.Is(failure, credentialsChanged())) { fmt.Println("rejected"); }
+      else { return fail(failure); } return ok();
+    }
+    if (action == "disable-lifecycle") {
+      const code = totpCode(secret, at, options)?;
+      const [changed, failure] = timed.disableTOTP(context, expected, code, verifier.verify);
+      if (failure == nil) { fmt.Println("disabled"); }
+      else if (errors.Is(failure, authenticationRequired()) || errors.Is(failure, credentialsChanged())) { fmt.Println("rejected"); }
+      else { return fail(failure); } return ok();
+    }
+    const active = timed.totpVersion(context, "process-account")?; const backups = timed.recoveryCodeVersion(context, "process-account")?;
+    if (action == "check-disabled") {
+      require(active == "" && backups == "" && expected.version() != original, "MFA removal did not survive reopening")?;
+      const pool = database.native()?; let distinctActions = 0; let events = 0;
+      pool.QueryRow("SELECT COUNT(*),COUNT(DISTINCT action) FROM kranbelk_sql_account_audit").Scan(&events, &distinctActions)?;
+      require(events == 7 && distinctActions == 7, "concurrent changed operations did not record exactly one event each")?;
+      const notices = noticeCount(database)?; require(notices == 7, "concurrent mutation did not atomically stage one notice per event")?;
+      fmt.Println("kranbelk SQL account atomic audit process/restart ok: " + backend);
+      fmt.Println("kranbelk SQL account MFA removal process/restart ok: " + backend); return ok();
+    }
+    const code = totpCode(secret, at, options)?; const [_, replay] = verifier.verify("process-account", code);
+    const [_, setupReplay] = timed.restoreTOTPSetup(context, expected, id, secret);
+    require(active == id && expected.version() != original && backups == "" && errors.Is(replay, authenticationRequired()) && setupReplay != nil, "replacement/setup consumption did not survive reopening")?;
+    at = at.Add(30 * time.Second); const fresh = totpCode(secret, at, options)?;
+    const proof = verifier.verify("process-account", fresh)?;
+    require(proof.version() == id, "new factor did not verify after restart")?;
+    fmt.Println("kranbelk SQL account MFA replacement process/restart ok: " + backend); return ok();
+  }
+  if (action == "deliver-notice") {
+    const outbox = createSQLAccountEventOutboxWithClock(database, backend, defaultOutboxOptions(), (): time.Time => { return time.Unix(2000000200, 0); })?;
+    let id: bstring = "";
+    const delivered = outbox.deliverOne(context, (delivery: contextpkg.Context, event: SecurityEvent): Result<void> => { id = event.id(); return ok(); })?;
+    if (delivered) { fmt.Println("delivered " + id); } else { fmt.Println("empty"); } return ok();
+  }
+  if (action == "check-notices") {
+    const notices = noticeCount(database)?; const events = auditCount(database)?;
+    require(notices == 0 && events == 7, "notification delivery removed audit records or left duplicate/pending jobs")?;
+    fmt.Println("kranbelk SQL account notification process/restart ok: " + backend); return ok();
+  }
+  if (action == "prepare-notice-repair" || action == "prepare-notice-discard") {
+    let subject: bstring = "failed-process-notice"; if (action == "prepare-notice-discard") { subject = "discarded-process-notice"; }
+    const inserted = store.registrationAdapter(context, "reader").insert(subject, "private-process-hash")?; require(inserted, "failed-notice process fixture already exists")?;
+    let now = time.Unix(2000000150, 0); const options = defaultOutboxOptions();
+    const outbox = createSQLAccountEventOutboxWithClock(database, backend, options, (): time.Time => { return now; })?;
+    for (let index = 0; index < options.maxAttempts; index += 1) {
+      const next = outbox.claim(context)?; const nextClaimedLease = checkedNoticeLease(next)?; require(next.found && nextClaimedLease.attempt() == index + 1, "failed-notice process fixture lost an attempt")?;
+      outbox.retry(context, nextClaimedLease)?; now = now.Add(options.retryDelay);
+    }
+    const failed = outbox.failed(context, 1)?; require(len(failed) == 1, "failed-notice process fixture did not retain one failure")?;
+    const content = failed[0].id() + "\n" + failed[0].version() + "\n";
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_NOTICE_FAILURE"), bytes.NewBufferString(content).Bytes(), 0600)?; return ok();
+  }
+  if (action == "retry-failed-notice" || action == "discard-failed-notice") {
+    const material = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_NOTICE_FAILURE"))?;
+    let id: bstring = ""; let version: bstring = "";
+    const parsed = fmt.Sscanf(bstring(material), "%s\n%s\n", &id, &version)?; require(parsed == 2, "invalid private failed-notice metadata")?;
+    const outbox = createSQLAccountEventOutboxWithClock(database, backend, defaultOutboxOptions(), (): time.Time => { return time.Unix(2000000200, 0); })?;
+    let failure: error = nil;
+    if (action == "retry-failed-notice") { const [changed] = outbox.retryFailed(context, id, version); failure = changed; }
+    else { const [changed] = outbox.discardFailed(context, id, version); failure = changed; }
+    if (failure == nil) { fmt.Println("changed"); } else if (errors.Is(failure, outboxFailureChanged())) { fmt.Println("rejected"); } else { return fail(failure); } return ok();
+  }
+  if (action == "check-notice-administration") {
+    const count = noticeCount(database)?; const events = auditCount(database)?;
+    require(count == 0 && events == 9, "failed-notice administration lost audit rows or left duplicate reservations")?;
+    fmt.Println("kranbelk SQL account notification administration process/restart ok: " + backend); return ok();
+  }
+  if (action == "prepare-notice-renew") {
+    const inserted = store.registrationAdapter(context, "reader").insert("renewed-process-notice", "private-process-hash")?; require(inserted, "renewal process fixture already exists")?;
+    const outbox = createSQLAccountEventOutboxWithClock(database, backend, defaultOutboxOptions(), (): time.Time => { return time.Unix(2000000200, 0); })?;
+    const next = outbox.claim(context)?; const nextClaimedLease = checkedNoticeLease(next)?; require(next.found && nextClaimedLease.attempt() == 1, "renewal process fixture could not claim its event")?;
+    const content = fmt.Sprintf("%s\n%s\n%d\n%d\n", nextClaimedLease.id(), nextClaimedLease.leaseToken(), nextClaimedLease.attempt(), nextClaimedLease.expires().UnixMilli());
+    os.WriteFile(os.Getenv("KRANBELK_ACCOUNT_NOTICE_LEASE"), bytes.NewBufferString(content).Bytes(), 0600)?; return ok();
+  }
+  if (action == "renew-notice" || action == "check-notice-renew") {
+    const material = os.ReadFile(os.Getenv("KRANBELK_ACCOUNT_NOTICE_LEASE"))?;
+    let id: bstring = ""; let token: bstring = ""; let attempt = 0; let until: int64 = 0;
+    const parsed = fmt.Sscanf(bstring(material), "%s\n%s\n%d\n%d\n", &id, &token, &attempt, &until)?; require(parsed == 4, "invalid private renewal fixture")?;
+    let at = time.Unix(2000000210, 0); if (action == "check-notice-renew") { at = time.UnixMilli(until); }
+    const outbox = createSQLAccountEventOutboxWithClock(database, backend, defaultOutboxOptions(), (): time.Time => { return at; })?;
+    const original = new SQLAccountEventLease(new SecurityEvent(id, at, "", "", "", "", "", "", ""), token, attempt, time.UnixMilli(until));
+    if (action == "renew-notice") {
+      const [renewed, failure] = outbox.renew(context, original);
+      if (failure == nil) {
+        require(renewed.id() == id && renewed.leaseToken() == token && renewed.attempt() == attempt && renewed.expires().Equal(time.Unix(2000000240, 0)) && renewed.event().action() == "registration", "parallel process renewal changed identity, budget or accumulated its deadline")?;
+        fmt.Println("renewed");
+      } else if (errors.Is(failure, outboxLeaseLost())) { fmt.Println("rejected"); } else { return fail(failure); } return ok();
+    }
+    const reclaimed = outbox.claim(context)?; require(!reclaimed.found, "renewed event was reclaimed at its original process deadline")?;
+    const pool = database.native()?; const marker = new SQLDialect(backend).placeholder(1)?; let storedUntil: int64 = 0; let storedAttempt = 0; let storedToken: bstring = "";
+    pool.QueryRow("SELECT lease_until_ms,attempts,lease_token FROM kranbelk_sql_account_notices WHERE event_id=" + marker, id).Scan(&storedUntil, &storedAttempt, &storedToken)?;
+    require(storedUntil == time.Unix(2000000240, 0).UnixMilli() && storedAttempt == attempt && storedToken == token, "renewed lease did not survive reopening")?;
+    outbox.acknowledge(context, original)?;
+    const count = noticeCount(database)?; const events = auditCount(database)?;
+    require(count == 0 && events == 10, "renewal/ack changed audit or left pending work")?;
+    fmt.Println("kranbelk SQL account notification renewal process/restart ok: " + backend); return ok();
+  }
+  return fail(errors.New("unknown SQL account fixture action"));
+}
+function main(): void { const [failure] = run(); if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); } }

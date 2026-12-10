@@ -1,0 +1,10 @@
+import { Application, Context } from "kranbelk";
+import { HomeController } from "./controllers/home_controller";
+
+export function registerRoutes(app: Application): void {
+  const home = new HomeController();
+  app.get("/", home.index);
+  app.get("/health", (context: Context): void => {
+    context.json(503, { status: "degraded" });
+  });
+}

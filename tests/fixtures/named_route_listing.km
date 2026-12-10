@@ -1,0 +1,9 @@
+import { Application, Context } from "kranbelk";
+import go fmt from "fmt";
+import go os from "os";
+
+export function registerRoutes(app: Application): void {
+  const [failure] = app.getNamed("home", "/", (context: Context): void => { context.json(200, { status: "ok" }); });
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+  app.get("/health", (context: Context): void => { context.json(200, { status: "ok" }); });
+}

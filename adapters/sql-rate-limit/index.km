@@ -1,0 +1,146 @@
+import { TimeSource, SQLDatabase, SQLDialect, RateLimitStore, RateLimitOptions, RateLimitDecision } from "github.com/puffball1567/kranbelk";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go hmac from "crypto/hmac";
+import go sha256 from "crypto/sha256";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go regexp from "regexp";
+import go strconv from "strconv";
+import go strings from "strings";
+import go time from "time";
+
+const namespacePattern = regexp.MustCompile("^[A-Za-z0-9._:/-]{1,128}$");
+
+// Explicit application migrations own installation. Separate tables/key domains
+// keep this adapter from silently resetting or reinterpreting core SQLite quotas.
+export function sqlRateLimitSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let hashType: bstring = "VARCHAR(64)"; let nameType: bstring = "VARCHAR(128)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") {
+    hashType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin";
+    nameType = "VARCHAR(128) CHARACTER SET ascii COLLATE ascii_bin";
+    engine = " ENGINE=InnoDB";
+  }
+  return ok([
+    "CREATE TABLE kranbelk_sql_rate_limit_settings (id INTEGER PRIMARY KEY CHECK (id=1), key_id " + hashType + " NOT NULL CHECK (length(key_id)=64), capacity INTEGER NOT NULL CHECK (capacity BETWEEN 1 AND 1000000))" + engine,
+    "CREATE TABLE kranbelk_sql_rate_limit_buckets (key_ref " + hashType + " PRIMARY KEY CHECK (length(key_ref)=64), namespace " + nameType + " NOT NULL, count BIGINT NOT NULL CHECK (count>=1), budget BIGINT NOT NULL CHECK (budget>=1), window_ns BIGINT NOT NULL CHECK (window_ns>0), expires_ns BIGINT NOT NULL, CHECK (count<=budget), CHECK (expires_ns>=window_ns))" + engine,
+    "CREATE INDEX kranbelk_sql_rate_limit_expiry ON kranbelk_sql_rate_limit_buckets (expires_ns)"
+  ]);
+}
+
+export class SQLRateLimitStore {
+  private database: SQLDatabase;
+  private dialect: SQLDialect;
+  private capacity: int;
+  private secret: bstring;
+  private keyID: bstring;
+  private clock: () => time.Time;
+  constructor(database: SQLDatabase, dialect: SQLDialect, capacity: int, secret: bstring, clock: () => time.Time) {
+    this.database = database; this.dialect = dialect; this.capacity = capacity; this.secret = secret; this.clock = clock;
+    this.keyID = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-rate-limit-key.v1:" + secret).Bytes()));
+  }
+  public function adapter(): RateLimitStore { return RateLimitStore { consume: (context: contextpkg.Context, options: RateLimitOptions, key: bstring): Result<RateLimitDecision | null> => { const value = this.consume(context, options, key)?; return ok(value); } }; }
+  private function ready(context: contextpkg.Context): Result<void> {
+    if (context == nil || this.database == nil || this.dialect == nil || this.clock == nil || this.capacity < 1 || this.capacity > 1000000 || len(this.secret) < 32 || len(this.secret) > 1024) { return fail(errors.New("SQL rate limit store requires valid dependencies and configuration")); }
+    const canceled = context.Err(); if (canceled != nil) { return fail(canceled); }
+    const marker = this.dialect.placeholder(1)?;
+    const pool = this.database.native()?;
+    return ok();
+  }
+  private function transaction(context: contextpkg.Context, work: (transaction: *sql.Tx) => Result<void>): Result<void> {
+    this.ready(context)?;
+    if (this.dialect.backend() == "sqlite") { return this.database.withTransaction(context, nil, work); }
+    // Each read sees state committed before this statement after obtaining the
+    // guard-row lock, including MySQL servers whose default is REPEATABLE READ.
+    const options = sql.TxOptions { Isolation: sql.LevelReadCommitted };
+    return this.database.withTransaction(context, &options, work);
+  }
+  private function markers(count: int): Result<bstring[]> {
+    let values: bstring[] = [];
+    for (let index = 1; index <= count; index += 1) { const value = this.dialect.placeholder(index)?; values = append(values, value); }
+    return ok(values);
+  }
+  private function checkEngine(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    const rows = transaction.QueryContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('kranbelk_sql_rate_limit_settings','kranbelk_sql_rate_limit_buckets')")?;
+    defer rows.Close(); let count = 0;
+    while (rows.Next()) {
+      let engine: bstring = ""; rows.Scan(&engine)?;
+      if (engine != "InnoDB") { return fail(errors.New("SQL rate limit tables must use InnoDB")); }
+      count += 1;
+    }
+    const failure = rows.Err(); if (failure != nil) { return fail(failure); }
+    if (count != 2) { return fail(errors.New("SQL rate limit tables require explicit migration before use")); }
+    return ok();
+  }
+  private function configureTransaction(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    this.checkEngine(context, transaction)?;
+    const marker = this.markers(2)?;
+    let suffix: bstring = " ON CONFLICT(id) DO NOTHING";
+    if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE id=id"; }
+    const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_rate_limit_settings (id,key_id,capacity) VALUES (1," + marker[0] + "," + marker[1] + ")" + suffix, this.keyID, this.capacity)?;
+    // This is a real row lock on server databases, and a writer lock in SQLite.
+    // Do not rely on affected-row counts for an unchanged MySQL UPDATE.
+    const locked = transaction.ExecContext(context, "UPDATE kranbelk_sql_rate_limit_settings SET capacity=capacity WHERE id=1")?;
+    let keyID: bstring = ""; let capacity = 0;
+    transaction.QueryRowContext(context, "SELECT key_id,capacity FROM kranbelk_sql_rate_limit_settings WHERE id=1").Scan(&keyID, &capacity)?;
+    if (keyID != this.keyID || capacity != this.capacity) { return fail(errors.New("SQL rate limit configuration conflicts with persisted settings")); }
+    return ok();
+  }
+  public function configure(context: contextpkg.Context): Result<void> {
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => { return this.configureTransaction(context, transaction); });
+  }
+  private function reference(namespace: bstring, key: bstring): bstring {
+    const digest = hmac.New(sha256.New, bytes.NewBufferString(this.secret).Bytes());
+    digest.Write(bytes.NewBufferString("kranbelk.sql-rate-limit.v1:" + strconv.Itoa(len(namespace)) + ":" + namespace + key).Bytes());
+    return fmt.Sprintf("%x", digest.Sum(nil));
+  }
+  private function now(window: time.Duration): Result<int64> {
+    const at = this.clock();
+    if (at.Before(time.Unix(0, 0)) || at.After(time.Unix(0, 9223372036854775807))) { return fail(errors.New("SQL rate limit clock is outside the nanosecond range")); }
+    const value = at.UnixNano();
+    if (int64(window) > 9223372036854775807 - value) { return fail(errors.New("SQL rate limit expiry overflows the nanosecond range")); }
+    return ok(value);
+  }
+  public function consume(context: contextpkg.Context, options: RateLimitOptions, key: bstring): Result<RateLimitDecision> {
+    if (!namespacePattern.MatchString(options.namespace) || options.limit < 1 || options.window <= 0 || len(key) < 1 || len(key) > 512 || strings.TrimSpace(key) != key) { return fail(errors.New("SQL rate limit requires valid namespace, positive policy and bounded key")); }
+    this.ready(context)?;
+    const reference = this.reference(options.namespace, key); const marker = this.markers(5)?;
+    let decision: RateLimitDecision | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.configureTransaction(context, transaction)?;
+      const now = this.now(options.window)?;
+      const expired = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_rate_limit_buckets WHERE expires_ns<=" + marker[0], now)?;
+      let namespace: bstring = ""; let count = 0; let budget = 0; let window: int64 = 0; let expires: int64 = 0;
+      const read = transaction.QueryRowContext(context, "SELECT namespace,count,budget,window_ns,expires_ns FROM kranbelk_sql_rate_limit_buckets WHERE key_ref=" + marker[0], reference).Scan(&namespace, &count, &budget, &window, &expires);
+      if (read == nil) {
+        if (namespace != options.namespace || count < 1 || budget < 1 || count > budget || window <= 0 || expires < window || expires <= now) { return fail(errors.New("SQL rate limit store returned an invalid bucket")); }
+        if (budget != options.limit || window != int64(options.window)) { return fail(errors.New("SQL rate limit policy conflicts with an active bucket")); }
+        if (count == budget) { decision = new RateLimitDecision(false, time.Duration(expires - now)); return ok(); }
+        const updated = transaction.ExecContext(context, "UPDATE kranbelk_sql_rate_limit_buckets SET count=count+1 WHERE key_ref=" + marker[0], reference)?;
+        const changed = updated.RowsAffected()?; if (changed != 1) { return fail(errors.New("SQL rate limit counter was not persisted")); }
+      } else if (errors.Is(read, sql.ErrNoRows)) {
+        let occupied = 0; transaction.QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_sql_rate_limit_buckets").Scan(&occupied)?;
+        if (occupied >= this.capacity) { return fail(errors.New("SQL rate limit capacity exhausted")); }
+        const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_rate_limit_buckets (key_ref,namespace,count,budget,window_ns,expires_ns) VALUES (" + marker[0] + "," + marker[1] + ",1," + marker[2] + "," + marker[3] + "," + marker[4] + ")", reference, options.namespace, options.limit, int64(options.window), now + int64(options.window))?;
+        const changed = inserted.RowsAffected()?; if (changed != 1) { return fail(errors.New("SQL rate limit bucket was not persisted")); }
+      } else { return fail(read); }
+      decision = new RateLimitDecision(true, 0); return ok();
+    })?;
+    const completed = decision;
+    if (completed == null) { return fail(errors.New("SQL rate limit transaction did not return a decision")); }
+    return ok(completed);
+  }
+}
+
+export function createSQLRateLimitStoreWithClock(database: SQLDatabase | null, backend: bstring, capacity: int, keySecret: bstring, clock: TimeSource | null): Result<SQLRateLimitStore> {
+  if (database == null || clock == null || capacity < 1 || capacity > 1000000 || len(keySecret) < 32 || len(keySecret) > 1024) { return fail(errors.New("SQL rate limit requires database, clock, capacity 1–1000000 and a 32–1024 byte key")); }
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  const pool = database.native()?;
+  return ok(new SQLRateLimitStore(database, dialect, capacity, keySecret, clock));
+}
+export function createSQLRateLimitStore(database: SQLDatabase | null, backend: bstring, capacity: int, keySecret: bstring): Result<SQLRateLimitStore> {
+  return createSQLRateLimitStoreWithClock(database, backend, capacity, keySecret, (): time.Time => { return time.Now(); });
+}

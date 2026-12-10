@@ -1,0 +1,95 @@
+import { serviceInstance, Container, Scope, ServiceKey, ServiceRegistration, ServiceResolver } from "../../kranbelk";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+
+class Marker {
+  public name: string;
+  constructor(name: string) { this.name = name; }
+}
+
+class Consumer {
+  public marker: Marker;
+  constructor(marker: Marker) { this.marker = marker; }
+}
+
+function run(): Result<void> {
+  const container = new Container();
+  defer container.close();
+  const sharedKey = ServiceKey<Marker> { name: "shared" };
+  const requestKey = ServiceKey<Marker> { name: "request" };
+  const freshKey = ServiceKey<Marker> { name: "fresh" };
+  const existingKey = ServiceKey<Marker> { name: "existing" };
+  const existing = new Marker("existing");
+
+  container.register(sharedKey, ServiceRegistration<Marker> {
+    scope: Scope.DEFAULT,
+    dependencies: nil,
+    factory: (services: ServiceResolver): Result<Marker> => { return ok(new Marker("shared")); },
+    value: null,
+  })?;
+  container.register(requestKey, ServiceRegistration<Marker> {
+    scope: Scope.REQUEST,
+    dependencies: nil,
+    factory: (services: ServiceResolver): Result<Marker> => { return ok(new Marker("request")); },
+    value: null,
+  })?;
+  container.register(freshKey, ServiceRegistration<Marker> {
+    scope: Scope.TRANSIENT,
+    dependencies: nil,
+    factory: (services: ServiceResolver): Result<Marker> => { return ok(new Marker("fresh")); },
+    value: null,
+  })?;
+  container.register(existingKey, ServiceRegistration<Marker> {
+    scope: Scope.INSTANCE,
+    dependencies: nil,
+    factory: null,
+    value: serviceInstance(existing),
+  })?;
+
+  for (const name of ["first", "second"]) {
+    container.register(ServiceKey<Consumer> { name: name }, ServiceRegistration<Consumer> {
+      scope: Scope.DEFAULT,
+      dependencies: [freshKey.name],
+      factory: (services: ServiceResolver): Result<Consumer> => {
+        const first = services.get(freshKey)?;
+        const second = services.get(freshKey)?;
+        if (first != second) { return fail(errors.New("transient changed within one consumer")); }
+        return ok(new Consumer(first));
+      },
+      value: null,
+    })?;
+  }
+
+  container.warmup()?;
+  const root = container.resolver()?;
+  const first = root.get(ServiceKey<Consumer> { name: "first" })?;
+  const second = root.get(ServiceKey<Consumer> { name: "second" })?;
+  if (first.marker == second.marker) { return fail(errors.New("consumers shared a transient")); }
+  const freshA = root.get(freshKey)?;
+  const freshB = root.get(freshKey)?;
+  if (freshA == freshB) { return fail(errors.New("direct transient resolution was reused")); }
+
+  const a = container.scope()?;
+  const b = container.scope()?;
+  defer a.close();
+  defer b.close();
+  const sharedA = a.get(sharedKey)?;
+  const sharedB = b.get(sharedKey)?;
+  const requestA = a.get(requestKey)?;
+  const requestAgain = a.get(requestKey)?;
+  const requestB = b.get(requestKey)?;
+  const existingA = a.get(existingKey)?;
+  const existingB = b.get(existingKey)?;
+  if (sharedA != sharedB || requestA != requestAgain || requestA == requestB) {
+    return fail(errors.New("service scopes were not isolated correctly"));
+  }
+  if (existingA != existing || existingB != existing) { return fail(errors.New("existing instance was copied")); }
+  fmt.Println("kranbelk service scopes ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

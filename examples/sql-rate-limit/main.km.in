@@ -1,0 +1,188 @@
+import { Context, RateLimitOptions, RateLimitDecision, SQLDatabase, createApplication, openSQLDatabase } from "kranbelk";
+import { SQLRateLimitStore, createSQLRateLimitStore, createSQLRateLimitStoreWithClock, sqlRateLimitSchema } from "github.com/puffball1567/kranbelk/adapters/sql-rate-limit";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysql from "github.com/go-sql-driver/mysql";
+import go postgres from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go strings from "strings";
+import go sqlite from "modernc.org/sqlite";
+import go time from "time";
+
+// Demonstration key only; the real store receives protected configuration.
+const secret = "isolated-sql-rate-limit-test-key-at-least-32-bytes";
+const processPolicy = RateLimitOptions { namespace: "sql/process", limit: 3, window: time.Hour };
+function closeDatabase(database: SQLDatabase): void { const [_] = database.close(); }
+function require(value: boolean, message: bstring): Result<void> { if (!value) { return fail(errors.New(message)); } return ok(); }
+function countBuckets(database: SQLDatabase): Result<int> {
+  const pool = database.native()?; let count = 0; pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_rate_limit_buckets").Scan(&count)?; return ok(count);
+}
+function resetFixture(database: SQLDatabase): Result<void> {
+  const pool = database.native()?;
+  const cleared = pool.Exec("DELETE FROM kranbelk_sql_rate_limit_buckets")?;
+  const settings = pool.Exec("DELETE FROM kranbelk_sql_rate_limit_settings")?;
+  return ok();
+}
+function install(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlRateLimitSchema(backend)?;
+  let created = 0;
+  for (const statement of schema) {
+    const [_, failure] = pool.Exec(statement);
+    if (failure != nil) {
+      // Never drop a table whose CREATE did not succeed in this private fixture.
+      if (created >= 2) { const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_rate_limit_buckets"); }
+      if (created >= 1) { const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_rate_limit_settings"); }
+      return fail(failure);
+    }
+    created += 1;
+  }
+  return ok();
+}
+function dropFixture(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, buckets] = pool.Exec("DROP TABLE kranbelk_sql_rate_limit_buckets");
+  const [_, settings] = pool.Exec("DROP TABLE kranbelk_sql_rate_limit_settings");
+}
+function verifyHTTP(store: SQLRateLimitStore): Result<void> {
+  const app = createApplication(); let handled = 0;
+  app.rateLimit(RateLimitOptions { namespace: "sql/http", limit: 2, window: time.Minute }, (request: Context): Result<bstring> => { return ok("private-http-subject"); }, store.adapter())?;
+  app.get("/limited", (request: Context): void => { handled += 1; request.text(200, "ok"); });
+  const client = app.testClient();
+  const first = client.get("/limited")?; const second = client.get("/limited")?; const third = client.get("/limited")?;
+  require(first.status() == 200 && second.status() == 200 && third.status() == 429 && handled == 2, "SQL quota did not guard HTTP work")?;
+  require(third.header("Retry-After") != "" && third.header("Cache-Control") == "no-store" && !strings.Contains(third.body(), "private-http-subject"), "SQL quota response exposed its key or omitted retry/cache policy")?;
+  return ok();
+}
+function exercise(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  // A factory has no schema/settings/bucket side effects.
+  const unloaded = createSQLRateLimitStore(database, backend, 64, secret)?;
+  const [missing] = unloaded.configure(context); require(missing != nil, "store installed its own schema")?;
+  install(database, backend)?; defer dropFixture(database);
+  const pool = database.native()?;
+  let now = time.Unix(2000000000, 0);
+  const clock = (): time.Time => { return now; };
+  const store = createSQLRateLimitStoreWithClock(database, backend, 64, secret, clock)?;
+  const other = createSQLRateLimitStoreWithClock(peer, backend, 64, secret, clock)?;
+  const bucketCount1 = countBuckets(database)?;
+  require(bucketCount1 == 0, "construction created a quota bucket")?;
+  store.configure(context)?; other.configure(context)?;
+  const policy = RateLimitOptions { namespace: "sql/alice", limit: 2, window: time.Second };
+  const first = store.consume(context, policy, "Alice/private")?;
+  const second = other.consume(context, policy, "Alice/private")?;
+  const denied = store.consume(context, policy, "Alice/private")?;
+  require(first.allowed() && second.allowed() && !denied.allowed() && denied.retryAfter() == time.Second, "separate pools did not retain shared budget/retry duration")?;
+  const changed = RateLimitOptions { namespace: policy.namespace, limit: 3, window: policy.window };
+  const [_, policyFailure] = store.consume(context, changed, "Alice/private"); require(policyFailure != nil, "active policy changed silently")?;
+  now = now.Add(time.Second - time.Nanosecond);
+  const boundary = other.consume(context, policy, "Alice/private")?; require(!boundary.allowed() && boundary.retryAfter() == time.Nanosecond, "quota rounded away its last nanosecond")?;
+  now = now.Add(time.Nanosecond);
+  const renewed = other.consume(context, changed, "Alice/private")?; require(renewed.allowed(), "exact expiration did not start a fresh policy window")?;
+  const differentCase = store.consume(context, changed, "alice/private")?;
+  const differentNamespace = store.consume(context, RateLimitOptions { namespace: "SQL/alice", limit: 1, window: time.Second }, "Alice/private")?;
+  const bucketCount2 = countBuckets(database)?;
+  require(differentCase.allowed() && differentNamespace.allowed() && bucketCount2 == 3, "identity or namespace case was folded by SQL collation")?;
+  const expiredKey = strings.Repeat("0", 64);
+  const expiredFixture = pool.Exec("INSERT INTO kranbelk_sql_rate_limit_buckets (key_ref,namespace,count,budget,window_ns,expires_ns) VALUES ('" + expiredKey + "','fixture/expired',1,1,1,1)")?;
+  const [_, refusedPolicy] = store.consume(context, RateLimitOptions { namespace: changed.namespace, limit: 4, window: changed.window }, "Alice/private");
+  const afterRollback = countBuckets(database)?;
+  require(refusedPolicy != nil && afterRollback == 4, "policy failure committed earlier expired-row cleanup")?;
+  const removedFixture = pool.Exec("DELETE FROM kranbelk_sql_rate_limit_buckets WHERE namespace='fixture/expired'")?;
+  let key: bstring = ""; pool.QueryRow("SELECT key_ref FROM kranbelk_sql_rate_limit_buckets LIMIT 1").Scan(&key)?;
+  require(len(key) == 64 && !strings.Contains(key, "Alice") && !strings.Contains(key, "private"), "raw identity entered the stored key")?;
+  const wrongKey = createSQLRateLimitStore(database, backend, 64, secret + "-changed")?; const [keyFailure] = wrongKey.configure(context);
+  const wrongCapacity = createSQLRateLimitStore(database, backend, 65, secret)?; const [capacityFailure] = wrongCapacity.configure(context);
+  const bucketCount3 = countBuckets(database)?;
+  require(keyFailure != nil && capacityFailure != nil && bucketCount3 == 3, "shared configuration drift changed counters")?;
+  const [_, nilContext] = store.consume(nil, policy, "nil");
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel(); const [_, cancellation] = store.consume(canceled, policy, "canceled");
+  require(nilContext != nil && errors.Is(cancellation, contextpkg.Canceled), "quota ignored nil/canceled context")?;
+  const invalidPolicies = [RateLimitOptions { namespace: "bad space", limit: 1, window: time.Second }, RateLimitOptions { namespace: "valid", limit: 0, window: time.Second }, RateLimitOptions { namespace: "valid", limit: 1, window: 0 }];
+  for (const candidate of invalidPolicies) { const [_, failure] = store.consume(context, candidate, "key"); require(failure != nil, "invalid quota policy was accepted")?; }
+  const invalidKeys: bstring[] = ["", " trailing ", strings.Repeat("x", 513)];
+  for (const candidate of invalidKeys) { const [_, failure] = store.consume(context, policy, candidate); require(failure != nil, "invalid quota key was accepted")?; }
+  const [_, nilDatabase] = createSQLRateLimitStore(null, backend, 64, secret);
+  const [_, invalidBackend] = createSQLRateLimitStore(database, "unknown", 64, secret);
+  const [_, invalidCapacity] = createSQLRateLimitStore(database, backend, 0, secret);
+  const [_, invalidSecret] = createSQLRateLimitStore(database, backend, 64, "short");
+  const [_, invalidClock] = createSQLRateLimitStoreWithClock(database, backend, 64, secret, null);
+  const [_, invalidSchema] = sqlRateLimitSchema("unknown");
+  require(nilDatabase != nil && invalidBackend != nil && invalidCapacity != nil && invalidSecret != nil && invalidClock != nil && invalidSchema != nil, "quota factory accepted invalid dependencies")?;
+  const beforeClock = countBuckets(database)?;
+  now = time.Unix(-1, 0); const [_, negative] = store.consume(context, policy, "negative-clock");
+  now = time.Unix(0, 9223372036854775807); const [_, overflow] = store.consume(context, policy, "overflow");
+  const bucketCount4 = countBuckets(database)?;
+  require(negative != nil && overflow != nil && bucketCount4 == beforeClock, "invalid clock committed quota cleanup or a bucket")?;
+  now = time.Unix(2000000000, 0);
+  resetFixture(database)?;
+  const small = createSQLRateLimitStoreWithClock(database, backend, 1, secret, clock)?;
+  const admitted = small.consume(context, policy, "first")?;
+  const [_, full] = small.consume(context, policy, "second");
+  const bucketCount5 = countBuckets(database)?;
+  require(admitted.allowed() && full != nil && bucketCount5 == 1, "quota capacity was exceeded")?;
+  now = now.Add(time.Second); const reclaimed = small.consume(context, policy, "second")?;
+  const bucketCount6 = countBuckets(database)?;
+  require(reclaimed.allowed() && bucketCount6 == 1, "expired quota capacity was not reclaimed")?;
+  resetFixture(database)?;
+  let sampled = false; let blocked = false;
+  const waiting = createSQLRateLimitStoreWithClock(peer, backend, 64, secret, (): time.Time => { sampled = true; return now; })?;
+  const holding = createSQLRateLimitStoreWithClock(database, backend, 64, secret, (): time.Time => {
+    const [deadline, stop] = contextpkg.WithTimeout(context, 30 * time.Millisecond); defer stop();
+    const [_, failure] = waiting.consume(deadline, policy, "blocked-peer"); blocked = failure != nil;
+    return now;
+  })?;
+  const held = holding.consume(context, policy, "guard-owner")?;
+  require(held.allowed() && blocked && !sampled, "quota sampled time before acquiring the writer/guard lock")?;
+  // Parallel different keys must share the same finite global capacity.
+  resetFixture(database)?;
+  const limited = createSQLRateLimitStore(database, backend, 3, secret)?; limited.configure(context)?;
+  const results = goChannel[error](8);
+  const insert = (index: int): void => { const [_, failure] = limited.consume(context, processPolicy, fmt.Sprintf("parallel-%d", index)); results <- failure; };
+  for (let index = 0; index < 8; index += 1) { go insert(index); }
+  let successes = 0; let failures = 0;
+  for (let index = 0; index < 8; index += 1) { const [failure, received] = <-results; if (!received) { return fail(errors.New("quota result channel closed")); } if (failure == nil) { successes += 1; } else { failures += 1; } }
+  const bucketCount7 = countBuckets(database)?;
+  require(successes == 3 && failures == 5 && bucketCount7 == 3, "parallel writers exceeded global quota capacity")?;
+  resetFixture(database)?;
+  const httpStore = createSQLRateLimitStore(database, backend, 64, secret)?; verifyHTTP(httpStore)?;
+  if (backend == "mysql" || backend == "mariadb") {
+    const altered = pool.Exec("ALTER TABLE kranbelk_sql_rate_limit_buckets ENGINE=MyISAM")?;
+    const [engineFailure] = httpStore.configure(context);
+    const restored = pool.Exec("ALTER TABLE kranbelk_sql_rate_limit_buckets ENGINE=InnoDB")?;
+    require(engineFailure != nil, "quota accepted a nontransactional MySQL table")?;
+  }
+  fmt.Println("kranbelk SQL rate limit contracts ok: " + backend); return ok();
+}
+function run(): Result<void> {
+  if (len(os.Args) != 2) { return fail(errors.New("expected exercise, init, consume, verify or cleanup")); }
+  const backend = os.Getenv("KRANBELK_SQL_BACKEND"); let dsn = os.Getenv("KRANBELK_SQL_DSN"); let driver: bstring = "sql-quota-sqlite";
+  if (backend == "sqlite") { let native = sqlite.Driver {}; sql.Register(driver, &native); dsn = os.Getenv("KRANBELK_QUOTA_DB") + "?_pragma=busy_timeout(5000)"; }
+  else if (backend == "postgres") { driver = "sql-quota-postgres"; sql.Register(driver, postgres.GetDefaultDriver()); }
+  else if (backend == "mysql" || backend == "mariadb") { driver = "sql-quota-mysql"; sql.Register(driver, mysql.MySQLDriver {}); }
+  else { return fail(errors.New("unsupported SQL quota test backend")); }
+  if (backend != "sqlite" && !strings.Contains(dsn, "/kranbelk_test")) { return fail(errors.New("SQL quota fixture requires an explicitly disposable kranbelk_test database")); }
+  const context = contextpkg.Background(); const database = openSQLDatabase(context, driver, dsn)?; defer closeDatabase(database);
+  const action = os.Args[1];
+  if (action == "exercise") {
+    let peerSource = dsn; if (backend == "sqlite") { peerSource = dsn + "&_pragma=busy_timeout(100)"; }
+    const peer = openSQLDatabase(context, driver, peerSource)?; defer closeDatabase(peer);
+    return exercise(database, peer, context, backend);
+  }
+  if (action == "cleanup") { dropFixture(database); return ok(); }
+  if (action == "init") { install(database, backend)?; }
+  const store = createSQLRateLimitStore(database, backend, 64, secret)?;
+  if (action == "init") { return store.configure(context); }
+  if (action == "consume") {
+    const decision = store.consume(context, processPolicy, "private-process-subject")?;
+    if (decision.allowed()) { fmt.Println("allowed"); } else { fmt.Println("denied"); } return ok();
+  }
+  if (action == "verify") {
+    const pool = database.native()?; let count = 0; let buckets = 0;
+    pool.QueryRow("SELECT COUNT(*),SUM(count) FROM kranbelk_sql_rate_limit_buckets").Scan(&buckets, &count)?;
+    require(buckets == 1 && count == 3, "independent processes exceeded shared budget")?;
+    fmt.Println("kranbelk SQL rate limit process/restart ok: " + backend); return ok();
+  }
+  return fail(errors.New("unknown SQL quota fixture action"));
+}
+function main(): void { const [failure] = run(); if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); } }

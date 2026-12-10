@@ -1,0 +1,86 @@
+import { Context, RequestLog, RequestProfileHTTPOptions, createApplication, createRequestProfiler, defaultRequestProfilerOptions } from "../../kranbelk";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+function run(): Result<void> {
+  let options = defaultRequestProfilerOptions();
+  options.enabled = true;
+  options.environment = "development";
+  options.capacity = 4;
+  const profiler = createRequestProfiler(options)?;
+  defer profiler.close();
+  const app = createApplication();
+  app.profileRequests(profiler)?;
+  let logged = 0;
+  app.onRequestLog((entry: RequestLog): void => { logged++; });
+  app.requestIDs(true);
+  app.getNamed("notes.show", "/notes/:id", (context: Context): void => { context.text(200, "private-response"); })?;
+  app.getResult("/error", (context: Context): Result<void> => { return fail(errors.New("private-error")); });
+  const headers = makeMap[bstring, bstring]();
+  headers["Cookie"] = "session=private-cookie";
+  headers["Authorization"] = "Bearer private-authorization";
+  headers["X-Request-ID"] = "private-request-id";
+  const response = app.testClient().request("GET", "/notes/private-id?token=private-query", "", headers)?;
+  const failure = app.testClient().get("/error")?;
+  const rows = profiler.snapshot();
+  if (response.status() != 200 || failure.status() != 500 || logged != 2 || len(rows) != 2
+      || rows[0].route != "/notes/:id" || rows[0].routeName != "notes.show"
+      || rows[1].status != 500 || rows[1].errorCount != 1) {
+    return fail(errors.New("request profiling did not preserve routes, errors, and logging"));
+  }
+  const encoded = encoding.Marshal(rows)?;
+  if (strings.Contains(bstring(encoded), "private-")) { return fail(errors.New("request profile retained private request data")); }
+  const report = profiler.renderHTML()?;
+  if (strings.Contains(report, "private-") || !strings.Contains(report, "notes.show")) { return fail(errors.New("request profile report changed its metadata contract")); }
+  if (os.Getenv("KRANBELK_PROFILE_REPORT") == "1") {
+    fmt.Print(report);
+    return ok();
+  }
+  // This fixed credential exists only in this in-process test example.
+  const inspector = profiler.handler((context: Context): Result<boolean> => {
+    return ok(context.header("Authorization") == "Bearer profile-test-only");
+  })?;
+  app.getResult("/_profiler", inspector);
+  const localPeer = app.testClient().fromIP("127.0.0.1")?;
+  const local = localPeer.forHost("localhost:8080")?;
+  const denied = local.get("/_profiler")?;
+  const inspectorHeaders = makeMap[bstring, bstring]();
+  inspectorHeaders["Authorization"] = "Bearer profile-test-only";
+  const view = local.request("GET", "/_profiler", "", inspectorHeaders)?;
+  const remotePeer = app.testClient().fromIP("192.0.2.1")?;
+  const remote = remotePeer.forHost("localhost:8080")?;
+  const remoteView = remote.request("GET", "/_profiler", "", inspectorHeaders)?;
+  if (denied.status() != 404 || view.status() != 200 || remoteView.status() != 404
+      || view.header("Cache-Control") != "no-store" || !strings.Contains(view.body(), "notes.show")
+      || !strings.Contains(view.body(), "Reload this page to update") || len(profiler.snapshot()) != 2 || logged != 5) {
+    return fail(errors.New("request profile HTTP inspector changed authorization, snapshots or logging"));
+  }
+  const live = profiler.handlerWithOptions(RequestProfileHTTPOptions { refreshSeconds: 2 },
+    (context: Context): Result<boolean> => { return ok(context.header("Authorization") == "Bearer profile-test-only"); })?;
+  app.getResult("/_profile_live", live);
+  const liveView = local.request("GET", "/_profile_live", "", inspectorHeaders)?;
+  if (liveView.status() != 200 || !strings.Contains(liveView.body(), "data-profile-refresh=\"2\"")
+      || !strings.Contains(liveView.header("Content-Security-Policy"), "script-src 'nonce-")
+      || liveView.header("X-Kranbelk-Profile") != "1" || len(profiler.snapshot()) != 2 || logged != 6) {
+    return fail(errors.New("request profile automatic update configuration was lost"));
+  }
+  profiler.close();
+  const closedView = local.request("GET", "/_profiler", "", inspectorHeaders)?;
+  if (closedView.status() != 404) { return fail(errors.New("closed request profile remained public")); }
+  const beforeClear = logged;
+  app.clearRequestLog();
+  const afterClear = app.testClient().get("/notes/after-clear")?;
+  if (afterClear.status() != 200 || logged != beforeClear) { return fail(errors.New("cleared request logger still received a request")); }
+  profiler.clear();
+  if (len(profiler.snapshot()) != 0) { return fail(errors.New("request profile clear retained samples")); }
+  fmt.Println("kranbelk request profiling integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+}

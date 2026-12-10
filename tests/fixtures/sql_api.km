@@ -1,0 +1,85 @@
+import { Application, Container, Context, EventKey, Kernel, SQLAfterCommitEvents, SQLDatabase, SQLFactory, ServiceKey, ServiceProvider, ServiceResolver, createApplication, createEventDispatcher, createKernel, insertSQLFactory, installSQLDatabase, withSQLTestFactory } from "../../kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go fmt from "fmt";
+
+const databaseKey = ServiceKey<SQLDatabase> { name: "database" };
+
+struct FixtureNote { public id: int; public title: bstring; }
+
+function isolatedFixture(database: SQLDatabase, context: contextpkg.Context): Result<void> {
+  const factory = SQLFactory<FixtureNote> {
+    make: (index: int): Result<FixtureNote> => { return ok(FixtureNote { id: index + 1, title: "fixture" }); },
+    persist: (request: contextpkg.Context, transaction: *sql.Tx, note: FixtureNote): Result<void> => {
+      const [_, insertError] = transaction.ExecContext(request, "INSERT INTO notes (id, title) VALUES (?, ?)", note.id, note.title);
+      if (insertError != nil) { return fail(insertError); }
+      return ok();
+    },
+  };
+  return withSQLTestFactory<FixtureNote>(database, context, nil, 2, factory,
+    (request: contextpkg.Context, transaction: *sql.Tx, notes: FixtureNote[]): Result<void> => {
+      if (len(notes) != 2) { return fail(fmt.Errorf("factory did not create two notes")); }
+      const more = insertSQLFactory<FixtureNote>(request, transaction, 1, factory)?;
+      if (len(more) != 1) { return fail(fmt.Errorf("factory insert did not return its row")); }
+      return ok();
+    });
+}
+
+function isolatedWrite(database: SQLDatabase, context: contextpkg.Context): Result<void> {
+  return database.withRollbackTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const [_, insertError] = transaction.ExecContext(context, "INSERT INTO notes (title) VALUES (?)", "temporary");
+    if (insertError != nil) { return fail(insertError); }
+    return ok();
+  });
+}
+
+function eventfulWrite(database: SQLDatabase, context: contextpkg.Context): Result<void> {
+  const events = createEventDispatcher();
+  const created = EventKey<bstring> { name: "notes.created" };
+  return database.withTransactionEvents(context, nil,
+    (transaction: *sql.Tx, afterCommit: SQLAfterCommitEvents): Result<void> => {
+      const [_, insertError] = transaction.ExecContext(context, "INSERT INTO notes (title) VALUES (?)", "example");
+      if (insertError != nil) { return fail(insertError); }
+      afterCommit.dispatch<bstring>(events, created, "example")?;
+      return ok();
+    });
+}
+
+// Type-check the public Kinmokusei API without choosing a database driver.
+function configure(driver: bstring, source: bstring): Result<Kernel> {
+  const kernel = createKernel(createApplication());
+  installSQLDatabase(kernel, "database", databaseKey, driver, source)?;
+  kernel.add(ServiceProvider {
+    name: "database-routes",
+    register: null,
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      app.postResult("/notes", (context: Context): Result<void> => {
+        const request = context.services()?;
+        const database = request.get(databaseKey)?;
+        database.withTransaction(context.requestContext(), nil, (transaction: *sql.Tx): Result<void> => {
+          const [_, insertError] = transaction.ExecContext(context.requestContext(), "INSERT INTO notes (title) VALUES (?)", "example");
+          if (insertError != nil) { return fail(insertError); }
+          return ok();
+        })?;
+        context.status(201);
+        return ok();
+      });
+      app.getResult("/notes", (context: Context): Result<void> => {
+        const request = context.services()?;
+        const database = request.get(databaseKey)?;
+        const pool = database.native()?;
+        const row = pool.QueryRowContext(context.requestContext(), "SELECT title FROM notes WHERE id = ?", 1);
+        let title: bstring = "";
+        const scanError = row.Scan(&title);
+        if (scanError != nil) { return fail(scanError); }
+        context.text(200, title);
+        return ok();
+      });
+      return ok();
+    },
+    shutdown: null,
+  })?;
+  return ok(kernel);
+}
+
+function main(): void { }

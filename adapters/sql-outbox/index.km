@@ -1,0 +1,363 @@
+import { SQLDatabase, SQLDialect, TimeSource, Job, OutboxOptions, OutboxLease, OutboxRead, OutboxFailure, OutboxDeliveryCallback, outboxFull, outboxLeaseLost, outboxFailureChanged } from "github.com/puffball1567/kranbelk";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go random from "crypto/rand";
+import go sql from "database/sql";
+import go errors from "errors";
+import go regexp from "regexp";
+import go reflect from "reflect";
+import go strings from "strings";
+import go time from "time";
+
+const tokenPattern = regexp.MustCompile("^[A-Za-z0-9_-]{26}$");
+const namePattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_.-]{0,127}$");
+function checkContext(context: contextpkg.Context): Result<void> {
+  if (inspectNil(context)) { return fail(errors.New("SQL outbox context must not be nil")); }
+  const failure = context.Err(); if (failure != nil) { return fail(failure); } return ok();
+}
+// Compare exact errors without panicking on a custom non-comparable cause.
+function sameFailure(left: error, right: error): boolean {
+  if (left == nil || right == nil) { return left == nil && right == nil; }
+  return reflect.ValueOf(right).Comparable() && left == right;
+}
+function checkJob(job: Job | null): Result<Job> {
+  if (job == null || !namePattern.MatchString(job.name) || len(job.payload) > 65536) { return fail(errors.New("SQL outbox requires a valid job name and payload of at most 65536 bytes")); } return ok(job);
+}
+export function sqlOutboxSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let identifier = "TEXT COLLATE BINARY"; let binary = "BLOB"; let engine = "";
+  if (backend == "postgres") { identifier = "VARCHAR(26) COLLATE \"C\""; binary = "BYTEA"; }
+  if (backend == "mysql" || backend == "mariadb") { identifier = "VARCHAR(26) CHARACTER SET ascii COLLATE ascii_bin"; binary = "MEDIUMBLOB"; engine = " ENGINE=InnoDB"; }
+  return ok([
+    "CREATE TABLE kranbelk_sql_outbox_settings (id INTEGER PRIMARY KEY CHECK (id=1), capacity INTEGER NOT NULL CHECK (capacity BETWEEN 0 AND 1000000), occupied INTEGER NOT NULL CHECK (occupied>=0), CHECK (occupied<=capacity))" + engine,
+    "INSERT INTO kranbelk_sql_outbox_settings (id,capacity,occupied) VALUES (1,0,0)",
+    "CREATE TABLE kranbelk_sql_job_outbox (id " + identifier + " PRIMARY KEY CHECK (length(id)=26), name " + binary + " NOT NULL CHECK (length(name) BETWEEN 1 AND 128), payload " + binary + " NOT NULL CHECK (length(payload)<=65536), created_ns BIGINT NOT NULL CHECK (created_ns>=0), available_ns BIGINT NOT NULL CHECK (available_ns>=0), attempts INTEGER NOT NULL CHECK (attempts BETWEEN 0 AND 10), max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND 10), retry_ns BIGINT NOT NULL CHECK (retry_ns BETWEEN 0 AND 3600000000000), state " + identifier + " NOT NULL CHECK (state IN ('pending','leased','failed')), lease_token " + identifier + " NOT NULL, lease_until_ns BIGINT NOT NULL CHECK (lease_until_ns>=0), CHECK (attempts<=max_attempts), CHECK ((state='pending' AND lease_token='' AND lease_until_ns=0 AND attempts<max_attempts) OR (state='leased' AND length(lease_token)=26 AND lease_until_ns>0 AND attempts>0) OR (state='failed' AND length(lease_token)=26 AND lease_until_ns=0 AND attempts=max_attempts)))" + engine,
+    "CREATE INDEX kranbelk_sql_job_outbox_ready ON kranbelk_sql_job_outbox (state,available_ns,id)",
+    "CREATE INDEX kranbelk_sql_job_outbox_leases ON kranbelk_sql_job_outbox (state,lease_until_ns)"
+  ]);
+}
+// interval=0 selects one third of the configured lease. timeout is per job.
+export struct SQLJobHeartbeatOptions {
+  public interval: time.Duration;
+  public timeout: time.Duration;
+}
+export function defaultSQLJobHeartbeatOptions(): SQLJobHeartbeatOptions { return SQLJobHeartbeatOptions { interval: 0, timeout: 15 * time.Minute }; }
+
+export class SQLJobOutbox {
+  private database: SQLDatabase;
+  private dialect: SQLDialect;
+  private options: OutboxOptions;
+  private clock: () => time.Time;
+  constructor(database: SQLDatabase, dialect: SQLDialect, options: OutboxOptions, clock: () => time.Time) { this.database = database; this.dialect = dialect; this.options = options; this.clock = clock; }
+  private function markers(count: int): Result<bstring[]> { let result: bstring[] = []; for (let index=1; index<=count; index++) { const marker = this.dialect.placeholder(index)?; result = append(result, marker); } return ok(result); }
+  private function transaction(context: contextpkg.Context, work: (transaction: *sql.Tx) => Result<void>): Result<void> {
+    checkContext(context)?;
+    if (this.dialect.backend() == "sqlite") { return this.database.withTransaction(context, nil, work); }
+    const options = sql.TxOptions { Isolation: sql.LevelReadCommitted }; return this.database.withTransaction(context, &options, work);
+  }
+  private function now(): Result<int64> {
+    const at = this.clock();
+    if (at.Before(time.Unix(0,0)) || at.After(time.Unix(0,9223372036854775807-int64(2*time.Hour)))) { return fail(errors.New("SQL outbox clock is outside the nanosecond range")); } return ok(at.UnixNano());
+  }
+  private function lock(context: contextpkg.Context, transaction: *sql.Tx, configuring: boolean): Result<int> {
+    checkContext(context)?;
+    if (transaction == nil) { return fail(errors.New("SQL outbox requires a transaction")); }
+    if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") {
+      let engines=0; transaction.QueryRowContext(context,"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('kranbelk_sql_outbox_settings','kranbelk_sql_job_outbox') AND ENGINE='InnoDB'").Scan(&engines)?;
+      if (engines != 2) { return fail(errors.New("SQL outbox tables must use InnoDB")); }
+    }
+    const locked = transaction.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET capacity=capacity WHERE id=1")?;
+    // A locking read is current even if a caller's MySQL transaction already
+    // established a REPEATABLE READ snapshot before staging business data.
+    let suffix: bstring = ""; if (this.dialect.backend() != "sqlite") { suffix=" FOR UPDATE"; }
+    let capacity=0; let occupied=0; transaction.QueryRowContext(context,"SELECT capacity,occupied FROM kranbelk_sql_outbox_settings WHERE id=1"+suffix).Scan(&capacity,&occupied)?;
+    if (configuring && capacity==0 && occupied==0) {
+      let rows=0; transaction.QueryRowContext(context,"SELECT COUNT(*) FROM kranbelk_sql_job_outbox").Scan(&rows)?;
+      if (rows != 0) { return fail(errors.New("SQL outbox unconfigured state is not empty")); }
+      const marker=this.dialect.placeholder(1)?;
+      const initialized=transaction.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET capacity="+marker+" WHERE id=1",this.options.capacity)?;
+      const changed=initialized.RowsAffected()?; if (changed!=1) { return fail(errors.New("SQL outbox settings were not persisted")); }
+      capacity=this.options.capacity;
+    }
+    if (capacity != this.options.capacity || occupied<0 || occupied>capacity) { return fail(errors.New("SQL outbox settings conflict with persisted capacity")); }
+    return ok(occupied);
+  }
+  public function configure(context: contextpkg.Context): Result<void> { return this.transaction(context,(transaction:*sql.Tx):Result<void>=>{ const occupied=this.lock(context,transaction,true)?; let actual=0; transaction.QueryRowContext(context,"SELECT COUNT(*) FROM kranbelk_sql_job_outbox").Scan(&actual)?; if (actual!=occupied) { return fail(errors.New("SQL outbox capacity counter disagrees with stored jobs")); } return ok(); }); }
+  private function lockedNow(context: contextpkg.Context, transaction: *sql.Tx): Result<int64> { const occupied=this.lock(context,transaction,false)?; return this.now(); }
+  public function stage(context: contextpkg.Context, transaction: *sql.Tx, job: Job | null): Result<bstring> {
+    checkContext(context)?; const checked=checkJob(job)?;
+    const occupied=this.lock(context,transaction,false)?;
+    if (occupied>=this.options.capacity) { return fail(outboxFull()); }
+    const now=this.now()?; const id=random.Text(); const marker=this.markers(7)?;
+    const inserted=transaction.ExecContext(context,"INSERT INTO kranbelk_sql_job_outbox (id,name,payload,created_ns,available_ns,attempts,max_attempts,retry_ns,state,lease_token,lease_until_ns) VALUES ("+marker[0]+","+marker[1]+","+marker[2]+","+marker[3]+","+marker[4]+",0,"+marker[5]+","+marker[6]+",'pending','',0)",id,bytes.NewBufferString(checked.name).Bytes(),bytes.NewBufferString(checked.payload).Bytes(),now,now,this.options.maxAttempts,int64(this.options.retryDelay))?;
+    const changed=inserted.RowsAffected()?; if (changed!=1) { return fail(errors.New("SQL outbox job was not persisted")); }
+    const reserved=transaction.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET occupied=occupied+1 WHERE id=1")?;
+    const count=reserved.RowsAffected()?; if (count!=1) { return fail(errors.New("SQL outbox capacity was not reserved")); } return ok(id);
+  }
+  private function expireExhausted(context: contextpkg.Context, transaction: *sql.Tx, now: int64): Result<void> {
+    const marker=this.markers(2)?;
+    const updated=transaction.ExecContext(context,"UPDATE kranbelk_sql_job_outbox SET state='failed',lease_token="+marker[0]+",lease_until_ns=0 WHERE state='leased' AND lease_until_ns<="+marker[1]+" AND attempts>=max_attempts",random.Text(),now)?; return ok();
+  }
+  public function claim(context: contextpkg.Context): Result<OutboxRead> {
+    let lease: OutboxLease | null=null;
+    this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const now=this.lockedNow(context,transaction)?; this.expireExhausted(context,transaction,now)?; const marker=this.markers(3)?;
+      let id:bstring=""; let name:bstring=""; let payload:bstring=""; let attempts=0;
+      const failure=transaction.QueryRowContext(context,"SELECT id,name,payload,attempts FROM kranbelk_sql_job_outbox WHERE attempts<max_attempts AND ((state='pending' AND available_ns<="+marker[0]+") OR (state='leased' AND lease_until_ns<="+marker[1]+")) ORDER BY available_ns,id LIMIT 1",now,now).Scan(&id,&name,&payload,&attempts);
+      if (errors.Is(failure,sql.ErrNoRows)) { return ok(); } if (failure!=nil) { return fail(failure); }
+      const job=checkJob(new Job(name,payload))?;
+      if (!tokenPattern.MatchString(id) || attempts<0 || attempts>=10) { return fail(errors.New("SQL outbox returned an invalid job")); }
+      const token=random.Text(); const expires=now+int64(this.options.lease);
+      const changed=transaction.ExecContext(context,"UPDATE kranbelk_sql_job_outbox SET state='leased',lease_token="+marker[0]+",lease_until_ns="+marker[1]+",attempts=attempts+1 WHERE id="+marker[2],token,expires,id)?;
+      const count=changed.RowsAffected()?; if (count!=1) { return fail(outboxLeaseLost()); }
+      lease=new OutboxLease(id,job,token,attempts+1,time.Unix(0,expires)); return ok();
+    })?;
+    return ok(OutboxRead {found:lease!=null,lease:lease});
+  }
+  private function checkLease(lease: OutboxLease | null): Result<OutboxLease> { if (lease==null || !tokenPattern.MatchString(lease.id()) || !tokenPattern.MatchString(lease.leaseToken())) { return fail(errors.New("SQL outbox requires a valid lease")); } return ok(lease); }
+  public function acknowledge(context: contextpkg.Context, lease: OutboxLease | null): Result<void> {
+    checkContext(context)?; const owner=this.checkLease(lease)?;
+    return this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const now=this.lockedNow(context,transaction)?; const marker=this.markers(3)?;
+      const removed=transaction.ExecContext(context,"DELETE FROM kranbelk_sql_job_outbox WHERE id="+marker[0]+" AND state='leased' AND lease_token="+marker[1]+" AND lease_until_ns>"+marker[2],owner.id(),owner.leaseToken(),now)?;
+      const count=removed.RowsAffected()?; if (count!=1) { return fail(outboxLeaseLost()); }
+      const released=transaction.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET occupied=occupied-1 WHERE id=1 AND occupied>0")?;
+      const changed=released.RowsAffected()?; if (changed!=1) { return fail(errors.New("SQL outbox capacity was not released")); } return ok();
+    });
+  }
+  public function retry(context: contextpkg.Context, lease: OutboxLease | null): Result<void> {
+    checkContext(context)?; const owner=this.checkLease(lease)?;
+    return this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const now=this.lockedNow(context,transaction)?; const marker=this.markers(5)?;
+      const updated=transaction.ExecContext(context,"UPDATE kranbelk_sql_job_outbox SET state=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'pending' END,available_ns="+marker[0]+"+retry_ns,lease_token=CASE WHEN attempts>=max_attempts THEN "+marker[1]+" ELSE '' END,lease_until_ns=0 WHERE id="+marker[2]+" AND state='leased' AND lease_token="+marker[3]+" AND lease_until_ns>"+marker[4],now,random.Text(),owner.id(),owner.leaseToken(),now)?;
+      const count=updated.RowsAffected()?; if (count!=1) { return fail(outboxLeaseLost()); } return ok();
+    });
+  }
+  public function renew(context: contextpkg.Context, lease: OutboxLease | null): Result<OutboxLease> {
+    checkContext(context)?; const owner=this.checkLease(lease)?; let renewed:OutboxLease|null=null;
+    this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const now=this.lockedNow(context,transaction)?; const marker=this.markers(4)?;
+      let name:bstring=""; let payload:bstring=""; let attempts=0; let until:int64=0;
+      const failure=transaction.QueryRowContext(context,"SELECT name,payload,attempts,lease_until_ns FROM kranbelk_sql_job_outbox WHERE id="+marker[0]+" AND state='leased' AND lease_token="+marker[1]+" AND lease_until_ns>"+marker[2],owner.id(),owner.leaseToken(),now).Scan(&name,&payload,&attempts,&until);
+      if (errors.Is(failure,sql.ErrNoRows)) { return fail(outboxLeaseLost()); } if (failure!=nil) { return fail(failure); }
+      const job=checkJob(new Job(name,payload))?; if (attempts<1 || attempts>10) { return fail(errors.New("SQL outbox returned an invalid lease")); }
+      let expires=now+int64(this.options.lease); if (expires<until) { expires=until; }
+      if (expires!=until) { const changed=transaction.ExecContext(context,"UPDATE kranbelk_sql_job_outbox SET lease_until_ns="+marker[0]+" WHERE id="+marker[1],expires,owner.id())?; const count=changed.RowsAffected()?; if (count!=1) { return fail(outboxLeaseLost()); } }
+      renewed=new OutboxLease(owner.id(),job,owner.leaseToken(),attempts,time.Unix(0,expires)); return ok();
+    })?;
+    const result=renewed; if (result==null) { return fail(outboxLeaseLost()); } return ok(result);
+  }
+  public function failed(context: contextpkg.Context, after: bstring, limit: int): Result<OutboxFailure[]> {
+    checkContext(context)?; if (limit<1 || limit>100 || (after!="" && !tokenPattern.MatchString(after))) { return fail(errors.New("SQL outbox failure listing requires a valid cursor and limit 1–100")); }
+    let result:OutboxFailure[]=[];
+    this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const occupied=this.lock(context,transaction,false)?; const marker=this.markers(2)?;
+      const rows=transaction.QueryContext(context,"SELECT id,name,attempts,max_attempts,created_ns,lease_token FROM kranbelk_sql_job_outbox WHERE state='failed' AND id>"+marker[0]+" ORDER BY id LIMIT "+marker[1],after,limit)?; defer rows.Close();
+      while (rows.Next()) { let id:bstring=""; let name:bstring=""; let receipt:bstring=""; let attempts=0; let maximum=0; let created:int64=0;
+        rows.Scan(&id,&name,&attempts,&maximum,&created,&receipt)?;
+        if (!tokenPattern.MatchString(id) || !namePattern.MatchString(name) || !tokenPattern.MatchString(receipt) || maximum<1 || maximum>10 || attempts!=maximum || created<0) { return fail(errors.New("SQL outbox returned invalid failure metadata")); }
+        result=append(result,new OutboxFailure(id,name,attempts,maximum,time.Unix(0,created),receipt));
+      }
+      const failure=rows.Err(); if (failure!=nil) { return fail(failure); } return ok();
+    })?; return ok(result);
+  }
+  public function requeueFailed(context: contextpkg.Context, id: bstring, receipt: bstring): Result<void> {
+    checkContext(context)?; if (!tokenPattern.MatchString(id) || !tokenPattern.MatchString(receipt)) { return fail(errors.New("SQL outbox requires valid failure ID and receipt")); }
+    return this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const now=this.lockedNow(context,transaction)?; const marker=this.markers(3)?;
+      const updated=transaction.ExecContext(context,"UPDATE kranbelk_sql_job_outbox SET state='pending',attempts=0,available_ns="+marker[0]+",lease_token='',lease_until_ns=0 WHERE id="+marker[1]+" AND state='failed' AND lease_token="+marker[2],now,id,receipt)?;
+      const changed=updated.RowsAffected()?; if (changed!=1) { return fail(outboxFailureChanged()); } return ok();
+    });
+  }
+  public function discardFailed(context: contextpkg.Context, id: bstring, receipt: bstring): Result<void> {
+    checkContext(context)?; if (!tokenPattern.MatchString(id) || !tokenPattern.MatchString(receipt)) { return fail(errors.New("SQL outbox requires valid failure ID and receipt")); }
+    return this.transaction(context,(transaction:*sql.Tx):Result<void>=>{
+      const now=this.lockedNow(context,transaction)?; const marker=this.markers(2)?;
+      const removed=transaction.ExecContext(context,"DELETE FROM kranbelk_sql_job_outbox WHERE id="+marker[0]+" AND state='failed' AND lease_token="+marker[1],id,receipt)?;
+      const count=removed.RowsAffected()?; if (count!=1) { return fail(outboxFailureChanged()); }
+      const released=transaction.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET occupied=occupied-1 WHERE id=1 AND occupied>0")?;
+      const changed=released.RowsAffected()?; if (changed!=1) { return fail(errors.New("SQL outbox capacity was not released")); } return ok();
+    });
+  }
+  // The stable ID is supplied for destination-side idempotency. Delivery is at least once.
+  public function deliverOne(context: contextpkg.Context, deliver: OutboxDeliveryCallback | null): Result<boolean> {
+    if (deliver == null) { return fail(errors.New("outbox delivery callback must not be nil")); }
+    const read = this.claim(context)?;
+    if (!read.found) { return ok(false); }
+    const lease = read.lease;
+    if (lease == null) { return fail(outboxLeaseLost()); }
+    const now = this.now()?;
+    let remaining = lease.expires().Sub(time.Unix(0, now));
+    if (remaining <= 0) { return fail(outboxLeaseLost()); }
+    if (remaining > this.options.lease) { remaining = this.options.lease; }
+    const [execution, cancel] = contextpkg.WithTimeout(context, remaining); defer cancel();
+    checkContext(execution)?;
+    const job = checkJob(lease.job())?;
+    const [failure] = deliver(execution, lease.id(), job);
+    const deadlineFailure = execution.Err();
+    if (failure != nil || deadlineFailure != nil) {
+      const callerFailure = context.Err();
+      if (callerFailure != nil) {
+        if (failure == nil || failure == callerFailure) { return fail(callerFailure); }
+        return fail(errors.Join(failure, callerFailure));
+      }
+      const [retryFailure] = this.retry(context, lease);
+      return fail(errors.Join(failure, deadlineFailure, retryFailure));
+    }
+    this.acknowledge(context, lease)?;
+    return ok(true);
+  }
+  private function heartbeatInterval(options: SQLJobHeartbeatOptions): Result<time.Duration> {
+    let interval = options.interval;
+    if (interval == 0) { interval = this.options.lease / 3; }
+    if (interval < time.Millisecond || interval > this.options.lease / 3 || options.timeout < time.Millisecond || options.timeout > 24 * time.Hour) { return fail(errors.New("SQL outbox heartbeat requires interval 1ms–lease/3 (or 0 for automatic) and timeout 1ms–24h")); }
+    return ok(interval);
+  }
+  private function remainingLease(lease: OutboxLease): Result<time.Duration> {
+    const now = this.now()?;
+    let remaining = lease.expires().Sub(time.Unix(0, now));
+    if (remaining <= 0) { return fail(outboxLeaseLost()); }
+    if (remaining > this.options.lease) { remaining = this.options.lease; }
+    return ok(remaining);
+  }
+  // The callback remains in this call. Renewal runs in one joined goroutine;
+  // a separate lease timer cancels delivery even while a DB renewal is blocked.
+  public function deliverOneWithHeartbeat(context: contextpkg.Context, options: SQLJobHeartbeatOptions, deliver: OutboxDeliveryCallback | null): Result<boolean> {
+    return this.deliverHeartbeat(context, options, deliver, false);
+  }
+  public function deliverOneDraining(context: contextpkg.Context, options: SQLJobHeartbeatOptions, deliver: OutboxDeliveryCallback | null): Result<boolean> {
+    return this.deliverHeartbeat(context, options, deliver, true);
+  }
+  private function deliverHeartbeat(context: contextpkg.Context, options: SQLJobHeartbeatOptions, deliver: OutboxDeliveryCallback | null, drain: boolean): Result<boolean> {
+    checkContext(context)?; const interval = this.heartbeatInterval(options)?;
+    if (deliver == null) { return fail(errors.New("outbox delivery callback must not be nil")); }
+    const read = this.claim(context)?;
+    if (!read.found) { return ok(false); }
+    const first = read.lease;
+    if (first == null) { return fail(outboxLeaseLost()); }
+    const job = checkJob(first.job())?;
+    const remaining = this.remainingLease(first)?;
+    // Claim remains cancelable. Only a delivery accepted before cancellation
+    // may drain, under its own bounded timeout and rolling lease guard.
+    let deliveryContext = context;
+    if (drain) { checkContext(context)?; deliveryContext = contextpkg.WithoutCancel(context); }
+    const [deadline, cancelDeadline] = contextpkg.WithTimeout(deliveryContext, options.timeout);
+    defer cancelDeadline();
+    const [execution, cancelExecution] = contextpkg.WithCancelCause(deadline);
+    defer cancelExecution(nil);
+    const [control, stopHeartbeat] = contextpkg.WithCancel(execution);
+    defer stopHeartbeat();
+    const [initialGuard, initialCancel] = contextpkg.WithTimeout(execution, remaining);
+    let guard = initialGuard;
+    let cancelGuard = initialCancel;
+    let stopGuard = contextpkg.AfterFunc(guard, (): void => { cancelExecution(outboxLeaseLost()); });
+    let owner = first;
+    const finished = goChannel[error | null](1);
+    const maintain = (): Result<void> => {
+      const cleanupGuard = (): void => { stopGuard(); cancelGuard(); };
+      defer cleanupGuard();
+      while (true) {
+        const timer = time.NewTimer(interval);
+        select {
+          case <-control.Done() {
+            timer.Stop();
+            const cause = contextpkg.Cause(execution); if (cause != nil) { return fail(cause); }
+            if (!stopGuard()) { return fail(outboxLeaseLost()); }
+            return ok();
+          }
+          case <-timer.C {}
+        }
+        timer.Stop();
+        // Do not cancel an in-flight renewal on normal callback completion.
+        // It is bounded by the old lease, delivery cancellation and job timeout.
+        const renewed = this.renew(guard, owner)?;
+        if (!stopGuard()) { return fail(outboxLeaseLost()); }
+        cancelGuard();
+        const cause = contextpkg.Cause(execution); if (cause != nil) { return fail(cause); }
+        const nextRemaining = this.remainingLease(renewed)?;
+        const [nextGuard, nextCancel] = contextpkg.WithTimeout(execution, nextRemaining);
+        guard = nextGuard; cancelGuard = nextCancel;
+        stopGuard = contextpkg.AfterFunc(guard, (): void => { cancelExecution(outboxLeaseLost()); });
+        owner = renewed;
+      }
+      return ok();
+    };
+    const heartbeat = (): void => {
+      const [failure] = maintain();
+      if (failure != nil) { cancelExecution(failure); }
+      finished <- failure;
+    };
+    go heartbeat();
+    let joined = false;
+    const cleanup = (): void => {
+      cancelExecution(nil);
+      stopHeartbeat();
+      if (!joined) { const [_, received] = <-finished; joined = true; }
+    };
+    defer cleanup();
+    const beforeDelivery = contextpkg.Cause(execution);
+    if (beforeDelivery != nil) {
+      const callerFailure = context.Err();
+      if (!drain && callerFailure != nil && sameFailure(beforeDelivery, contextpkg.Cause(context))) { return fail(callerFailure); }
+      return fail(beforeDelivery);
+    }
+    const [failure] = deliver(execution, first.id(), job);
+    stopHeartbeat();
+    const [heartbeatFailure, received] = <-finished; joined = true;
+    if (!received) { return fail(errors.New("SQL outbox heartbeat ended without a result")); }
+    const executionFailure = contextpkg.Cause(execution);
+    // Preserve ordinary shutdown as the caller's original cancellation sentinel,
+    // while retaining any independent delivery or renewal failure in the join.
+    const callerFailure = context.Err();
+    if (!drain && callerFailure != nil) {
+      const callerCause = contextpkg.Cause(context);
+      let ordinaryHeartbeat = heartbeatFailure == null;
+      if (heartbeatFailure != null) { ordinaryHeartbeat = sameFailure(heartbeatFailure, callerFailure) || sameFailure(heartbeatFailure, callerCause); }
+      const ordinaryExecution = sameFailure(executionFailure, callerFailure) || sameFailure(executionFailure, callerCause);
+      if ((failure == nil || sameFailure(failure, callerFailure)) && ordinaryHeartbeat && ordinaryExecution) { return fail(callerFailure); }
+    }
+    // Uncertain renewal, lost ownership, cancellation and timeout leave the
+    // lease for expiry/recovery. Never acknowledge or immediately retry them.
+    if (heartbeatFailure != null) { return fail(errors.Join(failure, heartbeatFailure, executionFailure)); }
+    if (executionFailure != nil) { return fail(errors.Join(failure, executionFailure)); }
+    if (failure != nil) { const [retryFailure] = this.retry(execution, first); return fail(errors.Join(failure, retryFailure)); }
+    this.acknowledge(execution, first)?;
+    return ok(true);
+  }
+  public function runWithHeartbeat(context: contextpkg.Context, pollInterval: time.Duration, options: SQLJobHeartbeatOptions, deliver: OutboxDeliveryCallback | null): Result<void> {
+    return this.runHeartbeat(context, pollInterval, options, deliver, false);
+  }
+  public function runDraining(context: contextpkg.Context, pollInterval: time.Duration, options: SQLJobHeartbeatOptions, deliver: OutboxDeliveryCallback | null): Result<void> {
+    return this.runHeartbeat(context, pollInterval, options, deliver, true);
+  }
+  private function runHeartbeat(context: contextpkg.Context, pollInterval: time.Duration, options: SQLJobHeartbeatOptions, deliver: OutboxDeliveryCallback | null, drain: boolean): Result<void> {
+    checkContext(context)?; const interval = this.heartbeatInterval(options)?;
+    if (pollInterval < time.Millisecond || pollInterval > time.Minute || deliver == null) { return fail(errors.New("outbox polling requires a delivery callback and an interval of 1ms–1m")); }
+    while (true) {
+      const delivered = this.deliverHeartbeat(context, options, deliver, drain)?;
+      if (!delivered) {
+        const timer = time.NewTimer(pollInterval);
+        select { case <-context.Done() { timer.Stop(); return fail(context.Err()); } case <-timer.C {} }
+        timer.Stop(); checkContext(context)?;
+      }
+    }
+    return ok();
+  }
+  public function run(context: contextpkg.Context, pollInterval: time.Duration, deliver: OutboxDeliveryCallback | null): Result<void> {
+    if (pollInterval < time.Millisecond || pollInterval > time.Minute || deliver == null) { return fail(errors.New("outbox polling requires a delivery callback and an interval of 1ms–1m")); }
+    while (true) {
+      checkContext(context)?;
+      const delivered = this.deliverOne(context, deliver)?;
+      if (!delivered) { const timer = time.NewTimer(pollInterval);
+        select { case <-context.Done() { timer.Stop(); return fail(context.Err()); } case <-timer.C {} }
+        timer.Stop(); checkContext(context)?; }
+    }
+    return ok();
+  }
+}
+export function createSQLJobOutboxWithClock(database: SQLDatabase | null, backend: bstring, options: OutboxOptions, clock: TimeSource | null): Result<SQLJobOutbox> {
+  if (database==null || clock==null || options.capacity<1 || options.capacity>1000000 || options.lease<time.Second || options.lease>time.Hour || options.maxAttempts<1 || options.maxAttempts>10 || options.retryDelay<0 || options.retryDelay>time.Hour) { return fail(errors.New("SQL outbox requires database, clock and bounded capacity/lease/retry options")); }
+  const dialect=new SQLDialect(backend); const marker=dialect.placeholder(1)?; const pool=database.native()?;
+  return ok(new SQLJobOutbox(database,dialect,options,clock));
+}
+export function createSQLJobOutbox(database: SQLDatabase | null, backend: bstring, options: OutboxOptions): Result<SQLJobOutbox> { return createSQLJobOutboxWithClock(database,backend,options,():time.Time=>{return time.Now();}); }

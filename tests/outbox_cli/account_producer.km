@@ -1,0 +1,30 @@
+// Private test fixture, not an application registration endpoint.
+import { createApplication, createKernel } from "kranbelk";
+import { SQLAccountAuditContext, createSQLAccountStore, sqlAccountSchema, sqlAccountAuditSchema } from "github.com/puffball1567/kranbelk/adapters/sql-account";
+import { defaultOutboxOptions } from "kranbelk";
+import { configureDatabase, databaseKey } from "../app/database";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function produce(): Result<void> {
+  if (len(os.Args) != 2) { return fail(errors.New("account fixture requires init or a subject")); }
+  const context = contextpkg.Background(); const kernel = createKernel(createApplication());
+  configureDatabase(kernel)?; const app = kernel.start(context, time.Second)?;
+  const services = kernel.services().resolver()?; const database = services.get(databaseKey)?; const pool = database.native()?;
+  if (os.Args[1] == "init") {
+    const accounts = sqlAccountSchema("sqlite")?; const audit = sqlAccountAuditSchema("sqlite")?;
+    for (const statement of append(accounts, audit...)) { const created = pool.Exec(statement)?; }
+  } else {
+    const base = createSQLAccountStore(database, "sqlite")?;
+    const audited = base.withAudit(strings.Repeat("k", 32), SQLAccountAuditContext { actor: "private-operator", source: "192.0.2.1", correlation: "notice-cli-fixture" })?;
+    const notifying = audited.withNotifications(defaultOutboxOptions())?;
+    const inserted = notifying.registrationAdapter(context, "reader").insert(os.Args[1], "private-fixture-hash")?;
+    if (!inserted) { return fail(errors.New("account fixture was duplicated")); }
+  }
+  kernel.shutdown(context)?; return ok();
+}
+function main(): void { const [failure] = produce(); if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); } }

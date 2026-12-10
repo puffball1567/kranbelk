@@ -1,0 +1,12 @@
+{{define "body"}}<main>
+<h1>{{.Heading}}</h1>
+<p><a href="{{.ListURL}}">Notes</a></p>
+<form method="post" action="{{.Action}}">
+  <input type="hidden" name="_token" value="{{.CsrfToken}}">
+  {{if .Version}}<input type="hidden" name="Version" value="{{.Version}}">{{end}}
+  <label for="title">Title</label>
+  <input id="title" name="Title" value="{{.Title}}" aria-describedby="title-error">
+  {{if .Error}}<p id="title-error" role="alert">{{.Error}}</p>{{end}}
+  <button type="submit">Save</button>
+</form>
+</main>{{end}}

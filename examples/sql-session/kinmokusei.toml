@@ -1,0 +1,28 @@
+[project]
+name = "kranbelk-sql-session-check"
+version = "0.1.0"
+go-module = "example.com/kranbelk-sql-session-check"
+go-version = "1.25"
+
+[package]
+entry = "main.km"
+min-kinmokusei = "0.4.10"
+backend = "go"
+license = "Apache-2.0"
+
+[dependencies]
+"github.com/puffball1567/kranbelk" = "v0.1.0"
+"github.com/puffball1567/kranbelk/adapters/sql-session" = "v0.1.0"
+
+[imports]
+"kranbelk" = "github.com/puffball1567/kranbelk"
+"kranbelk-sql-session" = "github.com/puffball1567/kranbelk/adapters/sql-session"
+
+[replace]
+"github.com/puffball1567/kranbelk" = "../../"
+"github.com/puffball1567/kranbelk/adapters/sql-session" = "../../adapters/sql-session"
+
+[go.dependencies]
+"modernc.org/sqlite" = "v1.41.0"
+"github.com/jackc/pgx/v5" = "v5.11.0"
+"github.com/go-sql-driver/mysql" = "v1.10.1"

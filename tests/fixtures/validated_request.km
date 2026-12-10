@@ -1,0 +1,214 @@
+import go inputbinding from "github.com/gin-gonic/gin/binding";
+import { Application, Context, LocalStorageStore, StorageStore, createApplication, createLocalStorageStore, validatedFormRequest, validatedJSONRequest, validatedQueryRequest, validatedUploadRequest, InputSource, RequestInput, createRequestInput } from "kranbelk";
+import { Issue, newValidator } from "km-validate";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+struct Registration { public Name: bstring; public Email: bstring; }
+struct Search { public Email: bstring; }
+struct Draft { public Title: bstring; }
+
+function buildApplication(storage: StorageStore): Result<Application> {
+  const app = createApplication();
+  app.limitBody(1024)?;
+  const registration = validatedJSONRequest<Registration, Issue>(
+    inputRegistration(),
+    (context: Context, input: Registration): Result<Issue[]> => {
+      const validator = newValidator();
+      validator.required("name", input.Name)?;
+      validator.email("email", input.Email)?;
+      if (input.Email == "backend@example.com") {
+        validator.unique("email", (): Result<boolean> => {
+          return fail(errors.New("private lookup detail"));
+        })?;
+      }
+      return ok(validator.all());
+    },
+    (context: Context, input: Registration): Result<void> => {
+      context.json(201, { name: input.Name });
+      return ok();
+    })?;
+  app.postResult("/register", registration);
+  const search = validatedQueryRequest<Search, Issue>(
+    inputSearch(),
+    (context: Context, input: Search): Result<Issue[]> => {
+      const validator = newValidator();
+      validator.required("email", input.Email)?;
+      validator.email("email", input.Email)?;
+      return ok(validator.all());
+    },
+    (context: Context, input: Search): Result<void> => {
+      context.text(200, input.Email);
+      return ok();
+    })?;
+  app.getResult("/search", search);
+  const draft = validatedFormRequest<Draft, Issue>(
+    inputDraft(),
+    (context: Context, input: Draft): Result<Issue[]> => {
+      const validator = newValidator();
+      validator.required("title", input.Title)?;
+      return ok(validator.all());
+    },
+    (context: Context, input: Draft, issues: Issue[]): Result<void> => {
+      context.redirect(303, "/draft/new");
+      return ok();
+    },
+    (context: Context, input: Draft): Result<void> => {
+      context.text(201, input.Title);
+      return ok();
+    })?;
+  app.postResult("/draft", draft);
+  const avatar = validatedUploadRequest<Draft, Issue>(
+    inputDraft(),
+    "avatar", 4,
+    (context: Context, input: Draft, content: byte[]): Result<Issue[]> => {
+      const validator = newValidator();
+      validator.required("title", input.Title)?;
+      validator.file("avatar", content, 4, ["text/plain"])?;
+      return ok(validator.all());
+    },
+    (context: Context, input: Draft, issues: Issue[]): Result<void> => {
+      return context.validate<Issue>(issues);
+    },
+    (context: Context, input: Draft, content: byte[]): Result<void> => {
+      storage.put(context.requestContext(), "avatars/upload.txt", content)?;
+      context.text(201, "uploaded");
+      return ok();
+    })?;
+  app.postResult("/avatar", avatar);
+  return ok(app);
+}
+
+function expect(app: Application, path: bstring, status: int, part: bstring): Result<void> {
+  const response = app.testClient().get(path)?;
+  if (response.status() != status || !strings.Contains(response.body(), part)) {
+    return fail(errors.New("unexpected validated request response at " + path));
+  }
+  return ok();
+}
+
+function closeStorageForTest(local: LocalStorageStore): void {
+  const [err] = local.close();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); }
+}
+
+function run(): Result<void> {
+  const [directory, directoryError] = os.MkdirTemp("", "kranbelk-validated-upload-");
+  if (directoryError != nil) { return fail(directoryError); }
+  defer os.RemoveAll(directory);
+  const local = createLocalStorageStore(directory, "")?;
+  defer closeStorageForTest(local);
+  const storage = local.adapter();
+  const app = buildApplication(storage)?;
+  const client = app.testClient();
+  const missing = client.postJSON("/register", "{}")?;
+  if (missing.status() != 422 || !strings.Contains(missing.body(), "required") || !strings.Contains(missing.body(), "email")) {
+    return fail(errors.New("invalid JSON reached the controller"));
+  }
+  const malformed = client.postJSON("/register", "{")?;
+  if (malformed.status() != 400 || !strings.Contains(malformed.body(), "invalid_json")) {
+    return fail(errors.New("malformed JSON was not rejected before validation"));
+  }
+  const valid = client.postJSON("/register", "{\"Name\":\"Alice\",\"Email\":\"alice@example.com\"}")?;
+  if (valid.status() != 201 || !strings.Contains(valid.body(), "Alice")) {
+    return fail(errors.New("validated JSON did not reach the controller"));
+  }
+  const backend = client.postJSON("/register", "{\"Name\":\"Alice\",\"Email\":\"backend@example.com\"}")?;
+  if (backend.status() != 500 || strings.Contains(backend.body(), "private lookup detail")) {
+    return fail(errors.New("lookup failure was exposed as input error"));
+  }
+  expect(app, "/search", 422, "required")?;
+  expect(app, "/search?Email=alice@example.com", 200, "alice@example.com")?;
+  let headers = makeMap[bstring, bstring]();
+  headers["Content-Type"] = "application/x-www-form-urlencoded";
+  const rejected = client.request("POST", "/draft", "Title=", headers)?;
+  if (rejected.status() != 303 || rejected.header("Location") != "/draft/new") {
+    return fail(fmt.Errorf("invalid form was not redirected: status=%d location=%s body=%s", rejected.status(), rejected.header("Location"), rejected.body()));
+  }
+  const accepted = client.request("POST", "/draft", "Title=Saved", headers)?;
+  if (accepted.status() != 201 || accepted.body() != "Saved") {
+    return fail(errors.New("validated form did not reach the controller"));
+  }
+  let multipartHeaders = makeMap[bstring, bstring]();
+  multipartHeaders["Content-Type"] = "multipart/form-data; boundary=kranbelk-boundary";
+  const prefix = "--kranbelk-boundary\r\nContent-Disposition: form-data; name=\"Title\"\r\n\r\nSaved\r\n";
+  const missingFile = client.request("POST", "/avatar", prefix + "--kranbelk-boundary--\r\n", multipartHeaders)?;
+  if (missingFile.status() != 422 || !strings.Contains(missingFile.body(), "required_file")) {
+    return fail(errors.New("missing multipart file was not validated"));
+  }
+  const filePrefix = prefix + "--kranbelk-boundary\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"sent.txt\"\r\nContent-Type: text/plain\r\n\r\n";
+  const oversized = client.request("POST", "/avatar", filePrefix + "hello\r\n--kranbelk-boundary--\r\n", multipartHeaders)?;
+  if (oversized.status() != 413 || !strings.Contains(oversized.body(), "upload_too_large")) {
+    return fail(errors.New("oversized multipart file was not rejected before storage"));
+  }
+  const absent = storage.get(contextpkg.Background(), "avatars/upload.txt")?;
+  if (absent.found()) { return fail(errors.New("rejected upload reached storage")); }
+  const uploaded = client.request("POST", "/avatar", filePrefix + "Hi\r\n--kranbelk-boundary--\r\n", multipartHeaders)?;
+  if (uploaded.status() != 201 || uploaded.body() != "uploaded") {
+    return fail(errors.New("valid multipart file did not reach the controller"));
+  }
+  const saved = storage.get(contextpkg.Background(), "avatars/upload.txt")?;
+  if (!saved.found() || bstring(saved.bytes()) != "Hi") { return fail(errors.New("validated file did not reach storage")); }
+  fmt.Println("validated request integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}
+
+struct RawDraft { public Title: bstring; }
+function inputDraft(): RequestInput<Draft> {
+  return createRequestInput<RawDraft, Draft>((source: InputSource): Result<RawDraft> => {
+    let raw = makeSlice[RawDraft](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawDraft): Result<Draft> => {
+    return ok(Draft { Title: raw.Title });
+  });
+}
+struct RawRegistration { public Name: bstring; public Email: bstring; }
+function inputRegistration(): RequestInput<Registration> {
+  return createRequestInput<RawRegistration, Registration>((source: InputSource): Result<RawRegistration> => {
+    let raw = makeSlice[RawRegistration](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawRegistration): Result<Registration> => {
+    return ok(Registration { Name: raw.Name, Email: raw.Email });
+  });
+}
+struct RawSearch { public Email: bstring; }
+function inputSearch(): RequestInput<Search> {
+  return createRequestInput<RawSearch, Search>((source: InputSource): Result<RawSearch> => {
+    let raw = makeSlice[RawSearch](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawSearch): Result<Search> => {
+    return ok(Search { Email: raw.Email });
+  });
+}

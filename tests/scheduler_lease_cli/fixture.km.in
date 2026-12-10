@@ -1,0 +1,33 @@
+
+import { createFakeClock } from "kranbelk";
+import go bytes from "bytes";
+function registerFixture(scheduler: __SCHEDULER_TYPE__): Result<void> {
+  const marker = os.Getenv("KRANBELK_SCHEDULER_TEST_MARKER");
+  const mode = os.Getenv("KRANBELK_SCHEDULER_TEST_MODE");
+  if (marker != "") { os.WriteFile(marker + "-configured", bytes.NewBufferString("configured").Bytes(), 0o600)?; }
+  if (mode == "fail-config") { return fail(errors.New("scheduler fixture configuration failed")); }
+  if (mode == "idle") { return ok(); }
+  const clock = createFakeClock(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC));
+  scheduler.useClock(clock.now)?;
+  const work = (context: contextpkg.Context): Result<void> => {
+    if (marker != "") { os.WriteFile(marker, bytes.NewBufferString("entered").Bytes(), 0o600)?; }
+    if (mode == "error") { return fail(errors.New("scheduler fixture independent failure")); }
+    if (mode == "block" || mode == "mixed" || mode == "stubborn") {
+      while (true) {
+        const [info, missing] = os.Stat(marker + "-release");
+        if (missing == nil) { break; }
+        if (mode == "stubborn") { time.Sleep(10 * time.Millisecond); }
+        else {
+          const timer = time.NewTimer(10 * time.Millisecond);
+          select { case <-context.Done() { timer.Stop(); if (mode == "mixed") { return fail(errors.New("scheduler fixture independent failure")); } return fail(context.Err()); } case <-timer.C {} }
+          timer.Stop();
+        }
+      }
+    }
+    scheduler.close();
+    return ok();
+  };
+  __REGISTER_TASK__
+  __ADVANCE_CLOCK__
+  return ok();
+}

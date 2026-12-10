@@ -1,0 +1,22 @@
+[project]
+name = "kranbelk-cron-check"
+version = "0.1.0"
+go-module = "example.com/kranbelk-cron-check"
+go-version = "1.25"
+
+[package]
+entry = "main.km"
+min-kinmokusei = "0.4.10"
+backend = "go"
+license = "Apache-2.0"
+
+[dependencies]
+"github.com/puffball1567/kranbelk" = "v0.1.0"
+"github.com/puffball1567/kranbelk/adapters/cron" = "v0.1.0"
+
+[imports]
+"kranbelk" = "github.com/puffball1567/kranbelk"
+
+[replace]
+"github.com/puffball1567/kranbelk" = "../../"
+"github.com/puffball1567/kranbelk/adapters/cron" = "../../adapters/cron"

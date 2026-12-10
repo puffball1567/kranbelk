@@ -1,0 +1,73 @@
+
+import { MemberConditions } from "../app/repositories/member_repository";
+
+function verifyRelatedQueries(teams: TeamRepository, members: MemberRepository, nodes: NodeRepository, database: Database): Result<void> {
+  const owner = teams.createValues(TeamValues { name: "Query Owner" })?;
+  const peer = teams.createValues(TeamValues { name: "Query Peer" })?;
+  const empty = teams.createValues(TeamValues { name: "Query Empty" })?;
+  const a = members.createValues(MemberValues { name: "Query 金木犀' OR 1=1 --", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const b = members.createValues(MemberValues { name: "Query B", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const c = members.createValues(MemberValues { name: "Query C", nickname: null, teamID: nullable<uint64>(peer.id) })?;
+  const orphan = members.createValues(MemberValues { name: "Query Orphan", nickname: null, teamID: null })?;
+  const groups = teams.query().whereIn("id", [owner.id, peer.id, empty.id]);
+  const individuals = members.query().whereIn("id", [a.id, b.id, c.id, orphan.id]);
+  const has = groups.has("members").count()?; const missing = groups.doesntHave("members").count()?;
+  const selected = groups.whereHas("Members", (q) => q.where("name", a.name));
+  const selectedCount = selected.count()?; const selectedRows = selected.with("members").get()?;
+  if (has != 2 || missing != 1 || selectedCount != 1 || len(selectedRows) != 1 || selectedRows[0].id != owner.id || len(selectedRows[0].members) != 2) { return fail(errors.New("related filtering duplicated roots or changed eager loading")); }
+  const page = groups.has("members").page(1, 1)?;
+  const none = groups.whereDoesntHave("members", (q) => q.where("name", a.name)).get()?;
+  if (len(page) != 1 || page[0].id != peer.id || len(none) != 2 || none[0].id != peer.id || none[1].id != empty.id) { return fail(errors.New("related paging/count/absence semantics failed")); }
+  const separate = selected.whereHas("members", (q) => q.where("name", b.name)).count()?;
+  const same = groups.whereHas("members", (q) => q.where("name", a.name).where("name", b.name)).count()?;
+  if (separate != 1 || same != 0) { return fail(errors.New("related row condition boundaries changed")); }
+  const alternatives = groups.whereGroup((q) => q.whereHas("members", (r) => r.where("name", a.name)).orWhereHas("members", (r) => r.where("name", c.name))).count()?;
+  const presence = groups.whereGroup((q) => q.where("name", "Query Empty").orHas("members")).count()?;
+  const absence = groups.whereGroup((q) => q.where("name", "Query Owner").orDoesntHave("members")).count()?;
+  const negated = groups.whereGroup((q) => q.where("name", "Query Owner").orWhereDoesntHave("members", (r) => r.where("name", a.name))).count()?;
+  const guarded = teams.query().has("members").orHas("members").findByID(peer.id)?;
+  if (alternatives != 2 || presence != 3 || absence != 2 || negated != 3 || guarded.id != peer.id) { return fail(errors.New("related OR groups or required ID protection failed")); }
+  const linked = individuals.has("team").count()?; const unlinked = individuals.doesntHave("team").first()?;
+  const reverse = individuals.whereHas("team", (q) => q.where("name", owner.name)).count()?;
+  const nested = individuals.whereHas("team.members", (q) => q.where("name", b.name)).count()?;
+  const callbackNested = individuals.whereHas("team", (q) => q.whereHas("members", (r) => r.where("name", b.name))).count()?;
+  if (linked != 3 || unlinked.id != orphan.id || reverse != 2 || nested != 2 || callbackNested != 2) { return fail(errors.New("belongs-to/null/nested relation correlation failed")); }
+  let calls = 0; const reusable = groups.whereHas("members", (q) => { calls++; return q.whereCompare("name", "like", "Query%"); });
+  const reusedCount = reusable.count()?; const reusedFirst = reusable.first()?;
+  if (calls != 1 || reusedCount != 2 || reusedFirst.id != owner.id) { return fail(errors.New("related callback repeated or query reused state")); }
+  const saved = teams.save(selectedRows[0])?;
+  if (selectedRows[0].relationLoaded("members")) { return fail(errors.New("saved filtered class retained its old relation snapshot")); }
+  const [_, unknown] = groups.has("members.unknown").count();
+  const [_, invalid] = groups.has("members;DROP TABLE users").count();
+  const [_, wrongField] = groups.whereHas("members", (q) => q.where("members", 1)).count();
+  const [_, wrongType] = groups.whereHas("members", (q) => q.where("name", true)).count();
+  const [_, nilCallback] = groups.whereHas("members", null).count();
+  const [_, nilResult] = groups.whereHas("members", (q) => null).count();
+  const [_, emptyConditions] = groups.whereHas("members", (q) => q).count();
+  const [_, emptyDataUnknown] = groups.where("id", empty.id).has("members.unknown").count();
+  if (unknown == nil || invalid == nil || wrongField == nil || wrongType == nil || nilCallback == nil || nilResult == nil || emptyConditions == nil || emptyDataUnknown == nil) { return fail(errors.New("invalid related filters were ignored")); }
+  const depth = individuals.has("team.members.team.members.team.members.team.members").count()?;
+  const [_, tooDeep] = individuals.has("team.members.team.members.team.members.team.members.team").count();
+  let wide = new MemberConditions(); for (let index = 0; index < 64; index++) { wide = wide.where("name", a.name); }
+  const [_, tooWide] = individuals.whereHas("team", (q) => wide).count();
+  if (depth != 3 || tooDeep == nil || tooWide == nil) { return fail(errors.New("related path/node budget was bypassed")); }
+  const transient = groups.whereHas("members", (q) => q.where("name", "Query Transient"));
+  const rollback = errors.New("related query rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const temporary = members.createValues(MemberValues { name: "Query Transient", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+    const inside = transient.with("members").first()?;
+    if (inside.id != owner.id || len(inside.members) != 3) { return fail(errors.New("related predicate/preload escaped current transaction")); }
+    return fail(rollback);
+  });
+  const after = transient.exists()?; if (!errors.Is(failure, rollback) || after) { return fail(errors.New("related query rollback or late binding failed")); }
+  const root = nodes.createValues(NodeValues { label: "Query root", nodeID: null })?;
+  const leaf = nodes.createValues(NodeValues { label: "Query leaf", nodeID: nullable<uint64>(root.id) })?;
+  const tree = nodes.query().whereIn("id", [root.id, leaf.id]);
+  const parent = tree.whereHas("parent", (q) => q.where("label", root.label)).first()?;
+  const children = tree.whereHas("children.parent", (q) => q.where("label", root.label)).with("children").first()?;
+  if (parent.id != leaf.id || children.id != root.id || len(children.children) != 1) { return fail(errors.New("self/namespaced relation predicates correlated to wrong alias")); }
+  nodes.deleteByID(leaf.id)?; nodes.deleteByID(root.id)?;
+  members.deleteByID(a.id)?; members.deleteByID(b.id)?; members.deleteByID(c.id)?; members.deleteByID(orphan.id)?;
+  teams.deleteByID(owner.id)?; teams.deleteByID(peer.id)?; teams.deleteByID(empty.id)?;
+  return ok();
+}

@@ -1,0 +1,155 @@
+import { TimeSource, ScheduledTaskCallback } from "kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go regexp from "regexp";
+import go strings from "strings";
+import go sync from "sync";
+import go time from "time";
+import go cronpkg from "github.com/robfig/cron/v3";
+
+const closedError = errors.New("cron scheduler is closed");
+const namePattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_.-]{0,127}$");
+const zonePattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$");
+function checkContext(context: contextpkg.Context): Result<void> {
+  if (inspectNil(context)) { return fail(errors.New("cron scheduler context must not be nil")); }
+  const failure = context.Err(); if (failure != nil) { return fail(failure); } return ok();
+}
+function checkedTime(now: time.Time): Result<time.Time> {
+  if (now.Year() < 1970 || now.Year() > 9994) { return fail(errors.New("cron scheduler clock year must be 1970–9994")); }
+  return ok(now);
+}
+export struct CronTaskSchedule {
+  public name: bstring;
+  public expression: bstring;
+  public timezone: bstring;
+  public nextRun: time.Time;
+  public running: boolean;
+}
+class CronTask {
+  public expression: bstring;
+  public plan: cronpkg.Schedule;
+  public next: time.Time;
+  public running: boolean;
+  public execute: ScheduledTaskCallback;
+  constructor(expression: bstring, plan: cronpkg.Schedule, next: time.Time, execute: ScheduledTaskCallback) {
+    this.expression=expression; this.plan=plan; this.next=next; this.execute=execute;
+  }
+}
+// This optional scheduler owns execution; the cron dependency only parses and
+// computes occurrences. Handlers remain in the caller's flow, outside locks.
+export class CronTaskScheduler {
+  private mutex: sync.Mutex;
+  private tasks: Map<bstring,CronTask>;
+  private order: bstring[];
+  private timezone: bstring;
+  private location: *time.Location;
+  private clock: TimeSource;
+  private stop: contextpkg.CancelFunc;
+  private started: boolean;
+  private active: boolean;
+  private closed: boolean;
+  constructor(timezone: bstring, location: *time.Location) {
+    this.timezone=timezone; this.location=location; this.tasks=makeMap[bstring,CronTask](); this.order=[];
+    this.clock=():time.Time=>{return time.Now();}; this.stop=nil;
+  }
+  public function useClock(clock: TimeSource | null): Result<void> {
+    if (clock==null) { return fail(errors.New("cron scheduler clock must not be nil")); }
+    this.mutex.Lock(); defer this.mutex.Unlock();
+    if (this.started || len(this.order)>0 || this.closed) { return fail(errors.New("cron scheduler clock must be set before registration")); }
+    this.clock=clock; return ok();
+  }
+  public function cron(name: bstring, expression: bstring, execute: ScheduledTaskCallback | null): Result<void> {
+    if (!namePattern.MatchString(name) || execute==null) { return fail(errors.New("cron requires a valid task name and callback")); }
+    if (len(expression)==0 || len(expression)>256 || strings.ContainsAny(expression,"=@")) { return fail(errors.New("cron requires a bounded five-field expression")); }
+    for (let index=0; index<len(expression); index++) { const character=expression[index]; if (character<32 || character>126) { return fail(errors.New("cron expression must contain printable ASCII")); } }
+    const fields=strings.Fields(expression);
+    if (len(fields)!=5) { return fail(errors.New("cron requires minute hour day-of-month month day-of-week")); }
+    const canonical=strings.Join(fields," ");
+    const [plan, invalid]=cronpkg.ParseStandard(canonical);
+    if (invalid!=nil || inspectNil(plan)) { return fail(errors.New("invalid five-field cron expression")); }
+    this.mutex.Lock(); defer this.mutex.Unlock();
+    if (this.closed || this.started) { return fail(errors.New("cron scheduler is closed or already started")); }
+    if (this.location==nil) { return fail(errors.New("cron scheduler requires a time zone")); }
+    const [existing,present]=this.tasks[name];
+    if (present) { return fail(errors.New("cron task is already registered: "+name)); }
+    if (len(this.order)>=10000) { return fail(errors.New("cron scheduler exceeds 10000 tasks")); }
+    const now=checkedTime(this.clock())?;
+    const next=plan.Next(now.In(this.location));
+    if (next.IsZero() || !next.After(now)) { return fail(errors.New("cron expression has no occurrence within five years")); }
+    this.tasks[name]=new CronTask(canonical,plan,next,execute); this.order=append(this.order,name); return ok();
+  }
+  public function snapshot(): CronTaskSchedule[] {
+    this.mutex.Lock(); defer this.mutex.Unlock();
+    let result: CronTaskSchedule[]=[];
+    for (const name of this.order) {
+      const [task,present]=this.tasks[name]; if (!present) { continue; }
+      result=append(result,CronTaskSchedule { name:strings.Clone(name), expression:strings.Clone(task.expression), timezone:strings.Clone(this.timezone), nextRun:task.next, running:task.running });
+    }
+    return result;
+  }
+  private function execute(task: CronTask, context: contextpkg.Context): Result<void> {
+    const finish=():void=>{this.mutex.Lock();task.running=false;this.mutex.Unlock();}; defer finish();
+    return task.execute(context);
+  }
+  public function runDue(context: contextpkg.Context): Result<int> {
+    checkContext(context)?;
+    this.mutex.Lock();
+    if (this.closed) { this.mutex.Unlock(); return fail(closedError); }
+    if (len(this.order)==0) { this.mutex.Unlock(); return fail(errors.New("cron scheduler has no tasks")); }
+    const [now, clockFailure]=checkedTime(this.clock());
+    if (clockFailure!=nil) { this.mutex.Unlock(); return fail(clockFailure); }
+    this.started=true; let names:bstring[]=[]; names=append(names,this.order...); this.mutex.Unlock();
+    let completed=0;
+    for (const name of names) {
+      checkContext(context)?;
+      this.mutex.Lock();
+      if (this.closed) { this.mutex.Unlock(); return fail(closedError); }
+      const [task,present]=this.tasks[name];
+      if (!present) { this.mutex.Unlock(); continue; }
+      if (task.running || now.Before(task.next)) { this.mutex.Unlock(); continue; }
+      const next=task.plan.Next(now.In(this.location));
+      if (next.IsZero() || !next.After(now)) { this.mutex.Unlock(); return fail(errors.New("cron task has no future occurrence")); }
+      task.next=next; task.running=true; this.mutex.Unlock();
+      this.execute(task,context)?; completed++;
+    }
+    checkContext(context)?; return ok(completed);
+  }
+  private function nextDelay(): Result<time.Duration> {
+    this.mutex.Lock(); defer this.mutex.Unlock();
+    const now=checkedTime(this.clock())?;
+    let delay=time.Minute;
+    for (const name of this.order) { const [task,present]=this.tasks[name]; if (present) { const remaining=task.next.Sub(now); if (remaining<delay) { delay=remaining; } } }
+    if (delay<0) { delay=0; } return ok(delay);
+  }
+  private function isClosed(): boolean { this.mutex.Lock(); defer this.mutex.Unlock(); return this.closed; }
+  private function finishRun(cancel: contextpkg.CancelFunc): void {
+    this.mutex.Lock(); this.active=false; this.stop=nil; this.mutex.Unlock(); cancel();
+  }
+  public function run(context: contextpkg.Context): Result<void> {
+    checkContext(context)?;
+    const [execution,cancel]=contextpkg.WithCancel(context);
+    this.mutex.Lock();
+    if (this.closed || this.active || len(this.order)==0) { this.mutex.Unlock(); cancel(); return fail(errors.New("cron scheduler is closed, active, or empty")); }
+    this.started=true; this.active=true; this.stop=cancel; this.mutex.Unlock(); defer this.finishRun(cancel);
+    while (true) {
+      const [_,failure]=this.runDue(execution);
+      if (failure!=nil) {
+        if (this.isClosed() && (failure==closedError || failure==contextpkg.Canceled)) { return ok(); }
+        return fail(failure);
+      }
+      if (this.isClosed()) { return ok(); }
+      const delay=this.nextDelay()?;
+      const timer=time.NewTimer(delay);
+      select { case <-execution.Done() { timer.Stop(); if (this.isClosed()) { return ok(); } return fail(context.Err()); } case <-timer.C {} }
+      timer.Stop();
+    }
+    return ok();
+  }
+  public function close(): void { this.mutex.Lock(); this.closed=true; const stop=this.stop; this.mutex.Unlock(); if (stop!=nil) { stop(); } }
+}
+export function createCronTaskScheduler(timezone: bstring): Result<CronTaskScheduler> {
+  if (len(timezone)>128 || timezone=="Local" || !zonePattern.MatchString(timezone)) { return fail(errors.New("cron requires an explicit IANA time zone or UTC")); }
+  const [location,failure]=time.LoadLocation(timezone);
+  if (failure!=nil || location==nil) { return fail(errors.New("cron time zone is unavailable")); }
+  return ok(new CronTaskScheduler(strings.Clone(timezone),location));
+}

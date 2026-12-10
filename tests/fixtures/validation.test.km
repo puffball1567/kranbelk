@@ -1,0 +1,162 @@
+import go inputbinding from "github.com/gin-gonic/gin/binding";
+import { Context, createApplication, InputSource, RequestInput, createRequestInput } from "kranbelk";
+import { newValidator } from "km-validate";
+import { Suite, expectContains, expectEqual, expectNoError, expectNotContains, runSuiteAndExit } from "vasest";
+
+struct Registration {
+  public Name: bstring;
+  public Email: bstring;
+}
+
+function main(): void {
+  runSuiteAndExit("Kranbelk km-validate integration", (suite: Suite): void => {
+    const app = createApplication();
+    app.group("/protected").useResult((context: Context): Result<void> => {
+      const validator = newValidator();
+      validator.required("token", context.query("token"))?;
+      context.validate(validator.all())?;
+      context.setRequestString("actor", "alice")?;
+      return ok();
+    }).getResult("/profile", (context: Context): Result<void> => {
+      const actor = context.requestString("actor")?;
+      context.text(200, actor);
+      return ok();
+    });
+    app.group("/api").postResult("/register", (context: Context): Result<void> => {
+      let input = Registration { Name: "", Email: "" };
+      const [boundInput, bindError] = context.bindJSON(inputRegistration());
+    if (bindError == nil) { input = boundInput; }
+      if (bindError != nil) {
+        context.json(400, { error: "invalid_json" });
+        return ok();
+      }
+      const validator = newValidator();
+      validator.required("name", input.Name)?;
+      if (context.query("mode") == "bad-config") {
+        validator.minLength("name", input.Name, -1)?;
+      } else {
+        validator.lengthRange("name", input.Name, 2, 10)?;
+      }
+      validator.email("email", input.Email)?;
+      if (context.query("mode") == "committed") {
+        context.text(202, "already written");
+      }
+      context.validate(validator.all())?;
+      context.json(201, { status: "created" });
+      return ok();
+    });
+
+    suite.test("valid input proceeds", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{\"name\":\"Alice\",\"email\":\"alice@example.com\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 201);
+      expectContains(response.body(), "created");
+    });
+    suite.test("missing required input returns issues", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{\"email\":\"alice@example.com\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 422);
+      expectContains(response.body(), "validation_failed");
+      expectContains(response.body(), "required");
+      expectContains(response.body(), "length_range");
+      expectNotContains(response.body(), "created");
+    });
+    suite.test("all invalid fields are preserved", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{\"name\":\"A\",\"email\":\"invalid\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 422);
+      expectContains(response.body(), "\"field\":\"name\"");
+      expectContains(response.body(), "\"field\":\"email\"");
+      expectContains(response.body(), "\"code\":\"email\"");
+    });
+    suite.test("Unicode length is counted in characters", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{\"name\":\"木星\",\"email\":\"alice@example.com\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 201);
+    });
+    suite.test("maximum length boundary passes", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{\"name\":\"1234567890\",\"email\":\"alice@example.com\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 201);
+    });
+    suite.test("over maximum length fails", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{\"name\":\"12345678901\",\"email\":\"alice@example.com\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 422);
+      expectContains(response.body(), "length_range");
+    });
+    suite.test("invalid rule configuration is not client error", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register?mode=bad-config", "{\"name\":\"Alice\",\"email\":\"alice@example.com\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 500);
+      expectContains(response.body(), "internal_server_error");
+      expectNotContains(response.body(), "minimum length");
+    });
+    suite.test("malformed JSON is handled before validation", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register", "{");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+      expectContains(response.body(), "invalid_json");
+    });
+    suite.test("committed response is preserved", (): void => {
+      const [response, err] = app.testClient().postJSON("/api/register?mode=committed", "{\"name\":\"A\",\"email\":\"invalid\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 202);
+      expectEqual(response.body(), "already written");
+    });
+    suite.test("invalid then valid requests are isolated", (): void => {
+      const client = app.testClient();
+      const [invalid, invalidError] = client.postJSON("/api/register", "{}");
+      if (invalidError != nil) { throw new Exception(invalidError.Error()); }
+      expectNoError(invalidError);
+      expectEqual(invalid.status(), 422);
+      const [valid, validError] = client.postJSON("/api/register", "{\"name\":\"Alice\",\"email\":\"alice@example.com\"}");
+      if (validError != nil) { throw new Exception(validError.Error()); }
+      expectNoError(validError);
+      expectEqual(valid.status(), 201);
+      expectNotContains(valid.body(), "issues");
+    });
+    suite.test("Result middleware rejects missing input", (): void => {
+      const [response, err] = app.testClient().get("/protected/profile");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 422);
+      expectContains(response.body(), "required");
+      expectNotContains(response.body(), "alice");
+    });
+    suite.test("Result middleware passes validated request", (): void => {
+      const [response, err] = app.testClient().get("/protected/profile?token=example");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectEqual(response.body(), "alice");
+    });
+  });
+}
+
+struct RawRegistration { public Name: bstring; public Email: bstring; }
+function inputRegistration(): RequestInput<Registration> {
+  return createRequestInput<RawRegistration, Registration>((source: InputSource): Result<RawRegistration> => {
+    let raw = makeSlice[RawRegistration](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawRegistration): Result<Registration> => {
+    return ok(Registration { Name: raw.Name, Email: raw.Email });
+  });
+}

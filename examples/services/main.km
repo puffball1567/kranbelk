@@ -1,0 +1,73 @@
+import { Application, Container, Context, ServiceKey, ServiceProvider, ServiceResolver, createApplication, createKernel, defaultRuntimeOptions } from "../../kranbelk";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+class GreetingService {
+  private prefix: bstring;
+  constructor(prefix: bstring) { this.prefix = prefix; }
+  public function greet(name: bstring): bstring { return this.prefix + name; }
+}
+
+class GreetingController {
+  private greeting: GreetingService;
+  constructor(greeting: GreetingService) { this.greeting = greeting; }
+  public function show(context: Context): void {
+    context.json(200, { message: this.greeting.greet(context.param("name")) });
+  }
+}
+
+const greetingKey = ServiceKey<GreetingService> { name: "greeting" };
+const controllerKey = ServiceKey<GreetingController> { name: "greeting.controller" };
+
+function greetingProvider(): ServiceProvider {
+  return ServiceProvider {
+    name: "greeting",
+    register: (container: Container): Result<void> => {
+      container.singleton<GreetingService>(greetingKey, nil, (services: ServiceResolver): Result<GreetingService> => {
+        return ok(new GreetingService("Hello, "));
+      })?;
+      return container.scoped<GreetingController>(controllerKey, [greetingKey.name], (services: ServiceResolver): Result<GreetingController> => {
+        const greeting = services.get(greetingKey)?;
+        return ok(new GreetingController(greeting));
+      });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      app.getResult("/hello/:name", (context: Context): Result<void> => {
+        const request = context.services()?;
+        const controller = request.get(controllerKey)?;
+        controller.show(context);
+        return ok();
+      });
+      return ok();
+    },
+    shutdown: null,
+  };
+}
+
+function run(): Result<void> {
+  const app = createApplication();
+  const kernel = createKernel(app);
+  kernel.add(greetingProvider())?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const started = kernel.start(contextpkg.Background(), time.Second)?;
+    const response = started.testClient().get("/hello/Kinmokusei")?;
+    if (response.status() != 200 || response.body() != "{\"message\":\"Hello, Kinmokusei\"}") {
+      return fail(fmt.Errorf("unexpected injected response: %s", response.body()));
+    }
+    kernel.shutdown(contextpkg.Background())?;
+    fmt.Println("kranbelk service injection ok");
+    return ok();
+  }
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return kernel.runUntil(context, defaultRuntimeOptions());
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

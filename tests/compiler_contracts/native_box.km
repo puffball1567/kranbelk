@@ -1,0 +1,32 @@
+import go errors from "errors";
+import go os from "os";
+
+class BoxBase {}
+
+class Box<T> extends BoxBase {
+  public value: T;
+  constructor(value: T) { this.value = value; }
+}
+
+function box<T>(value: T): BoxBase { return new Box<T>(value); }
+
+function unbox<T>(value: BoxBase): Result<T> {
+  const [typed, matched] = value as? Box<T>;
+  if (!matched) { return fail(errors.New("box contract mismatch")); }
+  return ok(typed.value);
+}
+
+function main(): void {
+  const [text, textError] = unbox<string>(box<string>("日本語"));
+  if (textError != nil || text != "日本語") { os.Exit(1); }
+
+  const invalid: byte[] = [255];
+  const stored = box<bstring>(bstring(invalid));
+  const [raw, rawError] = unbox<bstring>(stored);
+  if (rawError != nil || raw != bstring(invalid)) { os.Exit(2); }
+
+  // Neither a checked downcast nor a generic registry may turn arbitrary raw
+  // bytes into verified text merely because both lower to the Go string type.
+  const [_, contractError] = unbox<string>(stored);
+  if (contractError == nil) { os.Exit(3); }
+}

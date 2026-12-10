@@ -1,0 +1,116 @@
+import { Context, createApplication, defaultFormCSRFOptions, validatedFormRequest, validatedQueryRequest, validatedURIRequest } from "kranbelk";
+import { SearchRequest, inputSearchRequest } from "../app/requests/search_request";
+import { DraftRequest, inputDraftRequest } from "../app/requests/draft_request";
+import { ItemRequest, inputItemRequest } from "../app/requests/item_request";
+import { LabelRequest, inputLabelRequest } from "../app/requests/label_request";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+function run(): Result<void> {
+  const app = createApplication();
+  app.limitBody(512)?;
+  let queryRules = 0; let formRules = 0; let uriRules = 0;
+  const search = validatedQueryRequest<SearchRequest, bstring>(inputSearchRequest(),
+    (context: Context, input: SearchRequest): Result<bstring[]> => { queryRules++; return ok([]); },
+    (context: Context, input: SearchRequest): Result<void> => { context.json(200, input); return ok(); })?;
+  app.getResult("/search", search);
+  const draft = validatedFormRequest<DraftRequest, bstring>(inputDraftRequest(),
+    (context: Context, input: DraftRequest): Result<bstring[]> => {
+      formRules++;
+      if (len(input.title) == 0) { return ok(["title_required"]); }
+      return ok([]);
+    },
+    (context: Context, input: DraftRequest, issues: bstring[]): Result<void> => { return context.validate(issues); },
+    (context: Context, input: DraftRequest): Result<void> => { context.json(200, input); return ok(); })?;
+  app.postResult("/form", draft);
+  app.putResult("/form", draft);
+  app.patchResult("/form", draft);
+  app.getResult("/form", draft);
+  const forms = app.group("/drafts");
+  forms.csrfForm(defaultFormCSRFOptions(), (context: Context): Result<bstring> => { return ok("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); })?;
+  forms.postResult("/new", draft);
+  const item = validatedURIRequest<ItemRequest, bstring>(inputItemRequest(),
+    (context: Context, input: ItemRequest): Result<bstring[]> => { uriRules++; return ok([]); },
+    (context: Context, input: ItemRequest): Result<void> => { context.json(200, input); return ok(); })?;
+  app.getResult("/items/:id/:part/:active/:ratio/:title", item);
+  const label = validatedQueryRequest<LabelRequest, bstring>(inputLabelRequest(),
+    (context: Context, input: LabelRequest): Result<bstring[]> => { return ok([]); },
+    (context: Context, input: LabelRequest): Result<void> => { context.json(200, input); return ok(); })?;
+  app.getResult("/labels", label);
+  // A reader must reject use with a different transport.
+  const mismatch = validatedQueryRequest<DraftRequest, bstring>(inputDraftRequest(),
+    (context: Context, input: DraftRequest): Result<bstring[]> => { formRules++; return ok([]); },
+    (context: Context, input: DraftRequest): Result<void> => { context.status(200); return ok(); })?;
+  app.getResult("/wrong-source", mismatch);
+  const client = app.testClient();
+  const query = client.get("/search?term=hello%20world&limit=3&total=-9223372036854775808&id=18446744073709551615&ratio=1.25&active=true&unrelated=ignored")?;
+  if (query.status() != 200 || !strings.Contains(query.body(), "\"term\":\"hello world\"") || !strings.Contains(query.body(), "\"limit\":3") || !strings.Contains(query.body(), "\"total\":-9223372036854775808") || !strings.Contains(query.body(), "\"id\":18446744073709551615") || !strings.Contains(query.body(), "\"ratio\":1.25") || !strings.Contains(query.body(), "\"active\":true") || strings.Contains(query.body(), "unrelated")) {
+    return fail(errors.New("query request lost fields or scalar types"));
+  }
+  const fresh = client.get("/search?term=next")?;
+  if (fresh.status() != 200 || !strings.Contains(fresh.body(), "\"limit\":0") || !strings.Contains(fresh.body(), "\"active\":false")) { return fail(errors.New("query storage was shared")); }
+  const labelResponse = client.get("/labels?name=%E3%81%82")?;
+  if (labelResponse.status() != 200 || !strings.Contains(labelResponse.body(), "あ")) { return fail(errors.New("text-only query was not decoded")); }
+  for (const suffix of ["term=a&term=b", "term=%FF", "term=%zz", "limit=1.5", "id=-1", "id=18446744073709551616", "total=9223372036854775808", "ratio=NaN", "ratio=Inf", "ratio=1e999", "ratio=bad", "active=invalid"]) {
+    const invalid = client.get("/search?" + suffix)?;
+    if (invalid.status() != 400) { return fail(errors.New("invalid query reached rules")); }
+  }
+  if (queryRules != 2) { return fail(errors.New("failed query conversion invoked rules")); }
+  let headers = makeMap[bstring, bstring]();
+  headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8";
+  const form = client.request("POST", "/form?title=QUERY&count=99", "title=Local&count=4&total=-9&id=8&ratio=2.5&active=false&extra=ignored", headers)?;
+  if (form.status() != 200 || !strings.Contains(form.body(), "\"title\":\"Local\"") || !strings.Contains(form.body(), "\"count\":4") || !strings.Contains(form.body(), "\"total\":-9") || !strings.Contains(form.body(), "\"ratio\":2.5") || strings.Contains(form.body(), "QUERY")) {
+    return fail(errors.New("form body was mixed with query values"));
+  }
+  const missingBody = client.request("POST", "/form?title=QUERY", "", headers)?;
+  if (missingBody.status() != 422) { return fail(errors.New("query supplied a missing form field")); }
+  for (const body of ["title=a&title=b", "title=%FF", "title=%zz", "title=x&count=bad", "title=x&id=-1", "title=x&ratio=NaN", "title=x&ratio=-Inf", "title=x&active=invalid"]) {
+    const invalid = client.request("POST", "/form", body, headers)?;
+    if (invalid.status() != 400) { return fail(errors.New("invalid form reached rules")); }
+  }
+  const oversized = client.request("POST", "/form", "title=" + strings.Repeat("x", 600), headers)?;
+  if (oversized.status() != 413 || formRules != 2) { return fail(errors.New("form body limit or rule staging failed")); }
+  headers["Content-Type"] = "application/json";
+  const wrongType = client.request("POST", "/form", "{\"title\":\"x\"}", headers)?;
+  headers["Content-Type"] = "multipart/form-data; boundary=test";
+  const multipart = client.request("POST", "/form", "--test--", headers)?;
+  if (wrongType.status() != 400 || multipart.status() != 400 || formRules != 2) { return fail(errors.New("form accepted an unsupported content type")); }
+  headers["Content-Type"] = "application/x-www-form-urlencoded";
+  const noToken = client.request("POST", "/drafts/new", "title=x", headers)?;
+  const queryToken = client.request("POST", "/drafts/new?_token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "title=x", headers)?;
+  const csrf = client.request("POST", "/drafts/new", "_token=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&title=with+token", headers)?;
+  if (noToken.status() != 403 || queryToken.status() != 403 || csrf.status() != 200 || !strings.Contains(csrf.body(), "with token") || formRules != 3) {
+    return fail(errors.New("generated form did not preserve CSRF protection"));
+  }
+  const path = client.get("/items/9/-2/true/2.5/Hello%20world?id=999&title=QUERY")?;
+  if (path.status() != 200 || !strings.Contains(path.body(), "\"id\":9") || !strings.Contains(path.body(), "\"part\":-2") || !strings.Contains(path.body(), "\"active\":true") || !strings.Contains(path.body(), "Hello world") || strings.Contains(path.body(), "QUERY")) {
+    return fail(errors.New("URI parameters were mixed with query or lost types"));
+  }
+  for (const path of ["/items/-1/2/true/1/name", "/items/9/bad/true/1/name", "/items/9/2/invalid/1/name", "/items/9/2/true/NaN/name", "/items/9/2/true/1/%FF"]) {
+    const invalid = client.get(path)?;
+    if (invalid.status() != 400) { return fail(errors.New("invalid URI reached rules")); }
+  }
+  const wrongSource = client.get("/wrong-source?title=x")?;
+  if (wrongSource.status() != 400 || uriRules != 1 || formRules != 3) { return fail(errors.New("input source isolation failed")); }
+  for (const method of ["PUT", "PATCH"]) {
+    const changed = client.request(method, "/form", "title=changed&count=2", headers)?;
+    if (changed.status() != 200 || !strings.Contains(changed.body(), "\"count\":2")) { return fail(errors.New("form method was not parsed")); }
+  }
+  const unsupportedMethod = client.request("GET", "/form", "title=ignored", headers)?;
+  const missingType = client.request("POST", "/form", "title=ignored", nil)?;
+  if (unsupportedMethod.status() != 400 || missingType.status() != 400 || formRules != 5) { return fail(errors.New("invalid form method or missing media type reached rules")); }
+  const ignoredQueryBody = client.request("GET", "/search?term=url", "not JSON or form data", headers)?;
+  const ignoredURIBody = client.request("GET", "/items/9/2/true/1/path", "id=999&title=BODY", headers)?;
+  if (ignoredQueryBody.status() != 200 || !strings.Contains(ignoredQueryBody.body(), "\"term\":\"url\"") || queryRules != 3 || ignoredURIBody.status() != 200 || !strings.Contains(ignoredURIBody.body(), "\"id\":9") || strings.Contains(ignoredURIBody.body(), "BODY") || uriRules != 2) {
+    return fail(errors.New("query or URI reader consumed a request body"));
+  }
+  fmt.Println("kranbelk generated request sources integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

@@ -1,0 +1,57 @@
+import { loadRuntimeOptions } from "../app/config";
+import { defaultRuntimeOptions } from "kranbelk";
+import go os from "os";
+import go filepath from "path/filepath";
+import go bytes from "bytes";
+import go errors from "errors";
+import go fmt from "fmt";
+import go time from "time";
+
+function check(): Result<void> {
+  for (const name of ["KRANBELK_ADDRESS", "KRANBELK_READ_TIMEOUT", "KRANBELK_READ_HEADER_TIMEOUT", "KRANBELK_WRITE_TIMEOUT", "KRANBELK_IDLE_TIMEOUT", "KRANBELK_MAX_HEADER_BYTES", "KRANBELK_SHUTDOWN_GRACE"]) {
+    os.Unsetenv(name)?;
+  }
+  const directory = os.MkdirTemp("", "kranbelk-config-")?;
+  defer os.RemoveAll(directory);
+  const path = filepath.Join(directory, ".env");
+  const defaults = loadRuntimeOptions(path, nil)?;
+  if (defaults.server.address != defaultRuntimeOptions().server.address || defaults.shutdownGrace != 10 * time.Second) {
+    return fail(errors.New("missing optional file did not use defaults"));
+  }
+  os.WriteFile(path, bytes.NewBufferString("KRANBELK_ADDRESS=127.0.0.1:9000\nKRANBELK_READ_TIMEOUT=2s\nKRANBELK_SHUTDOWN_GRACE=3s\n").Bytes(), 0o600)?;
+  const fileOptions = loadRuntimeOptions(path, nil)?;
+  if (fileOptions.server.address != "127.0.0.1:9000" || fileOptions.server.readTimeout != 2 * time.Second || fileOptions.shutdownGrace != 3 * time.Second) {
+    return fail(errors.New("file layer was not applied"));
+  }
+  os.Setenv("KRANBELK_ADDRESS", "127.0.0.1:9001")?;
+  const processOptions = loadRuntimeOptions(path, nil)?;
+  if (processOptions.server.address != "127.0.0.1:9001" || processOptions.server.readTimeout != 2 * time.Second) {
+    return fail(errors.New("process layer did not override only present keys"));
+  }
+  let overrides = makeMap[bstring, bstring]();
+  overrides["KRANBELK_ADDRESS"] = "127.0.0.1:9002";
+  overrides["KRANBELK_READ_TIMEOUT"] = "4s";
+  const explicitOptions = loadRuntimeOptions(path, overrides)?;
+  if (explicitOptions.server.address != "127.0.0.1:9002" || explicitOptions.server.readTimeout != 4 * time.Second || os.Getenv("KRANBELK_ADDRESS") != "127.0.0.1:9001") {
+    return fail(errors.New("explicit override precedence or process isolation failed"));
+  }
+  os.Setenv("KRANBELK_ADDRESS", "")?;
+  const [_, emptyError] = loadRuntimeOptions(path, nil);
+  if (emptyError == nil) { return fail(errors.New("present empty address fell back silently")); }
+  os.Unsetenv("KRANBELK_ADDRESS")?;
+  os.WriteFile(path, bytes.NewBufferString("KRANBELK_SHUTDOWN_GRACE=0s\n").Bytes(), 0o600)?;
+  const [_, invalidError] = loadRuntimeOptions(path, nil);
+  if (invalidError == nil) { return fail(errors.New("invalid file configuration was accepted")); }
+  os.WriteFile(path, bytes.NewBufferString("KRANBELK_ADDRESS=\"unterminated\n").Bytes(), 0o600)?;
+  const [_, malformedError] = loadRuntimeOptions(path, nil);
+  if (malformedError == nil) { return fail(errors.New("malformed file was accepted")); }
+  const [_, ioError] = loadRuntimeOptions(directory, nil);
+  if (ioError == nil) { return fail(errors.New("file I/O error was treated as absent file")); }
+  return ok();
+}
+
+function main(): void {
+  const [err] = check();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err); os.Exit(1); }
+  fmt.Println("runtime configuration integration ok");
+}

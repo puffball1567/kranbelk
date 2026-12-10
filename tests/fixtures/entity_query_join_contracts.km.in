@@ -1,0 +1,108 @@
+import { TableRow } from "../app/database_scope";
+function verifyJoinedQueries(teams: TeamRepository, members: MemberRepository, nodes: NodeRepository, database: Database): Result<void> {
+  const owner = teams.createValues(TeamValues { name: "Join A 金木犀' OR 1=1 --" })?;
+  const peer = teams.createValues(TeamValues { name: "Join Z" })?;
+  const a = members.createValues(MemberValues { name: "Join first", nickname: nullable<bstring>("original"), teamID: nullable<uint64>(owner.id) })?;
+  const b = members.createValues(MemberValues { name: "Join second", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const c = members.createValues(MemberValues { name: "Join third", nickname: null, teamID: nullable<uint64>(peer.id) })?;
+  const orphan = members.createValues(MemberValues { name: "Join orphan", nickname: null, teamID: null })?;
+  verifyTableJoins(teams, members, database, owner, a, b)?;
+  const base = members.query().whereIn("id", [a.id, b.id, c.id, orphan.id]);
+  const joined = base.join("team");
+  const selected = joined.where("Team.name", owner.name);
+  const count = selected.count()?; const exists = selected.exists()?;
+  const rows = selected.orderBy("team.id", "desc").get()?;
+  const original = base.count()?; const linked = joined.count()?;
+  const page = selected.page(1, 1)?;
+  if (count != 2 || !exists || len(rows) != 2 || rows[1].id != b.id || rows[1].name != b.name || rows[0].teamID == null || original != 4 || linked != 3 || len(page) != 1 || page[0].id != b.id) { return fail(errors.New("join root shape/count/paging/branching failed")); }
+  const ordered = joined.orderBy("team.name", "desc").get()?;
+  const repeated = selected.join("Team").count()?;
+  const grouped = joined.whereGroup((q) => q.where("team.name", owner.name).orWhere("team.name", peer.name)).count()?;
+  const guarded = joined.where("team.name", owner.name).orWhere("team.name", peer.name).findByID(c.id)?;
+  const related = selected.whereHas("team.members", (q) => q.where("name", b.name)).count()?;
+  if (len(ordered) != 3 || ordered[0].id != c.id || repeated != 2 || grouped != 3 || guarded.id != c.id || related != 2) { return fail(errors.New("join order/groups/ID/EXISTS composition failed")); }
+  const left = base.leftJoin("team");
+  const total = left.count()?; const unlinked = left.whereNull("team.id").first()?;
+  const present = left.whereNotNull("team.id").count()?;
+  if (total != 4 || unlinked.id != orphan.id || present != 3) { return fail(errors.New("left join did not retain nullable relation")); }
+  const loaded = selected.with("team").first()?; const team = loaded.team;
+  if (team == null || team.id != owner.id || team.name != owner.name || loaded.name != a.name || loaded.relationLoaded("team") == false) { return fail(errors.New("join confused root and related class columns")); }
+  loaded.name = "Join saved root"; const saved = members.save(loaded)?;
+  const reloaded = members.findByID(a.id)?; const unchangedTeam = teams.findByID(owner.id)?;
+  const nickname = reloaded.nickname;
+  if (reloaded.name != loaded.name || nickname == null || nickname.value != "original" || unchangedTeam.name != owner.name || loaded.relationLoaded("team")) { return fail(errors.New("joined class save lost scalar fields or altered related class")); }
+  const [_, missingJoin] = base.where("team.name", owner.name).count();
+  const [_, missingRelation] = base.join("missing").count();
+  const [_, collection] = teams.query().join("members").count();
+  const [_, invalidPath] = base.join("team;DROP TABLE users").count();
+  const [_, invalidColumn] = joined.where("team.name;DROP", owner.name).count();
+  const [_, wrongType] = joined.where("team.name", true).count();
+  const [_, conflict] = joined.leftJoin("Team").count();
+  const [_, emptyInvalid] = joined.where("id", 0).where("team.missing", true).exists();
+  if (missingJoin == nil || missingRelation == nil || collection == nil || invalidPath == nil || invalidColumn == nil || wrongType == nil || conflict == nil || emptyInvalid == nil) { return fail(errors.New("invalid join/path/column/type was ignored")); }
+  const transient = members.query().join("team").where("name", "Join transient").where("team.name", owner.name);
+  const rollback = errors.New("join rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const temporary = members.createValues(MemberValues { name: "Join transient", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+    const inside = transient.with("team").first()?;
+    if (inside.id != temporary.id || inside.name != temporary.name || inside.team == null) { return fail(errors.New("join escaped current transaction")); }
+    return fail(rollback);
+  });
+  const after = transient.exists()?;
+  if (!errors.Is(failure, rollback) || after) { return fail(errors.New("reused joined query escaped rollback")); }
+  const root = nodes.createValues(NodeValues { label: "Join root", nodeID: null })?;
+  const child = nodes.createValues(NodeValues { label: "Join child", nodeID: nullable<uint64>(root.id) })?;
+  const leaf = nodes.createValues(NodeValues { label: "Join leaf", nodeID: nullable<uint64>(child.id) })?;
+  const tree = nodes.query().whereIn("id", [root.id, child.id, leaf.id]);
+  const nested = tree.leftJoin("parent").leftJoin("parent.parent");
+  const deep = nested.where("parent.parent.label", root.label).first()?;
+  const nestedOrder = nested.orderBy("parent.parent.label", "asc");
+  const nestedStart = nestedOrder.cursorPage(1, "")?;
+  const nestedEnd = nestedOrder.cursorPage(2, nestedStart.nextCursor)?;
+  if (len(nestedStart.items) != 1 || len(nestedEnd.items) != 2 || nestedStart.items[0].id != leaf.id || nestedEnd.items[0].id != root.id || nestedEnd.items[1].id != child.id || nestedEnd.hasMore) { return fail(errors.New("nested joined cursor resolved the wrong alias or NULL sort key")); }
+  const roots = tree.leftJoin("parent").whereNull("parent.id").first()?;
+  const mixed = tree.leftJoin("parent").join("parent.parent").count()?;
+  const deepCount = tree.leftJoin("parent.parent.parent.parent.parent.parent.parent.parent").count()?;
+  const [_, tooDeep] = tree.join("parent.parent.parent.parent.parent.parent.parent.parent.parent").count();
+  if (deep.id != leaf.id || deep.label != leaf.label || roots.id != root.id || mixed != 1 || deepCount != 3 || tooDeep == nil) { return fail(errors.New("nested/self join aliases/depth/kinds failed")); }
+  nodes.deleteByID(leaf.id)?; nodes.deleteByID(child.id)?; nodes.deleteByID(root.id)?;
+  members.deleteByID(a.id)?; members.deleteByID(b.id)?; members.deleteByID(c.id)?; members.deleteByID(orphan.id)?;
+  teams.deleteByID(owner.id)?; teams.deleteByID(peer.id)?;
+  return ok();
+}
+
+struct TableJoinView { public teamName: bstring; public memberName: *bstring; }
+
+function tableJoinView(row: TableRow): Result<TableJoinView> {
+  const teamName = row.text("team_name")?; const memberName = row.nullableText("member_name")?;
+  return ok(TableJoinView { teamName: teamName, memberName: memberName });
+}
+
+function verifyTableJoins(teams: TeamRepository, members: MemberRepository, database: Database, owner: Team, first: Member, second: Member): Result<void> {
+  const base = database.table("kranbelk_relation_teams", "t");
+  const joined = base.join("kranbelk_relation_members", "m", "t.id", "m.team_id").where("t.name", owner.name);
+  const projection = joined.selectAs("t.name", "team_name").selectAs("m.name", "member_name").orderBy("m.id", "asc");
+  const result: TableJoinView[] = projection.get<TableJoinView>(tableJoinView)?;
+  const page = projection.page<TableJoinView>(1, 1, tableJoinView)?;
+  const count = joined.count()?; const teamCount = base.where("t.name", owner.name).count()?;
+  if (len(result) != 2 || len(page) != 1 || count != 2 || teamCount != 1) { return fail(errors.New("table join changed row cardinality, independent plans or paging")); }
+  const joinedMember = result[0].memberName; const pageMember = page[0].memberName;
+  if (result[0].teamName != owner.name || joinedMember == nil || *joinedMember != first.name || pageMember == nil || *pageMember != second.name) { return fail(errors.New("table join mapped the wrong DTO fields")); }
+  const emptyTeam = teams.createValues(TeamValues { name: "Join missing member" })?;
+  const empty = base.leftJoin("kranbelk_relation_members", "m", "t.id", "m.team_id").where("t.id", emptyTeam.id).whereNull("m.id").selectAs("t.name", "team_name").selectAs("m.name", "member_name").get<TableJoinView>(tableJoinView)?;
+  if (len(empty) != 1 || empty[0].teamName != emptyTeam.name || empty[0].memberName != nil) { return fail(errors.New("table LEFT JOIN lost its NULL projection")); }
+  teams.deleteByID(emptyTeam.id)?;
+  const [_, badAlias] = joined.selectAs("m.name", "missing_field").get<TableJoinView>(tableJoinView);
+  const [_, badColumn] = base.join("kranbelk_relation_members", "m", "t.id", "m.team_id; DROP").count();
+  if (badAlias == nil || badColumn == nil) { return fail(errors.New("table join ignored a bad column or DTO alias")); }
+  const rollback = errors.New("table join rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const temporary = members.createValues(MemberValues { name: "Table join transient", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+    const inside = joined.count()?;
+    if (inside != 3) { return fail(errors.New("table query escaped current Entity transaction")); }
+    return fail(rollback);
+  });
+  const after = joined.count()?;
+  if (!errors.Is(failure, rollback) || after != 2) { return fail(errors.New("table query retained a rolled-back session")); }
+  return ok();
+}

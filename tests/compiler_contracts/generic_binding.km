@@ -1,0 +1,11 @@
+import go encoding from "encoding/json";
+
+// Negative control: opaque writes into arbitrary *T remain rejected.
+// staged_input.km verifies fresh raw reading and checked native publication.
+function decode<T>(payload: byte[], target: *T): Result<void> {
+  const err = encoding.Unmarshal(payload, target);
+  if (err != nil) { return fail(err); }
+  return ok();
+}
+
+function main(): void {}

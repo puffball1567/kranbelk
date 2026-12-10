@@ -1,0 +1,65 @@
+import { Application, Context, RateLimitOptions, SQLDatabase, SQLiteRateLimitStore, createApplication, createSQLiteRateLimitStore, openSQLDatabase, sqliteRateLimitSchema } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go sqlite from "modernc.org/sqlite";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+// Demonstration key only. Real deployments load the same protected random key
+// on every process and keep it stable while persisted budgets are in use.
+const exampleKey = "test-only-shared-quota-key-at-least-32-bytes";
+const policy = RateLimitOptions { namespace: "example/account", limit: 3, window: 10 * time.Minute };
+
+function verifyHTTP(store: SQLiteRateLimitStore): Result<void> {
+  const app = createApplication();
+  app.rateLimit(policy, (context: Context): Result<bstring> => { return ok("demo-account"); }, store.adapter())?;
+  app.get("/protected", (context: Context): void => { context.text(200, "unexpected admission"); });
+  const response = app.testClient().get("/protected")?;
+  if (response.status() != 429 || response.body() != "{\"error\":\"rate_limit_exceeded\"}" || response.header("Cache-Control") != "no-store" || response.header("Retry-After") == "") {
+    return fail(errors.New("shared quota did not stop HTTP work"));
+  }
+  return ok();
+}
+function run(): Result<void> {
+  if (len(os.Args) != 2) { return fail(errors.New("expected init, consume or verify")); }
+  const path = os.Getenv("KRANBELK_SHARED_QUOTA_DB");
+  if (path == "") { return fail(errors.New("example requires an isolated SQLite database path")); }
+  let driver = sqlite.Driver {}; sql.Register("shared-quota-sqlite", &driver);
+  const context = contextpkg.Background();
+  const database = openSQLDatabase(context, "shared-quota-sqlite", path + "?_pragma=busy_timeout(5000)")?;
+  const [failure] = execute(database, context, os.Args[1]);
+  const [closeFailure] = database.close();
+  if (failure != nil || closeFailure != nil) { return fail(errors.Join(failure, closeFailure)); }
+  return ok();
+}
+function execute(database: SQLDatabase, context: contextpkg.Context, action: bstring): Result<void> {
+  if (action == "init") {
+    // This fixture applies explicit migrations, not store construction or serving.
+    return database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+      for (const statement of sqliteRateLimitSchema()) { const [_, failure] = transaction.ExecContext(context, statement); if (failure != nil) { return fail(failure); } }
+      return ok();
+    });
+  }
+  const store = createSQLiteRateLimitStore(database, 64, exampleKey)?;
+  if (action == "consume") {
+    const decision = store.consume(context, policy, "demo-account")?;
+    if (decision.allowed()) { fmt.Println("allowed"); } else { fmt.Println("denied"); }
+    return ok();
+  }
+  if (action == "verify") {
+    const pool = database.native()?;
+    let count: int = 0; let buckets: int = 0;
+    pool.QueryRowContext(context, "SELECT COUNT(*),SUM(count) FROM kranbelk_rate_limit_buckets").Scan(&buckets, &count)?;
+    if (buckets != 1 || count != 3) { return fail(errors.New("multiple processes exceeded or lost shared quota")); }
+    verifyHTTP(store)?;
+    fmt.Println("kranbelk shared SQLite rate limit integration ok");
+    return ok();
+  }
+  return fail(errors.New("unknown shared quota example action"));
+}
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+}

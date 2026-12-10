@@ -1,0 +1,53 @@
+import { createRequestHandler, Application, Context, createApplication, createFrontendBundle, defaultServerOptions } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go filepath from "path/filepath";
+import go signal from "os/signal";
+import go strings from "strings";
+import go syscall from "syscall";
+import go time from "time";
+
+function application(): Result<Application> {
+  const root = os.Getenv("KRANBELK_FRONTEND_ROOT");
+  if (root == "") { return fail(errors.New("KRANBELK_FRONTEND_ROOT must point to examples/frontend-bundle")); }
+  const frontend = createFrontendBundle(filepath.Join(root, "public"))?;
+  const app = createApplication();
+  app.getNamedResult("app.home", "/", createRequestHandler(frontend.index))?;
+  // Client-side pages are registered explicitly; API misses retain their 404.
+  app.getResult("/reports/:id", createRequestHandler(frontend.index));
+  app.get("/api/hello", (context: Context): void => { context.json(200, { message: "Hello from Kranbelk!" }); });
+  app.notFoundResult(createRequestHandler(frontend.serve));
+  return ok(app);
+}
+
+function run(): Result<void> {
+  const app = application()?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const client = app.testClient();
+    const home = client.get("/")?;
+    const page = client.get("/reports/42")?;
+    const script = client.get("/assets/app.js")?;
+    const api = client.get("/api/hello")?;
+    const missing = client.get("/api/missing")?;
+    const unregistered = client.get("/not-registered")?;
+    if (home.status() != 200 || home.body() != page.body() || !strings.Contains(home.body(), "Frontend bundle") || home.header("ETag") == "" || home.header("Cache-Control") != "no-cache") {
+      return fail(errors.New("frontend page routes did not serve the snapshot"));
+    }
+    if (script.status() != 200 || !strings.Contains(script.body(), "textContent") || script.header("X-Content-Type-Options") != "nosniff" || api.status() != 200 || missing.status() != 404 || unregistered.status() != 404) {
+      return fail(errors.New("frontend assets and API routing were not isolated"));
+    }
+    fmt.Println("kranbelk frontend bundle integration ok");
+    return ok();
+  }
+  const server = app.server(defaultServerOptions("127.0.0.1:8080"))?;
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return server.runUntil(context, 10 * time.Second);
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

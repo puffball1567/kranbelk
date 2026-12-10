@@ -1,0 +1,602 @@
+import { createApplication, createKernel, defaultOutboxOptions, BatchOptions, Context, Job, Kernel, listSQLBatchProgress, readSQLBatchProgress, runBatch, SQLBatchChunk, SQLBatchJobOptions, SQLBatchOptions, SQLBatchPageOptions, SQLBatchProgress, SQLDialect, sqlBatchSchema, runSQLBatch } from "kranbelk";
+import { createSQLJobOutbox, sqlOutboxSchema } from "github.com/puffball1567/kranbelk/adapters/sql-outbox";
+import { configureDatabase, databaseKey, ormKey } from "../app/database";
+import { Database, Transaction, databaseSessionKey, databaseCommitted, databaseDeliveryFailed } from "../app/database_scope";
+import { Account, AccountValues, accountFromValues } from "../app/entities/account";
+import { AccountRepository, AccountRepositoryKey, provideAccountRepository } from "../app/repositories/account_repository";
+import { Empty, EmptyValues } from "../app/entities/empty";
+import { EmptyRepository } from "../app/repositories/empty_repository";
+import { Profile } from "../app/entities/admin/profile";
+import { ProfileRepository } from "../app/repositories/admin/profile_repository";
+import go adapter from "github.com/puffball1567/kranbelk/adapters/gorm";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go gorm from "gorm.io/gorm";
+import go models from "example.com/entity-check/orm-models";
+import go admin from "example.com/entity-check/orm-models/admin";
+import go os from "os";
+import go time from "time";
+import go strings from "strings";
+import go strconv from "strconv";
+
+function values(name: bstring): AccountValues {
+  return AccountValues { name: name, active: false, count: 0, score: 0, total: 0, balance: 0, joinedAt: time.Unix(1700000000, 0).UTC(), data: nil };
+}
+
+function exercise(repository: AccountRepository, orm: *gorm.DB): Result<void> {
+  const context = contextpkg.Background();
+  let data: byte[] = [65, 66];
+  const entity = accountFromValues(AccountValues { name: "Alice", active: true, count: 3, score: 2.5, total: 9, balance: -7, joinedAt: time.Unix(1700000000, 0).UTC(), data: data });
+  data[0] = 90;
+  const created = repository.save(entity)?;
+  if (created != entity || entity.id == 0 || entity.createdAt.IsZero() || entity.updatedAt.IsZero() || entity.data[0] != 65) { return fail(errors.New("creation lost Entity identity, metadata, or value isolation")); }
+  const loaded = repository.findByID(entity.id)?;
+  const originalCreated = loaded.createdAt;
+  if (loaded == entity || loaded.name != "Alice" || !loaded.active || loaded.count != 3 || loaded.score != 2.5 || loaded.total != 9 || loaded.balance != -7 || !loaded.joinedAt.Equal(entity.joinedAt) || len(loaded.data) != 2) { return fail(errors.New("class Entity did not round trip")); }
+  loaded.name = "";
+  loaded.active = false;
+  loaded.count = 0;
+  loaded.score = 0;
+  loaded.total = 0;
+  loaded.balance = 0;
+  loaded.data = nil;
+  loaded.createdAt = time.Unix(100, 0);
+  const saved = repository.save(loaded)?;
+  if (saved != loaded) { return fail(errors.New("save replaced the caller's Entity")); }
+  const zero = repository.findByID(entity.id)?;
+  if (zero.name != "" || zero.active || zero.count != 0 || zero.score != 0 || zero.total != 0 || zero.balance != 0 || len(zero.data) != 0 || !zero.createdAt.Equal(originalCreated)) { return fail(errors.New("zero values or creation metadata were not preserved")); }
+  const app = createApplication();
+  app.get("/entity", (response: Context): void => { response.json(200, zero); });
+  const response = app.testClient().get("/entity")?;
+  if (response.status() != 200 || !strings.Contains(response.body(), "\"name\":\"\"") || !strings.Contains(response.body(), "\"active\":false")) { return fail(errors.New("loaded class Entity could not be returned as JSON")); }
+  const second = repository.createValues(values("Bob"))?;
+  const third = repository.createValues(values("Carol"))?;
+  const page = repository.page(1, 1)?;
+  if (len(page) != 1 || page[0].id != second.id || page[0].name != "Bob") { return fail(errors.New("Entity pagination lost ordering or mapping")); }
+  const duplicate = accountFromValues(values("Bob"));
+  const [_, duplicateError] = repository.create(duplicate);
+  if (duplicateError == nil || duplicate.id != 0 || !duplicate.createdAt.IsZero()) { return fail(errors.New("failed insert modified Entity metadata")); }
+  const [_, existingError] = repository.create(second);
+  const [_, newUpdateError] = repository.update(new Account());
+  const [_, nilError] = repository.save(null);
+  const [_, nilCreate] = repository.create(null);
+  const [_, nilUpdate] = repository.update(null);
+  const [nilRemove] = repository.remove(null);
+  if (nilCreate == nil || nilUpdate == nil || nilRemove == nil) { return fail(errors.New("repository accepted a missing Entity")); }
+  const [_, invalidPage] = repository.page(0, 0);
+  const [_, missingID] = repository.findByID(0);
+  if (existingError == nil || newUpdateError == nil || nilError == nil || invalidPage == nil || !errors.Is(missingID, gorm.ErrRecordNotFound)) { return fail(errors.New("Entity repository accepted invalid operation")); }
+  const [canceled, cancel] = contextpkg.WithCancel(context);
+  cancel();
+  const canceledRepository = new AccountRepository(orm.WithContext(canceled));
+  const [_, cancelError] = canceledRepository.save(second);
+  if (!errors.Is(cancelError, contextpkg.Canceled)) { return fail(errors.New("Entity save ignored cancellation")); }
+  let missingContext = gorm.DB {};
+  const noContext = new AccountRepository(&missingContext);
+  const [_, contextError] = noContext.page(1, 0);
+  const noDatabase = new AccountRepository(nil);
+  const [_, databaseError] = noDatabase.page(1, 0);
+  if (contextError == nil || databaseError == nil) { return fail(errors.New("repository accepted nil infrastructure")); }
+  // Freeze timestamps so a repeated MySQL update can report zero changed rows.
+  let sessionOptions = gorm.Session { NowFunc: (): time.Time => { return time.Unix(1800000000, 0).UTC(); } };
+  const fixed = orm.Session(&sessionOptions);
+  const fixedRepository = new AccountRepository(fixed);
+  const firstUpdate = fixedRepository.update(second)?;
+  const unchangedUpdate = fixedRepository.update(second)?;
+  if (unchangedUpdate != second) { return fail(errors.New("unchanged update lost Entity")); }
+  const rollback = errors.New("rollback Entity insert");
+  const failed = orm.WithContext(context).Transaction((transaction: *gorm.DB): error => {
+    const transactional = new AccountRepository(transaction);
+    const [_, createError] = transactional.createValues(values("Rollback"));
+    if (createError != nil) { return createError; }
+    return rollback;
+  });
+  if (!errors.Is(failed, rollback)) { return fail(errors.New("Entity repository lost transaction boundary")); }
+  const afterRollback = repository.page(100, 0)?;
+  if (len(afterRollback) != 3) { return fail(errors.New("rolled back Entity remained stored")); }
+  repository.deleteByID(third.id)?;
+  const [_, deletedRead] = repository.findByID(third.id);
+  const [_, deletedSave] = repository.save(third);
+  const [deletedAgain] = repository.deleteByID(third.id);
+  if (!errors.Is(deletedRead, gorm.ErrRecordNotFound) || !errors.Is(deletedSave, gorm.ErrRecordNotFound) || !errors.Is(deletedAgain, gorm.ErrRecordNotFound)) { return fail(errors.New("deleted Entity was recreated or missing errors lost")); }
+  const finalPage = repository.page(100, 0)?;
+  if (len(finalPage) != 2) { return fail(errors.New("save silently inserted a deleted Entity")); }
+  const profiles = new ProfileRepository(orm);
+  const profile = new Profile();
+  profile.title = "namespaced";
+  const createdProfile = profiles.save(profile)?;
+  const loadedProfile = profiles.findByID(profile.id)?;
+  if (loadedProfile.title != "namespaced") { return fail(errors.New("namespaced Entity mapping failed")); }
+  const emptyRepository = new EmptyRepository(orm);
+  const empty = emptyRepository.save(new Empty())?;
+  const updatedEmpty = emptyRepository.update(empty)?;
+  if (updatedEmpty != empty) { return fail(errors.New("metadata-only Entity update failed")); }
+  return ok();
+}
+
+function transactions(repository: AccountRepository, database: Database): Result<void> {
+  const [missingWork] = database.transaction(null);
+  const [missingManualWork] = database.manualTransaction(null);
+  const [missingAfterCommit] = database.afterCommit(null);
+  if (missingWork == nil || missingManualWork == nil || missingAfterCommit == nil) { return fail(errors.New("database accepted a missing transaction callback")); }
+  const context = database.context();
+  const original = repository.page(100, 0)?;
+  const cause = errors.New("managed rollback");
+  const connection = database.connection();
+  let placeholder: bstring = "?";
+  if (os.Getenv("KRANBELK_SQL_BACKEND") == "postgres") { placeholder = "$1"; }
+  let delivered = 0;
+  const [rollbackError] = database.transaction((): Result<void> => {
+    const inserted = repository.createValues(values("managed-ORM"))?;
+    const result = connection.ExecContext(context, "INSERT INTO kranbelk_entity_accounts(name) VALUES (" + placeholder + ")", "managed-SQL")?;
+    database.afterCommit((): Result<void> => { delivered++; return ok(); })?;
+    return fail(cause);
+  });
+  const rolledBack = repository.page(100, 0)?;
+  if (!errors.Is(rollbackError, cause) || len(rolledBack) != len(original) || delivered != 0) { return fail(errors.New("injected Repository and SQL did not roll back together")); }
+  let escaped = false;
+  try {
+    database.transaction((): Result<void> => {
+      const inserted = repository.createValues(values("native-exception"))?;
+      throw cause;
+    })?;
+  } catch (err: error) {
+    if (!errors.Is(err, cause)) { return fail(err); }
+    escaped = true;
+  }
+  const afterException = repository.page(100, 0)?;
+  if (!escaped || len(afterException) != len(original)) { return fail(errors.New("native exception escaped rollback")); }
+  const [unfinished] = database.manualTransaction((transaction: Transaction): Result<void> => {
+    const inserted = repository.createValues(values("forgotten"))?;
+    return ok();
+  });
+  if (unfinished == nil) { return fail(errors.New("manual completion was not required")); }
+  database.manualTransaction((transaction: Transaction): Result<void> => {
+    const inserted = repository.createValues(values("manual-rollback"))?;
+    transaction.rollback()?;
+    const [_, afterRollback] = repository.page(100, 0);
+    if (afterRollback == nil) { return fail(errors.New("operation after rollback was accepted")); }
+    return ok();
+  })?;
+  database.manualTransaction((transaction: Transaction): Result<void> => {
+    const inserted = repository.createValues(values("manual-commit"))?;
+    transaction.commit()?;
+    const [_, afterCommit] = repository.page(100, 0);
+    if (afterCommit == nil) { return fail(errors.New("operation after commit was accepted")); }
+    return ok();
+  })?;
+  const committed = repository.page(100, 0)?;
+  if (len(committed) != len(original) + 1) { return fail(errors.New("manual transaction outcome was wrong")); }
+  const deliveryCause = errors.New("delivery failed");
+  const [deliveryError] = database.transaction((): Result<void> => {
+    const inserted = repository.createValues(values("managed-commit"))?;
+    return database.afterCommit((): Result<void> => { delivered++; return fail(deliveryCause); });
+  });
+  if (!databaseCommitted(deliveryError) || !databaseDeliveryFailed(deliveryError) || !errors.Is(deliveryError, deliveryCause) || delivered != 1) { return fail(errors.New("committed delivery failure was lost")); }
+  const completedPage = repository.page(100, 0)?;
+  if (len(completedPage) != len(original) + 2) { return fail(errors.New("after-commit failure rolled back committed data")); }
+  const [ignoredError] = database.transaction((): Result<void> => {
+    const [_, duplicate] = repository.createValues(values("managed-commit"));
+    if (duplicate == nil) { return fail(errors.New("expected database constraint failure")); }
+    return ok();
+  });
+  if (ignoredError == nil) { return fail(errors.New("caught database failure was committed")); }
+  return ok();
+}
+
+function batchAccounts(kernel: Kernel, repository: AccountRepository): Result<void> {
+  const before = repository.page(100, 0)?;
+  let cursor: bstring = "";
+  let hasMore = true;
+  const context = contextpkg.Background();
+  runBatch<uint64>(context, BatchOptions { chunkSize: 1, parallelism: 2 },
+    (execution: contextpkg.Context, limit: int): Result<uint64[]> => {
+      if (!hasMore) { return ok([]); }
+      const scope = kernel.services().scopeFor(execution)?;
+      defer scope.close();
+      const accounts = scope.get(AccountRepositoryKey)?;
+      const page = accounts.query().cursorPage(limit, cursor)?;
+      cursor = page.nextCursor;
+      hasMore = page.hasMore;
+      let ids: uint64[] = [];
+      for (const account of page.items) { ids = append(ids, account.id); }
+      return ok(ids);
+    },
+    (execution: contextpkg.Context, ids: uint64[]): Result<void> => {
+      const scope = kernel.services().scopeFor(execution)?;
+      defer scope.close();
+      const accounts = scope.get(AccountRepositoryKey)?;
+      const database = scope.get(databaseSessionKey)?;
+      return database.transaction((): Result<void> => {
+        for (const id of ids) {
+          const account = accounts.findByID(id)?;
+          account.count++;
+          const saved = accounts.save(account)?;
+        }
+        return ok();
+      });
+    })?;
+  const after = repository.page(100, 0)?;
+  if (len(after) != len(before) || len(after) < 2) { return fail(errors.New("batch changed the number of accounts")); }
+  for (let index = 0; index < len(after); index++) {
+    if (after[index].id != before[index].id || after[index].count != before[index].count + 1) {
+      return fail(errors.New("batch did not update each account exactly once"));
+    }
+  }
+  const cause = errors.New("rollback batch chunk");
+  const id = after[0].id;
+  const [failed] = runBatch<uint64>(context, BatchOptions { chunkSize: 1, parallelism: 1 },
+    (execution: contextpkg.Context, limit: int): Result<uint64[]> => { return ok([id]); },
+    (execution: contextpkg.Context, ids: uint64[]): Result<void> => {
+      const scope = kernel.services().scopeFor(execution)?;
+      defer scope.close();
+      const accounts = scope.get(AccountRepositoryKey)?;
+      const database = scope.get(databaseSessionKey)?;
+      return database.transaction((): Result<void> => {
+        const account = accounts.findByID(ids[0])?;
+        account.count++;
+        const saved = accounts.save(account)?;
+        return fail(cause);
+      });
+    });
+  const restored = repository.findByID(id)?;
+  if (!errors.Is(failed, cause) || restored.count != after[0].count) {
+    return fail(errors.New("failing batch chunk did not roll back"));
+  }
+  return ok();
+}
+
+function rebuildAccountChunk(repository: AccountRepository, afterID: int64, limit: int): Result<SQLBatchChunk> {
+  const rows = repository.query().whereCompare("id", ">", uint64(afterID)).orderBy("id", "asc").page(limit, 0)?;
+  let lastID: int64 = 0;
+  for (const row of rows) {
+    const account = repository.findByID(row.id)?;
+    account.count++;
+    const saved = repository.save(account)?;
+    lastID = int64(row.id);
+  }
+  return ok(SQLBatchChunk { lastID: lastID, processed: len(rows) });
+}
+
+struct CompetingBatchStep { public progress: SQLBatchProgress; public failure: error; }
+
+function runAccountJobBatch(kernel: Kernel, database: Database, repository: AccountRepository, backend: bstring): Result<void> {
+  const root = kernel.services().resolver()?;
+  const raw = root.get(databaseKey)?;
+  const context = database.context();
+  const statements = sqlOutboxSchema(backend)?;
+  for (const statement of statements) { const installed = database.connection().ExecContext(context, statement)?; }
+  let settings = defaultOutboxOptions();
+  settings.capacity = 2;
+  const outbox = createSQLJobOutbox(raw, backend, settings)?;
+  outbox.configure(context)?;
+  const before = repository.page(100, 0)?;
+  const start = SQLBatchJobOptions { runKey: "account-jobs", chunkSize: 1, expectedLastID: 0 };
+  const process = (afterID: int64, limit: int): Result<SQLBatchChunk> => { return rebuildAccountChunk(repository, afterID, limit); };
+  const nextJob = (lastID: int64): Result<Job> => { return ok(new Job("batch.accounts", strconv.FormatInt(lastID, 10))); };
+
+  const [_, refused] = database.runSQLBatchJobStep(start, process,
+    (lastID: int64): Result<Job> => { return ok(new Job("invalid:job", "")); }, outbox.stage);
+  if (refused == nil) { return fail(errors.New("job batch accepted an invalid successor")); }
+  const absent = database.batchProgress(start.runKey)?;
+  if (absent.found) { return fail(errors.New("failed job staging created a visible checkpoint")); }
+  const rolledBack = repository.findByID(before[0].id)?;
+  if (rolledBack.count != before[0].count) { return fail(errors.New("job staging failure committed a Repository change")); }
+
+  const first = database.runSQLBatchJobStep(start, process, nextJob, outbox.stage)?;
+  if (first.completedItems != 1 || first.done) { return fail(errors.New("job batch did not commit its first chunk")); }
+  const replayed = database.runSQLBatchJobStep(start, process, nextJob, outbox.stage)?;
+  if (replayed.lastID != first.lastID || replayed.completedItems != first.completedItems) {
+    return fail(errors.New("duplicate job advanced the batch"));
+  }
+  let deliveries = 0;
+  const work = (execution: contextpkg.Context, id: bstring, job: Job): Result<void> => {
+    const scope = kernel.services().scopeFor(execution)?;
+    defer scope.close();
+    const accounts = scope.get(AccountRepositoryKey)?;
+    const db = scope.get(databaseSessionKey)?;
+    const lastID = strconv.ParseInt(job.payload, 10, 64)?;
+    const progress = db.runSQLBatchJobStep(SQLBatchJobOptions { runKey: start.runKey, chunkSize: 1, expectedLastID: lastID },
+      (afterID: int64, limit: int): Result<SQLBatchChunk> => { return rebuildAccountChunk(accounts, afterID, limit); }, nextJob, outbox.stage)?;
+    deliveries++;
+    if (progress.done && progress.completedItems != int64(len(before))) { return fail(errors.New("job batch lost progress")); }
+    return ok();
+  };
+  for (let step = 0; step < len(before); step++) {
+    const delivered = outbox.deliverOne(context, work)?;
+    if (!delivered) { return fail(errors.New("job batch stopped before completion")); }
+  }
+  const extra = outbox.deliverOne(context, work)?;
+  if (extra || deliveries != len(before)) { return fail(errors.New("job batch delivered duplicate successors")); }
+  const finished = database.batchProgress(start.runKey)?;
+  if (!finished.found || !finished.progress.done || finished.progress.completedItems != int64(len(before))) {
+    return fail(errors.New("progress lookup lost the completed job batch"));
+  }
+  const after = repository.page(100, 0)?;
+  for (let index = 0; index < len(before); index++) {
+    if (after[index].id != before[index].id || after[index].count != before[index].count + 1) {
+      return fail(errors.New("job batch did not update each account once"));
+    }
+  }
+  const removedJobs = database.connection().ExecContext(context, "DROP TABLE kranbelk_sql_job_outbox")?;
+  const removedSettings = database.connection().ExecContext(context, "DROP TABLE kranbelk_sql_outbox_settings")?;
+  return ok();
+}
+
+function competeServerBatch(kernel: Kernel, database: Database, repository: AccountRepository, dialect: bstring): Result<void> {
+  const [context, cancel] = contextpkg.WithTimeout(database.context(), 5 * time.Second);
+  defer cancel();
+  const options = SQLBatchOptions { runKey: "competing-workers", chunkSize: 1, maxChunks: 1 };
+  const connection = database.connection();
+  let blockedQuery = "SELECT EXISTS (SELECT 1 FROM information_schema.PROCESSLIST " +
+    "WHERE DB=DATABASE() AND ID<>CONNECTION_ID() AND LOCATE('INSERT INTO kranbelk_batch_checkpoints', INFO)=1)";
+  if (dialect == "postgres") {
+    const reserved = connection.ExecContext(context,
+      "INSERT INTO kranbelk_batch_checkpoints (run_key,last_id,completed_items,complete) VALUES ($1,0,0,FALSE)", options.runKey)?;
+    blockedQuery = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' " +
+      "AND strpos(query, 'SELECT last_id,completed_items,complete FROM kranbelk_batch_checkpoints')=1)";
+  }
+  const before = repository.page(100, 0)?;
+  const entered = goChannel[int64](2);
+  const release = goChannel[boolean](1);
+  const results = goChannel[CompetingBatchStep](2);
+  const run = (): Result<SQLBatchProgress> => {
+    const scope = kernel.services().scopeFor(context)?;
+    defer scope.close();
+    const accounts = scope.get(AccountRepositoryKey)?;
+    const workerDatabase = scope.get(databaseSessionKey)?;
+    return workerDatabase.runSQLBatch(options, (afterID: int64, limit: int): Result<SQLBatchChunk> => {
+      entered <- afterID;
+      if (afterID == 0) {
+        select {
+          case <-release {}
+          case <-context.Done() { return fail(context.Err()); }
+        }
+      }
+      return rebuildAccountChunk(accounts, afterID, limit);
+    });
+  };
+  const worker = (): void => {
+    const [progress, failure] = run();
+    results <- CompetingBatchStep { progress: progress, failure: failure };
+  };
+  go worker();
+  select {
+    case <-entered {}
+    case <-context.Done() { return fail(context.Err()); }
+  }
+  const observerScope = kernel.services().scopeFor(context)?;
+  defer observerScope.close();
+  const observer = observerScope.get(databaseSessionKey)?;
+  const during = observer.batchProgress(options.runKey)?;
+  if (during.found != (dialect == "postgres") || during.progress.lastID != 0) {
+    return fail(errors.New("progress lookup saw an uncommitted checkpoint"));
+  }
+  const visible = observer.batchPage(SQLBatchPageOptions { limit: 3, after: "", state: "unfinished" })?;
+  if (during.found != (len(visible.items) == 1)) { return fail(errors.New("progress listing saw an uncommitted checkpoint")); }
+  const selected = observer.batchStatuses(["Competing-workers", options.runKey])?;
+  if (len(selected) != 2 || selected[0].found || selected[1].found != during.found || selected[1].progress.lastID != 0) {
+    return fail(errors.New("selected progress saw an uncommitted checkpoint"));
+  }
+  go worker();
+  const poll = time.NewTicker(10 * time.Millisecond);
+  defer poll.Stop();
+  let waiting = false;
+  while (!waiting) {
+    select {
+      case <-entered { return fail(errors.New("second SQL worker passed the checkpoint lock")); }
+      case <-context.Done() { return fail(context.Err()); }
+      case <-poll.C {
+        connection.QueryRowContext(context, blockedQuery).Scan(&waiting)?;
+      }
+    }
+  }
+  const independentScope = kernel.services().scopeFor(context)?;
+  defer independentScope.close();
+  const independentDatabase = independentScope.get(databaseSessionKey)?;
+  const independent = independentDatabase.runSQLBatch(SQLBatchOptions { runKey: "Competing-workers", chunkSize: 1, maxChunks: 1 },
+    (afterID: int64, limit: int): Result<SQLBatchChunk> => { return ok(SQLBatchChunk { lastID: 0, processed: 0 }); })?;
+  if (!independent.done || independent.completedItems != 0) { return fail(errors.New("a distinct run key reused a checkpoint")); }
+  release <- true;
+  const [first, firstReceived] = <-results;
+  const [second, secondReceived] = <-results;
+  if (!firstReceived || !secondReceived) { return fail(errors.New("SQL batch worker result channel closed")); }
+  if (first.failure != nil || second.failure != nil) { return fail(errors.Join(first.failure, second.failure)); }
+  if (first.progress.completedItems + second.progress.completedItems != 3 || first.progress.lastID == second.progress.lastID) {
+    return fail(errors.New("SQL workers reused a checkpoint"));
+  }
+  const committed = observer.batchProgress(options.runKey)?;
+  if (!committed.found || committed.progress.completedItems != 2 || committed.progress.done) {
+    return fail(errors.New("progress lookup did not observe committed chunks"));
+  }
+  const after = repository.page(100, 0)?;
+  if (after[0].count != before[0].count + 1 || after[1].count != before[1].count + 1) {
+    return fail(errors.New("competing SQL workers did not update distinct rows"));
+  }
+  return ok();
+}
+
+function resumeAccountBatch(kernel: Kernel, database: Database, repository: AccountRepository, dialect: bstring): Result<void> {
+  let options = SQLBatchOptions { runKey: "rebuild-accounts-42", chunkSize: 1, maxChunks: 1 };
+  const process = (afterID: int64, limit: int): Result<SQLBatchChunk> => {
+    return rebuildAccountChunk(repository, afterID, limit);
+  };
+  if (dialect != "sqlite") {
+    const [_, refused] = database.runSQLiteBatch(options, process);
+    if (refused == nil || !strings.Contains(refused.Error(), "require a SQLite execution")) {
+      return fail(errors.New("non-SQLite execution accepted a SQLite batch"));
+    }
+  }
+
+  const connection = database.connection();
+  const schema = sqlBatchSchema(dialect)?;
+  for (const statement of schema) {
+    const installed = connection.ExecContext(database.context(), statement)?;
+  }
+  const missing = database.batchProgress(options.runKey)?;
+  if (missing.found) { return fail(errors.New("new batch already has a checkpoint")); }
+  const before = repository.page(100, 0)?;
+  if (len(before) < 2) { return fail(errors.New("expected at least two Entity rows for the resumable batch")); }
+  const [nested] = database.transaction((): Result<void> => {
+    const progress = database.runSQLBatch(options, process)?;
+    return ok();
+  });
+  if (!errors.Is(nested, adapter.ErrTransactionActive)) { return fail(errors.New("accepted a nested SQL batch")); }
+  const [nestedRead] = database.transaction((): Result<void> => {
+    const progress = database.batchProgress(options.runKey)?;
+    return ok();
+  });
+  if (!errors.Is(nestedRead, adapter.ErrTransactionActive)) { return fail(errors.New("progress read joined an active transaction")); }
+  const delivery = errors.New("progress delivery failed after commit");
+  const [_, deliveryError] = database.runSQLBatch(options, (afterID: int64, limit: int): Result<SQLBatchChunk> => {
+    if (dialect == "postgres") {
+      let isolation: bstring = "";
+      connection.QueryRowContext(database.context(), "SHOW transaction_isolation").Scan(&isolation)?;
+      if (isolation != "read committed") { return fail(errors.New("wrong PostgreSQL batch isolation")); }
+    }
+    const result = process(afterID, limit)?;
+    database.afterCommit((): Result<void> => { return fail(delivery); })?;
+    return ok(result);
+  });
+  if (!databaseCommitted(deliveryError) || !errors.Is(deliveryError, delivery)) { return fail(errors.New("batch lost its post-commit error")); }
+
+  const cause = errors.New("rollback second Entity batch chunk");
+  const [_, failed] = database.runSQLBatch(options, (afterID: int64, limit: int): Result<SQLBatchChunk> => {
+    const changed = process(afterID, limit)?;
+    return fail(cause);
+  });
+  if (!errors.Is(failed, cause)) { return fail(errors.New("batch lost the callback failure")); }
+  const first = repository.findByID(before[0].id)?;
+  const second = repository.findByID(before[1].id)?;
+  if (first.count != before[0].count + 1 || second.count != before[1].count) {
+    return fail(errors.New("Entity writes did not share the checkpoint transaction"));
+  }
+
+  options.maxChunks = 100;
+  const finished = database.runSQLBatch(options, process)?;
+  if (!finished.done || finished.completedItems != int64(len(before))) { return fail(errors.New("batch lost persisted progress")); }
+  const after = repository.page(100, 0)?;
+  if (len(after) != len(before)) { return fail(errors.New("batch changed Entity count")); }
+  for (let index = 0; index < len(after); index++) {
+    if (after[index].id != before[index].id || after[index].count != before[index].count + 1) {
+      return fail(errors.New("resumed Entity batch did not update each row exactly once"));
+    }
+  }
+  const root = kernel.services().resolver()?;
+  const raw = root.get(databaseKey)?;
+  const observed = readSQLBatchProgress(database.context(), raw, dialect, options.runKey)?;
+  if (!observed.found || !observed.progress.done || observed.progress.lastID != finished.lastID ||
+      observed.progress.completedItems != finished.completedItems) {
+    return fail(errors.New("raw progress lookup did not read the completed Repository batch"));
+  }
+  const selected = database.batchStatuses(["Rebuild-accounts-42", options.runKey])?;
+  if (len(selected) != 2 || selected[0].runKey != "Rebuild-accounts-42" || selected[0].found ||
+      selected[1].runKey != options.runKey || !selected[1].found || !selected[1].progress.done ||
+      selected[1].progress.lastID != finished.lastID || selected[1].progress.completedItems != finished.completedItems) {
+    return fail(errors.New("selected progress did not match the completed batch and missing key"));
+  }
+  const checkpoint = runSQLBatch(database.context(), raw, dialect, options,
+    (context: contextpkg.Context, transaction: *sql.Tx, afterID: int64, limit: int): Result<SQLBatchChunk> => {
+      return fail(errors.New("raw runner repeated a completed Entity batch"));
+    })?;
+  if (!checkpoint.done || checkpoint.lastID != finished.lastID || checkpoint.completedItems != finished.completedItems) {
+    return fail(errors.New("raw runner could not read the Entity checkpoint"));
+  }
+  if (dialect != "sqlite") {
+    const shared = SQLBatchOptions { runKey: "raw-to-repository", chunkSize: 1, maxChunks: 1 };
+    const id = int64(after[0].id);
+    const marker = new SQLDialect(dialect).placeholder(1)?;
+    const initial = runSQLBatch(database.context(), raw, dialect, shared,
+      (context: contextpkg.Context, transaction: *sql.Tx, afterID: int64, limit: int): Result<SQLBatchChunk> => {
+        if (afterID != 0) { return fail(errors.New("new SQL batch already had progress")); }
+        const update = transaction.ExecContext(context, "UPDATE kranbelk_entity_accounts SET count=count+1 WHERE id=" + marker, id)?;
+        const changed = update.RowsAffected()?;
+        if (changed != 1) { return fail(errors.New("raw SQL batch did not update its row")); }
+        return ok(SQLBatchChunk { lastID: id, processed: 1 });
+      })?;
+    const resumed = database.runSQLBatch(shared, (afterID: int64, limit: int): Result<SQLBatchChunk> => {
+      if (afterID != id) { return fail(errors.New("generated Database lost raw SQL progress")); }
+      return ok(SQLBatchChunk { lastID: 0, processed: 0 });
+    })?;
+    if (initial.done || !resumed.done || resumed.completedItems != 1) { return fail(errors.New("SQL checkpoint was not shared")); }
+    competeServerBatch(kernel, database, repository, dialect)?;
+  }
+  runAccountJobBatch(kernel, database, repository, dialect)?;
+  const firstPage = database.batchPage(SQLBatchPageOptions { limit: 1, after: "", state: "completed" })?;
+  if (len(firstPage.items) != 1 || !firstPage.items[0].progress.done || firstPage.nextAfter != firstPage.items[0].runKey) {
+    return fail(errors.New("batch listing lost its next cursor"));
+  }
+  const remaining = listSQLBatchProgress(database.context(), raw, dialect, SQLBatchPageOptions { limit: 100, after: firstPage.nextAfter, state: "completed" })?;
+  if (len(remaining.items) < 1 || remaining.items[0].runKey == firstPage.nextAfter || remaining.nextAfter != "") {
+    return fail(errors.New("batch listing did not advance its cursor"));
+  }
+  const removed = connection.ExecContext(database.context(), "DROP TABLE kranbelk_batch_checkpoints")?;
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  configureDatabase(kernel)?;
+  kernel.add(provideAccountRepository(ormKey))?;
+  const started = kernel.start(contextpkg.Background(), 5 * time.Second)?;
+  const services = kernel.services().scope()?;
+  defer services.close();
+  const orm = services.get(ormKey)?;
+  const repository = services.get(AccountRepositoryKey)?;
+  let row = models.Account {};
+  let empty = models.Empty {};
+  let profile = admin.Profile {};
+  adapter.AutoMigrateModel<models.Account>(orm, &row)?;
+  adapter.AutoMigrateModel<models.Empty>(orm, &empty)?;
+  adapter.AutoMigrateModel<admin.Profile>(orm, &profile)?;
+  const [crudError] = exercise(repository, orm);
+  const database = services.get(databaseSessionKey)?;
+  let workError: error = crudError;
+  if (workError == nil) { const [transactionError] = transactions(repository, database); workError = transactionError; }
+  if (workError == nil) { const [batchError] = batchAccounts(kernel, repository); workError = batchError; }
+  let backend = orm.Dialector.Name();
+  if (backend == "mysql" && os.Getenv("KRANBELK_SQL_BACKEND") == "mariadb") { backend = "mariadb"; }
+  if (workError == nil) { const [resumeError] = resumeAccountBatch(kernel, database, repository, backend); workError = resumeError; }
+  if (workError == nil) {
+    const canceledServices = kernel.services().scope()?;
+    const canceledDatabase = canceledServices.get(databaseSessionKey)?;
+    const canceledRepository = canceledServices.get(AccountRepositoryKey)?;
+    const escapedQuery = canceledRepository.query();
+    const [canceledError] = canceledDatabase.transaction((): Result<void> => {
+      const inserted = canceledRepository.createValues(values("closed-scope"))?;
+      canceledServices.close();
+      return ok();
+    });
+    if (!errors.Is(canceledError, contextpkg.Canceled)) { workError = errors.New("closed execution scope committed"); }
+    const [_, reuseError] = canceledRepository.page(1, 0);
+    const [_, queryReuseError] = escapedQuery.findByID(1);
+    if (!errors.Is(reuseError, contextpkg.Canceled) || !errors.Is(queryReuseError, contextpkg.Canceled)) { workError = errors.New("closed scope Repository or Query escaped to the pool"); }
+  }
+  if (workError == nil) {
+    const [requestContext, cancelRequest] = contextpkg.WithCancel(contextpkg.Background());
+    const requestServices = kernel.services().scopeFor(requestContext)?;
+    const requestRepository = requestServices.get(AccountRepositoryKey)?;
+    const requestQuery = requestRepository.query();
+    cancelRequest();
+    const [_, requestError] = requestRepository.page(1, 0);
+    const [_, requestQueryError] = requestQuery.page(1, 0);
+    requestServices.close();
+    const alive = repository.page(100, 0)?;
+    if (!errors.Is(requestError, contextpkg.Canceled) || !errors.Is(requestQueryError, contextpkg.Canceled) || len(alive) == 0) { workError = errors.New("implicit request context was lost or crossed scope boundaries"); }
+  }
+  const dropProfile = adapter.DropModelTable<admin.Profile>(orm, &profile);
+  const dropEmpty = adapter.DropModelTable<models.Empty>(orm, &empty);
+  const dropRow = adapter.DropModelTable<models.Account>(orm, &row);
+  const [shutdownError] = kernel.shutdown(contextpkg.Background());
+  const combined = errors.Join(workError, dropProfile, dropEmpty, dropRow, shutdownError);
+  if (combined != nil) { return fail(combined); }
+  fmt.Println("class Entity CRUD integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

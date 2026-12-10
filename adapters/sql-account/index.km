@@ -1,0 +1,1254 @@
+import { TimeSource, SQLDatabase, SQLDialect, PasswordCredential, PasswordChangeStore, PasswordResetChallenge, PasswordResetStore, AccountRegistrationStore, AccountRole, AccountRoleStore, RecoveryAddressStore, RecoveryAddressChallenge, PasswordResetRecipient, PasswordResetRecipients, createMemoryPasswordResetRecipients, authenticationRequired } from "github.com/puffball1567/kranbelk";
+import { TOTPStore, TOTPFactor, validateTOTPSecret, credentialsChanged } from "github.com/puffball1567/kranbelk";
+import { TOTPVerification, RecoveryCodeStore, createRecoveryCodes, recoveryCodeDigest } from "github.com/puffball1567/kranbelk";
+import { TOTPOptions, defaultTOTPOptions, createTOTPSecret, createTOTPVerifierWithClock } from "github.com/puffball1567/kranbelk";
+import { SecurityAction, SecurityOutcome, SecurityEvent, SecurityEventStore, SecurityEventContext, createSecurityAuditorWithClock } from "github.com/puffball1567/kranbelk";
+import { OutboxOptions, outboxFull, outboxLeaseLost, outboxFailureChanged } from "github.com/puffball1567/kranbelk";
+import go net from "net";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go random from "crypto/rand";
+import go sha256 from "crypto/sha256";
+import go subtle from "crypto/subtle";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go regexp from "regexp";
+import go strings from "strings";
+import go time from "time";
+import go utf8 from "unicode/utf8";
+
+export alias SQLAccountNoticeDelivery = (context: contextpkg.Context, event: SecurityEvent) => Result<void>;
+export alias SQLTOTPVerifier = (subject: bstring, code: bstring) => Result<TOTPVerification>;
+export alias SQLTOTPSecretResolver = (subject: bstring, version: bstring) => Result<bstring>;
+
+const versionPattern = regexp.MustCompile("^[A-Z2-7]{52}$");
+const digestPattern = regexp.MustCompile("^[0-9a-f]{64}$");
+
+function validText(value: bstring, maximum: int): boolean {
+  return len(value) > 0 && len(value) <= maximum && utf8.ValidString(value) && !strings.ContainsRune(value, 0);
+}
+function validSubject(value: bstring): boolean { return validText(value, 512) && strings.TrimSpace(value) == value; }
+function validRole(value: bstring): boolean { return validText(value, 128) && strings.TrimSpace(value) == value; }
+function reference(subject: bstring): bstring {
+  return fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.v1:" + subject).Bytes()));
+}
+function validExpiry(expires: time.Time): boolean {
+  return expires.Year() >= 1970 && expires.Year() <= 9998 && expires.Equal(expires.Truncate(time.Millisecond));
+}
+
+// Installation belongs to explicit application migrations. The reference is a
+// deterministic index, not encryption: subjects and hashes remain private data.
+export function sqlAccountSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let referenceType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") {
+    referenceType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB";
+  }
+  return ok(["CREATE TABLE kranbelk_sql_accounts (account_ref " + referenceType + " PRIMARY KEY, subject TEXT NOT NULL, password_hash TEXT NOT NULL, account_role TEXT NOT NULL, credential_version " + referenceType + " NOT NULL, reset_digest " + referenceType + " NOT NULL DEFAULT '', reset_expires_ms BIGINT NOT NULL DEFAULT 0, CHECK (length(account_ref)=64), CHECK (length(credential_version)=52), CHECK ((reset_digest='' AND reset_expires_ms=0) OR (length(reset_digest)=64 AND reset_expires_ms>0)))" + engine]);
+}
+
+// Optional extension: existing applications apply this AFTER the base schema.
+// The stable binding prevents a deleted/recreated account from inheriting an
+// orphaned destination left by application-owned account deletion.
+export function sqlAccountRecoverySchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let referenceType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") {
+    referenceType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB";
+  }
+  return ok([
+    "ALTER TABLE kranbelk_sql_accounts ADD COLUMN recovery_binding " + referenceType + " NOT NULL DEFAULT ''",
+    "CREATE TABLE kranbelk_sql_account_recovery (account_ref " + referenceType + " PRIMARY KEY, account_binding " + referenceType + " NOT NULL, confirmed_address TEXT NOT NULL, pending_address TEXT NOT NULL, pending_version " + referenceType + " NOT NULL, pending_digest " + referenceType + " NOT NULL, pending_expires_ms BIGINT NOT NULL, CHECK (length(account_ref)=64), CHECK (length(account_binding)=52), CHECK ((pending_address='' AND pending_version='' AND pending_digest='' AND pending_expires_ms=0) OR (length(pending_address)>0 AND length(pending_version)=52 AND length(pending_digest)=64 AND pending_expires_ms>0)))" + engine
+  ]);
+}
+
+// Operator-provisioned MFA is optional and independent of recovery destinations.
+// Store only a nonsecret factor ID, a configuration fingerprint and a watermark.
+export function sqlAccountTOTPSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let referenceType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") {
+    referenceType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB";
+  }
+  return ok([
+    "ALTER TABLE kranbelk_sql_accounts ADD COLUMN totp_binding " + referenceType + " NOT NULL DEFAULT ''",
+    "CREATE TABLE kranbelk_sql_account_totp (account_ref " + referenceType + " PRIMARY KEY, factor_id " + referenceType + " NOT NULL, secret_fingerprint " + referenceType + " NOT NULL, last_counter BIGINT NOT NULL, CHECK (length(account_ref)=64), CHECK (length(factor_id)=52), CHECK (length(secret_fingerprint)=64), CHECK (last_counter>=-1))" + engine
+  ]);
+}
+
+// Separate generation metadata leaves the externally resolved TOTP factor ID
+// stable. Install after the base/TOTP migrations; recovery email is independent.
+export function sqlAccountRecoveryCodeSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let referenceType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") {
+    referenceType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB";
+  }
+  return ok([
+    "CREATE TABLE kranbelk_sql_account_backup_sets (account_ref " + referenceType + " PRIMARY KEY, factor_id " + referenceType + " NOT NULL, batch_id " + referenceType + " NOT NULL, CHECK (length(account_ref)=64), CHECK (length(factor_id)=52), CHECK (length(batch_id)=52))" + engine,
+    "CREATE TABLE kranbelk_sql_account_backup_codes (account_ref " + referenceType + " NOT NULL, batch_id " + referenceType + " NOT NULL, digest " + referenceType + " NOT NULL, PRIMARY KEY (account_ref,digest), CHECK (length(account_ref)=64), CHECK (length(batch_id)=52), CHECK (length(digest)=64))" + engine
+  ]);
+}
+
+// Sensitive, post-commit return value. There is no persistent plaintext readback.
+export class SQLRecoveryCodeBatch {
+  private values: bstring[];
+  private batch: bstring;
+  private factor: bstring;
+  private credential: bstring;
+  constructor(codes: bstring[], version: bstring, factorVersion: bstring, credentialVersion: bstring) {
+    let owned: bstring[] = []; this.values = append(owned, codes...);
+    this.batch = version; this.factor = factorVersion; this.credential = credentialVersion;
+  }
+  public function codes(): bstring[] { let copied: bstring[] = []; return append(copied, this.values...); }
+  public function version(): bstring { return this.batch; }
+  public function factorVersion(): bstring { return this.factor; }
+  public function credentialVersion(): bstring { return this.credential; }
+}
+
+export function sqlAccountTOTPSetupSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let referenceType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") { referenceType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB"; }
+  return ok(["CREATE TABLE kranbelk_sql_account_totp_setups (account_ref " + referenceType + " PRIMARY KEY, setup_id " + referenceType + " NOT NULL UNIQUE, secret_fingerprint " + referenceType + " NOT NULL, credential_version " + referenceType + " NOT NULL, expires_ms BIGINT NOT NULL, digits INTEGER NOT NULL, skew INTEGER NOT NULL, CHECK (length(account_ref)=64), CHECK (length(setup_id)=52), CHECK (length(secret_fingerprint)=64), CHECK (length(credential_version)=52), CHECK (expires_ms>0), CHECK (digits IN (6,8)), CHECK (skew IN (0,1)))" + engine]);
+}
+export struct SQLTOTPSetupOptions { public lifetime: time.Duration; public totp: TOTPOptions; }
+export function defaultSQLTOTPSetupOptions(): SQLTOTPSetupOptions {
+  return SQLTOTPSetupOptions { lifetime: 15 * time.Minute, totp: defaultTOTPOptions() };
+}
+class PendingTOTP {
+  public id: bstring;
+  public fingerprint: bstring;
+  public credential: bstring;
+  public expires: int64;
+  public digits: int;
+  public skew: int;
+  constructor(id: bstring, fingerprint: bstring, credential: bstring, expires: int64, digits: int, skew: int) {
+    this.id = id; this.fingerprint = fingerprint; this.credential = credential; this.expires = expires; this.digits = digits; this.skew = skew;
+  }
+}
+// Sensitive server return data, not a client DTO. Activation also requires its
+// current, unexpired, subject/credential-bound SQL preparation record.
+export class SQLTOTPSetup {
+  private account: bstring;
+  private factor: bstring;
+  private key: bstring;
+  private deadline: time.Time;
+  private profile: TOTPOptions;
+  constructor(subject: bstring, version: bstring, secret: bstring, expires: time.Time, options: TOTPOptions) {
+    this.account = subject; this.factor = version; this.key = secret; this.deadline = expires; this.profile = options;
+  }
+  public function subject(): bstring { return this.account; }
+  public function version(): bstring { return this.factor; }
+  public function secret(): bstring { return this.key; }
+  public function expires(): time.Time { return this.deadline; }
+  public function options(): TOTPOptions { return this.profile; }
+}
+export struct SQLTOTPReplacement {
+  public setup: SQLTOTPSetup | null;
+  public code: bstring;
+}
+export class SQLTOTPChange {
+  private account: bstring;
+  private factor: bstring;
+  private credential: bstring;
+  private previous: bstring;
+  constructor(subject: bstring, factorVersion: bstring, credentialVersion: bstring, previousFactorVersion: bstring) {
+    this.account = subject; this.factor = factorVersion; this.credential = credentialVersion; this.previous = previousFactorVersion;
+  }
+  public function subject(): bstring { return this.account; }
+  public function factorVersion(): bstring { return this.factor; }
+  public function credentialVersion(): bstring { return this.credential; }
+  public function previousFactorVersion(): bstring { return this.previous; }
+}
+
+function totpFingerprint(subject: bstring, secret: bstring): bstring {
+  return fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.sql-account.totp.v1:" + reference(subject) + ":" + secret).Bytes()));
+}
+
+class TOTPRecord {
+  public binding: bstring;
+  public id: bstring;
+  public fingerprint: bstring;
+  public counter: int64;
+  constructor(binding: bstring, id: bstring, fingerprint: bstring, counter: int64) {
+    this.binding = binding; this.id = id; this.fingerprint = fingerprint; this.counter = counter;
+  }
+}
+
+function checkMailbox(value: bstring): Result<void> {
+  const checked = createMemoryPasswordResetRecipients([new PasswordResetRecipient("validation", value, "validation")])?;
+  return ok();
+}
+
+class RecoveryRecord {
+  public binding: bstring;
+  public address: bstring;
+  public pending: bstring;
+  public version: bstring;
+  public digest: bstring;
+  public expires: int64;
+  constructor(binding: bstring, address: bstring, pending: bstring, version: bstring, digest: bstring, expires: int64) {
+    this.binding = binding; this.address = address; this.pending = pending; this.version = version; this.digest = digest; this.expires = expires;
+  }
+}
+
+function checkedRecovery(binding: bstring, address: bstring, pending: bstring, version: bstring, digest: bstring, expires: int64): Result<RecoveryRecord> {
+  if (!versionPattern.MatchString(binding)) { return fail(errors.New("SQL account recovery store returned an invalid binding")); }
+  if (address != "") { checkMailbox(address)?; }
+  if (pending == "") {
+    if (version != "" || digest != "" || expires != 0) { return fail(errors.New("SQL account recovery store returned an invalid empty proof")); }
+  } else {
+    checkMailbox(pending)?;
+    if (!versionPattern.MatchString(version) || !digestPattern.MatchString(digest) || expires <= 0 || !validExpiry(time.UnixMilli(expires))) { return fail(errors.New("SQL account recovery store returned an invalid proof")); }
+  }
+  return ok(new RecoveryRecord(binding, address, pending, version, digest, expires));
+}
+
+class AccountRecord {
+  public subject: bstring;
+  public hash: bstring;
+  public role: bstring;
+  public version: bstring;
+  public digest: bstring;
+  public expires: int64;
+  constructor(subject: bstring, hash: bstring, role: bstring, version: bstring, digest: bstring, expires: int64) {
+    this.subject = subject; this.hash = hash; this.role = role; this.version = version; this.digest = digest; this.expires = expires;
+  }
+}
+
+// Optional, changed-event storage. Installation remains an explicit migration.
+export function sqlAccountAuditSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let textType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") { textType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB"; }
+  return ok(["CREATE TABLE kranbelk_sql_account_audit (event_id " + textType + " PRIMARY KEY, occurred_ms BIGINT NOT NULL, action " + textType + " NOT NULL, outcome " + textType + " NOT NULL, actor_ref " + textType + " NOT NULL, subject_ref " + textType + " NOT NULL, source_ref " + textType + " NOT NULL, correlation_ref " + textType + " NOT NULL, key_id " + textType + " NOT NULL, CHECK (length(event_id)=26), CHECK (occurred_ms>=0), CHECK (action IN ('registration','password_change','role_change','password_reset','reset_address_change','reset_address_remove','mfa_recovery_issue','mfa_enable','mfa_replace','mfa_disable')), CHECK (outcome='changed'), CHECK (length(actor_ref) IN (0,64)), CHECK (length(subject_ref)=64), CHECK (length(source_ref) IN (0,64)), CHECK (length(correlation_ref) IN (0,64)), CHECK (length(key_id)=64))" + engine]);
+}
+export struct SQLAccountAuditContext {
+  public actor: bstring;
+  public source: bstring;
+  public correlation: bstring;
+}
+class AccountAuditBinding {
+  public secret: bstring;
+  public details: SQLAccountAuditContext;
+  constructor(secret: bstring, details: SQLAccountAuditContext) { this.secret = secret; this.details = details; }
+}
+
+// A separate immutable event snapshot survives audit-retention cleanup. No raw
+// account identity, credential, factor secret, destination or exception is queued.
+export function sqlAccountNotificationSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let textType: bstring = "VARCHAR(64)"; let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") { textType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; engine = " ENGINE=InnoDB"; }
+  return ok([
+    "CREATE TABLE kranbelk_sql_account_notice_guard (id INTEGER PRIMARY KEY CHECK (id=1))" + engine,
+    "INSERT INTO kranbelk_sql_account_notice_guard (id) VALUES (1)",
+    "CREATE TABLE kranbelk_sql_account_notices (event_id " + textType + " PRIMARY KEY, occurred_ms BIGINT NOT NULL CHECK (occurred_ms>=0), action " + textType + " NOT NULL, outcome " + textType + " NOT NULL CHECK (outcome='changed'), actor_ref " + textType + " NOT NULL, subject_ref " + textType + " NOT NULL, source_ref " + textType + " NOT NULL, correlation_ref " + textType + " NOT NULL, key_id " + textType + " NOT NULL, available_ms BIGINT NOT NULL CHECK (available_ms>=0), attempts INTEGER NOT NULL CHECK (attempts BETWEEN 0 AND 10), max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND 10), retry_ms BIGINT NOT NULL CHECK (retry_ms BETWEEN 0 AND 3600000), state " + textType + " NOT NULL CHECK (state IN ('pending','leased','failed')), lease_token " + textType + " NOT NULL, lease_until_ms BIGINT NOT NULL CHECK (lease_until_ms>=0), " + notificationFailureColumn(backend) + ", CHECK (length(event_id)=26), CHECK (length(actor_ref) IN (0,64)), CHECK (length(subject_ref)=64), CHECK (length(source_ref) IN (0,64)), CHECK (length(correlation_ref) IN (0,64)), CHECK (length(key_id)=64), CHECK (attempts<=max_attempts), CHECK ((state='leased' AND length(lease_token)=26 AND lease_until_ms>0) OR (state<>'leased' AND lease_token='' AND lease_until_ms=0)))" + engine,
+    "CREATE INDEX kranbelk_sql_account_notices_ready ON kranbelk_sql_account_notices (state,available_ms,event_id)",
+  ]);
+}
+function notificationFailureColumn(backend: bstring): bstring {
+  let textType: bstring = "VARCHAR(64)";
+  if (backend == "mysql" || backend == "mariadb") { textType = "VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin"; }
+  return "failure_version " + textType + " NOT NULL DEFAULT '' CHECK (length(failure_version) IN (0,52))";
+}
+export function sqlAccountNotificationFailureSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  return ok(["ALTER TABLE kranbelk_sql_account_notices ADD COLUMN " + notificationFailureColumn(backend)]);
+}
+export class SQLAccountEventFailure {
+  private identifier: bstring;
+  private operation: bstring;
+  private number: int;
+  private maximum: int;
+  private occurred: time.Time;
+  private generation: bstring;
+  constructor(id: bstring, action: bstring, attempts: int, maxAttempts: int, at: time.Time, version: bstring) {
+    this.identifier = id; this.operation = action; this.number = attempts; this.maximum = maxAttempts; this.occurred = at; this.generation = version;
+  }
+  public function id(): bstring { return this.identifier; }
+  public function action(): bstring { return this.operation; }
+  public function attempts(): int { return this.number; }
+  public function maxAttempts(): int { return this.maximum; }
+  public function at(): time.Time { return this.occurred; }
+  public function version(): bstring { return this.generation; }
+}
+const eventIDPattern = regexp.MustCompile("^[A-Z2-7]{26}$");
+const eventActionPattern = regexp.MustCompile("^(registration|password_change|role_change|password_reset|reset_address_change|reset_address_remove|mfa_recovery_issue|mfa_enable|mfa_replace|mfa_disable)$");
+function validEventReference(value: bstring): boolean { return value == "" || digestPattern.MatchString(value); }
+function checkNoticeEvent(event: SecurityEvent): Result<void> {
+  if (event == nil || !eventIDPattern.MatchString(event.id()) || event.at().Unix() < 0 || event.at().Year() > 9998 || !eventActionPattern.MatchString(event.action()) || event.outcome() != "changed" || !validEventReference(event.actor()) || !digestPattern.MatchString(event.subject()) || !validEventReference(event.source()) || !validEventReference(event.correlation()) || !digestPattern.MatchString(event.keyID())) { return fail(errors.New("SQL account notification event is invalid")); }
+  return ok();
+}
+export class SQLAccountEventLease {
+  private item: SecurityEvent;
+  private owner: bstring;
+  private number: int;
+  private until: time.Time;
+  constructor(event: SecurityEvent, token: bstring, attempt: int, expires: time.Time) { this.item = event; this.owner = token; this.number = attempt; this.until = expires; }
+  public function event(): SecurityEvent { return this.item; }
+  public function id(): bstring { if (this.item == nil) { return ""; } return this.item.id(); }
+  public function leaseToken(): bstring { return this.owner; }
+  public function attempt(): int { return this.number; }
+  public function expires(): time.Time { return this.until; }
+}
+export struct SQLAccountEventRead { public found: boolean; public lease: SQLAccountEventLease | null; }
+export class SQLAccountEventOutbox {
+  private database: SQLDatabase;
+  private dialect: SQLDialect;
+  private options: OutboxOptions;
+  private clock: () => time.Time;
+  constructor(database: SQLDatabase, dialect: SQLDialect, options: OutboxOptions, clock: () => time.Time) { this.database = database; this.dialect = dialect; this.options = options; this.clock = clock; }
+  private function markers(count: int): Result<bstring[]> {
+    let result: bstring[] = []; for (let index = 1; index <= count; index += 1) { const marker = this.dialect.placeholder(index)?; result = append(result, marker); } return ok(result);
+  }
+  private function now(): Result<int64> {
+    if (this.clock == nil) { return fail(errors.New("SQL account notification requires a clock")); }
+    const at = this.clock().UTC().Truncate(time.Millisecond);
+    if (!validExpiry(at) || !validExpiry(at.Add(time.Hour))) { return fail(errors.New("SQL account notification clock is invalid")); }
+    return ok(at.UnixMilli());
+  }
+  private function lockedNow(context: contextpkg.Context, transaction: *sql.Tx): Result<int64> {
+    if (this.dialect == nil) { return fail(errors.New("SQL account notification requires a dialect")); }
+    if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") {
+      let engines = 0;
+      transaction.QueryRowContext(context, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('kranbelk_sql_account_notice_guard','kranbelk_sql_account_notices') AND ENGINE='InnoDB'").Scan(&engines)?;
+      if (engines != 2) { return fail(errors.New("SQL account notification tables must use InnoDB")); }
+    }
+    const locked = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notice_guard SET id=id WHERE id=1")?;
+    let guard = 0; transaction.QueryRowContext(context, "SELECT id FROM kranbelk_sql_account_notice_guard WHERE id=1").Scan(&guard)?;
+    if (guard != 1) { return fail(errors.New("SQL account notification guard is invalid")); }
+    return this.now();
+  }
+  private function transaction(context: contextpkg.Context, work: (transaction: *sql.Tx) => Result<void>): Result<void> {
+    if (context == nil || this.database == nil || this.dialect == nil || this.clock == nil) { return fail(errors.New("SQL account notification requires database, dialect, context and clock")); }
+    if (this.dialect.backend() == "sqlite") { return this.database.withTransaction(context, nil, work); }
+    const options = sql.TxOptions { Isolation: sql.LevelReadCommitted }; return this.database.withTransaction(context, &options, work);
+  }
+  // Low-level staging uses the caller's transaction. withNotifications binds it
+  // internally to the owning account database; no network work occurs here.
+  public function stage(context: contextpkg.Context, transaction: *sql.Tx, event: SecurityEvent): Result<void> {
+    if (context == nil || transaction == nil) { return fail(errors.New("SQL account notification staging requires context and transaction")); }
+    checkNoticeEvent(event)?; const now = this.lockedNow(context, transaction)?;
+    let count = 0; transaction.QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_sql_account_notices").Scan(&count)?;
+    if (count >= this.options.capacity) { return fail(outboxFull()); }
+    const marker = this.markers(12)?; let prefix: bstring[] = [];
+    for (let index = 0; index < 10; index += 1) { prefix = append(prefix, marker[index]); }
+    const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_notices (event_id,occurred_ms,action,outcome,actor_ref,subject_ref,source_ref,correlation_ref,key_id,available_ms,attempts,max_attempts,retry_ms,state,lease_token,lease_until_ms) VALUES (" + strings.Join(prefix, ",") + ",0," + marker[10] + "," + marker[11] + ",'pending','',0)", event.id(), event.at().UnixMilli(), event.action(), event.outcome(), event.actor(), event.subject(), event.source(), event.correlation(), event.keyID(), now, this.options.maxAttempts, this.options.retryDelay.Milliseconds())?;
+    const changed = inserted.RowsAffected()?; if (changed != 1) { return fail(errors.New("SQL account notification was not persisted")); } return ok();
+  }
+  private function expireExhausted(context: contextpkg.Context, transaction: *sql.Tx, now: int64): Result<void> {
+    const marker = this.dialect.placeholder(1)?;
+    const failed = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notices SET state='failed',lease_token='',lease_until_ms=0 WHERE state='leased' AND lease_until_ms <= " + marker + " AND attempts>=max_attempts", now)?; return ok();
+  }
+  public function claim(context: contextpkg.Context): Result<SQLAccountEventRead> {
+    let lease: SQLAccountEventLease | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(5)?;
+      this.expireExhausted(context, transaction, now)?;
+      let id: bstring = ""; let at: int64 = 0; let action: bstring = ""; let outcome: bstring = ""; let actor: bstring = ""; let subject: bstring = ""; let source: bstring = ""; let correlation: bstring = ""; let key: bstring = ""; let attempt = 0;
+      const failure = transaction.QueryRowContext(context, "SELECT event_id,occurred_ms,action,outcome,actor_ref,subject_ref,source_ref,correlation_ref,key_id,attempts FROM kranbelk_sql_account_notices WHERE attempts<max_attempts AND ((state='pending' AND available_ms <= " + marker[0] + ") OR (state='leased' AND lease_until_ms <= " + marker[1] + ")) ORDER BY available_ms,event_id LIMIT 1", now, now).Scan(&id, &at, &action, &outcome, &actor, &subject, &source, &correlation, &key, &attempt);
+      if (errors.Is(failure, sql.ErrNoRows)) { return ok(); } if (failure != nil) { return fail(failure); }
+      const event = new SecurityEvent(id, time.UnixMilli(at).UTC(), action, outcome, actor, subject, source, correlation, key); checkNoticeEvent(event)?;
+      if (attempt < 0 || attempt >= 10) { return fail(errors.New("SQL account notification attempt is invalid")); }
+      const token = random.Text(); const expires = now + this.options.lease.Milliseconds();
+      const claimed = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notices SET state='leased',lease_token=" + marker[0] + ",lease_until_ms=" + marker[1] + ",attempts=attempts+1 WHERE event_id=" + marker[2], token, expires, id)?;
+      const count = claimed.RowsAffected()?; if (count != 1) { return fail(outboxLeaseLost()); }
+      lease = new SQLAccountEventLease(event, token, attempt + 1, time.UnixMilli(expires)); return ok();
+    })?;
+    return ok(SQLAccountEventRead { found: lease != null, lease: lease });
+  }
+  private function checkLease(lease: SQLAccountEventLease | null): Result<SQLAccountEventLease> {
+    if (lease == null || !eventIDPattern.MatchString(lease.id()) || !eventIDPattern.MatchString(lease.leaseToken()) || lease.attempt() < 1 || lease.attempt() > 10) { return fail(errors.New("SQL account notification lease is invalid")); } return ok(lease);
+  }
+  // Renew the stored current owner. Preserve token/attempts and never add a
+  // duration to an old deadline or shorten a longer lease from another worker.
+  public function renew(context: contextpkg.Context, lease: SQLAccountEventLease | null): Result<SQLAccountEventLease> {
+    const owner = this.checkLease(lease)?; let renewed: SQLAccountEventLease | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(4)?;
+      let id: bstring = ""; let at: int64 = 0; let action: bstring = ""; let outcome: bstring = ""; let actor: bstring = ""; let subject: bstring = ""; let source: bstring = ""; let correlation: bstring = ""; let key: bstring = ""; let attempt = 0; let currentUntil: int64 = 0;
+      const failure = transaction.QueryRowContext(context, "SELECT event_id,occurred_ms,action,outcome,actor_ref,subject_ref,source_ref,correlation_ref,key_id,attempts,lease_until_ms FROM kranbelk_sql_account_notices WHERE event_id=" + marker[0] + " AND state='leased' AND lease_token=" + marker[1] + " AND lease_until_ms>" + marker[2], owner.id(), owner.leaseToken(), now).Scan(&id, &at, &action, &outcome, &actor, &subject, &source, &correlation, &key, &attempt, &currentUntil);
+      if (errors.Is(failure, sql.ErrNoRows)) { return fail(outboxLeaseLost()); } if (failure != nil) { return fail(failure); }
+      const event = new SecurityEvent(id, time.UnixMilli(at).UTC(), action, outcome, actor, subject, source, correlation, key); checkNoticeEvent(event)?;
+      if (attempt < 1 || attempt > 10 || !validExpiry(time.UnixMilli(currentUntil))) { return fail(errors.New("SQL account notification lease metadata is invalid")); }
+      let until = now + this.options.lease.Milliseconds(); if (until < currentUntil) { until = currentUntil; }
+      if (until != currentUntil) {
+        const changed = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notices SET lease_until_ms=" + marker[0] + " WHERE event_id=" + marker[1] + " AND state='leased' AND lease_token=" + marker[2] + " AND lease_until_ms>" + marker[3], until, id, owner.leaseToken(), now)?;
+        const count = changed.RowsAffected()?; if (count != 1) { return fail(outboxLeaseLost()); }
+      }
+      renewed = new SQLAccountEventLease(event, owner.leaseToken(), attempt, time.UnixMilli(until)); return ok();
+    })?;
+    const completed = renewed;
+    if (completed == null) { return fail(errors.New("SQL account transaction did not publish its receipt")); }
+    return ok(completed);
+  }
+  public function acknowledge(context: contextpkg.Context, lease: SQLAccountEventLease | null): Result<void> {
+    const owner = this.checkLease(lease)?;
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(3)?;
+      const removed = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_account_notices WHERE event_id=" + marker[0] + " AND state='leased' AND lease_token=" + marker[1] + " AND lease_until_ms>" + marker[2], owner.id(), owner.leaseToken(), now)?;
+      const count = removed.RowsAffected()?; if (count != 1) { return fail(outboxLeaseLost()); } return ok();
+    });
+  }
+  public function retry(context: contextpkg.Context, lease: SQLAccountEventLease | null): Result<void> {
+    const owner = this.checkLease(lease)?;
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(4)?;
+      const updated = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notices SET state=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'pending' END,available_ms=" + marker[0] + "+retry_ms,lease_token='',lease_until_ms=0 WHERE event_id=" + marker[1] + " AND state='leased' AND lease_token=" + marker[2] + " AND lease_until_ms>" + marker[3], now, owner.id(), owner.leaseToken(), now)?;
+      const count = updated.RowsAffected()?; if (count != 1) { return fail(outboxLeaseLost()); } return ok();
+    });
+  }
+  // Metadata only. Legacy failures receive a stable generation under the guard;
+  // successful repair clears it, so a later failure cannot reuse an old receipt.
+  public function failed(context: contextpkg.Context, limit: int): Result<SQLAccountEventFailure[]> {
+    if (limit < 1 || limit > 100) { return fail(errors.New("SQL account notification failure limit must be 1–100")); }
+    let result: SQLAccountEventFailure[] = [];
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(2)?;
+      this.expireExhausted(context, transaction, now)?;
+      const rows = transaction.QueryContext(context, "SELECT event_id,action,attempts,max_attempts,occurred_ms,failure_version FROM kranbelk_sql_account_notices WHERE state='failed' ORDER BY occurred_ms,event_id LIMIT " + marker[0], limit)?;
+      defer rows.Close();
+      let pending: SQLAccountEventFailure[] = [];
+      while (rows.Next()) {
+        let id: bstring = ""; let action: bstring = ""; let attempts = 0; let maximum = 0; let at: int64 = 0; let version: bstring = "";
+        rows.Scan(&id, &action, &attempts, &maximum, &at, &version)?;
+        if (!eventIDPattern.MatchString(id) || !eventActionPattern.MatchString(action) || attempts < 1 || maximum < 1 || maximum > 10 || attempts > maximum || !validExpiry(time.UnixMilli(at)) || (version != "" && !versionPattern.MatchString(version))) { return fail(errors.New("SQL account notification failure metadata is invalid")); }
+        pending = append(pending, new SQLAccountEventFailure(id, action, attempts, maximum, time.UnixMilli(at).UTC(), version));
+      }
+      const failure = rows.Err(); if (failure != nil) { return fail(failure); } rows.Close()?;
+      for (const item of pending) {
+        let version = item.version();
+        if (version == "") {
+          version = random.Text() + random.Text();
+          const adopted = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notices SET failure_version=" + marker[0] + " WHERE event_id=" + marker[1] + " AND state='failed' AND failure_version=''", version, item.id())?;
+          const count = adopted.RowsAffected()?; if (count != 1) { return fail(outboxFailureChanged()); }
+        }
+        result = append(result, new SQLAccountEventFailure(item.id(), item.action(), item.attempts(), item.maxAttempts(), item.at(), version));
+      }
+      return ok();
+    })?;
+    return ok(result);
+  }
+  private function checkFailure(id: bstring, version: bstring): Result<void> {
+    if (!eventIDPattern.MatchString(id) || !versionPattern.MatchString(version)) { return fail(errors.New("SQL account notification failure requires a valid ID and generation")); } return ok();
+  }
+  public function retryFailed(context: contextpkg.Context, id: bstring, version: bstring): Result<void> {
+    this.checkFailure(id, version)?;
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(3)?;
+      const changed = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_notices SET state='pending',attempts=0,available_ms=" + marker[0] + ",lease_token='',lease_until_ms=0,failure_version='' WHERE event_id=" + marker[1] + " AND state='failed' AND failure_version=" + marker[2], now, id, version)?;
+      const count = changed.RowsAffected()?; if (count != 1) { return fail(outboxFailureChanged()); } return ok();
+    });
+  }
+  public function discardFailed(context: contextpkg.Context, id: bstring, version: bstring): Result<void> {
+    this.checkFailure(id, version)?;
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const now = this.lockedNow(context, transaction)?; const marker = this.markers(2)?;
+      const removed = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_account_notices WHERE event_id=" + marker[0] + " AND state='failed' AND failure_version=" + marker[1], id, version)?;
+      const count = removed.RowsAffected()?; if (count != 1) { return fail(outboxFailureChanged()); } return ok();
+    });
+  }
+  public function deliverOne(context: contextpkg.Context, deliver: SQLAccountNoticeDelivery | null): Result<boolean> {
+    if (deliver == null) { return fail(errors.New("SQL account notification requires a delivery callback")); }
+    const next = this.claim(context)?; if (!next.found) { return ok(false); }
+    const lease = next.lease;
+    if (lease == null) { return fail(errors.New("SQL account claim did not return its lease")); }
+    const now = this.now()?; let remaining = lease.expires().Sub(time.UnixMilli(now));
+    if (remaining <= 0) { return fail(outboxLeaseLost()); } if (remaining > this.options.lease) { remaining = this.options.lease; }
+    const [delivery, cancel] = contextpkg.WithTimeout(context, remaining); defer cancel();
+    const canceled = delivery.Err(); if (canceled != nil) { return fail(canceled); }
+    const [failure] = deliver(delivery, lease.event());
+    const callerFailure = context.Err(); const deadlineFailure = delivery.Err();
+    if (failure != nil || callerFailure != nil || deadlineFailure != nil) {
+      if (callerFailure != nil) {
+        if (failure == nil || failure == callerFailure) { return fail(callerFailure); }
+        return fail(errors.Join(failure, callerFailure));
+      }
+      const [retryFailure] = this.retry(context, lease); return fail(errors.Join(failure, deadlineFailure, retryFailure));
+    }
+    this.acknowledge(context, lease)?; return ok(true);
+  }
+  private function waitPoll(context: contextpkg.Context, interval: time.Duration): Result<void> {
+    const timer = time.NewTimer(interval); defer timer.Stop();
+    select {
+      case <-context.Done() { return fail(context.Err()); }
+      case <-timer.C {}
+    }
+    const canceled = context.Err(); if (canceled != nil) { return fail(canceled); } return ok();
+  }
+  public function run(context: contextpkg.Context, pollInterval: time.Duration, deliver: SQLAccountNoticeDelivery | null): Result<void> {
+    if (context == nil || deliver == null || pollInterval < time.Millisecond || pollInterval > time.Minute) { return fail(errors.New("SQL account notification polling requires context, callback and an interval of 1ms–1m")); }
+    while (true) {
+      const canceled = context.Err(); if (canceled != nil) { return fail(canceled); }
+      const delivered = this.deliverOne(context, deliver)?;
+      if (!delivered) { this.waitPoll(context, pollInterval)?; }
+    }
+    return ok();
+  }
+
+}
+export function createSQLAccountEventOutboxWithClock(database: SQLDatabase | null, backend: bstring, options: OutboxOptions, clock: TimeSource | null): Result<SQLAccountEventOutbox> {
+  if (database == null || clock == null || options.capacity < 1 || options.capacity > 1000000 || options.lease < time.Second || options.lease > time.Hour || options.lease % time.Millisecond != 0 || options.maxAttempts < 1 || options.maxAttempts > 10 || options.retryDelay < 0 || options.retryDelay > time.Hour || options.retryDelay % time.Millisecond != 0) { return fail(errors.New("SQL account notification requires bounded database/clock/capacity/lease/retry options")); }
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?; const pool = database.native()?;
+  return ok(new SQLAccountEventOutbox(database, dialect, options, clock));
+}
+export function createSQLAccountEventOutbox(database: SQLDatabase | null, backend: bstring, options: OutboxOptions): Result<SQLAccountEventOutbox> {
+  return createSQLAccountEventOutboxWithClock(database, backend, options, (): time.Time => { return time.Now(); });
+}
+
+export class SQLAccountStore {
+  private database: SQLDatabase;
+  private dialect: SQLDialect;
+  private clock: () => time.Time;
+  private audit: AccountAuditBinding | null;
+  private notices: SQLAccountEventOutbox | null;
+  constructor(database: SQLDatabase, dialect: SQLDialect, clock: () => time.Time) {
+    this.database = database; this.dialect = dialect; this.clock = clock; this.audit = null; this.notices = null;
+  }
+  // Return a request/job-bound copy; never mutate a shared store's actor context.
+  public function withAudit(keySecret: bstring, details: SQLAccountAuditContext): Result<SQLAccountStore> {
+    if (len(keySecret) < 32 || len(keySecret) > 1024 || (details.actor != "" && !validSubject(details.actor)) ||
+        (details.source != "" && (len(details.source) > 64 || net.ParseIP(details.source) == nil)) ||
+        (details.correlation != "" && (!validText(details.correlation, 128) || strings.TrimSpace(details.correlation) != details.correlation))) { return fail(errors.New("SQL account audit requires a 32–1024 byte key and trusted bounded context")); }
+    const copy = new SQLAccountStore(this.database, this.dialect, this.clock);
+    copy.audit = new AccountAuditBinding(keySecret, details); copy.notices = this.notices; return ok(copy);
+  }
+  public function withNotifications(options: OutboxOptions): Result<SQLAccountStore> {
+    if (this.audit == null) { return fail(errors.New("SQL account notifications require a request-bound audited store")); }
+    const outbox = createSQLAccountEventOutboxWithClock(this.database, this.dialect.backend(), options, this.clock)?;
+    const copy = new SQLAccountStore(this.database, this.dialect, this.clock); copy.audit = this.audit; copy.notices = outbox; return ok(copy);
+  }
+  private function recordMutation(context: contextpkg.Context, transaction: *sql.Tx, action: SecurityAction, subject: bstring): Result<void> {
+    const audit = this.audit; const notices = this.notices;
+    if (audit == null) { return ok(); }
+    if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") {
+      let engine: bstring = "";
+      transaction.QueryRowContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kranbelk_sql_account_audit'").Scan(&engine)?;
+      if (engine != "InnoDB") { return fail(errors.New("SQL account audit table must use InnoDB")); }
+    }
+    const marker = this.markers(9)?;
+    const auditor = createSecurityAuditorWithClock(SecurityEventStore {
+      append: (event: SecurityEvent): Result<void> => {
+        const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_audit (event_id,occurred_ms,action,outcome,actor_ref,subject_ref,source_ref,correlation_ref,key_id) VALUES (" + strings.Join(marker, ",") + ")", event.id(), event.at().UnixMilli(), event.action(), event.outcome(), event.actor(), event.subject(), event.source(), event.correlation(), event.keyID())?;
+        const count = inserted.RowsAffected()?; if (count != 1) { return fail(errors.New("SQL account audit event was not persisted")); }
+        if (notices != null) { notices.stage(context, transaction, event)?; } return ok();
+      },
+    }, audit.secret, this.clock)?;
+    return auditor.record(action, SecurityOutcome.CHANGED, SecurityEventContext { actor: audit.details.actor, subject: subject, source: audit.details.source, correlation: audit.details.correlation });
+  }
+  private function ready(context: contextpkg.Context): Result<*sql.DB> {
+    if (context == nil || this.database == nil || this.dialect == nil || this.clock == nil) { return fail(errors.New("SQL account store requires database, dialect, context and clock")); }
+    const canceled = context.Err(); if (canceled != nil) { return fail(canceled); }
+    const marker = this.dialect.placeholder(1)?;
+    return this.database.native();
+  }
+  private function markers(count: int): Result<bstring[]> {
+    let values: bstring[] = [];
+    for (let index = 1; index <= count; index += 1) { const value = this.dialect.placeholder(index)?; values = append(values, value); }
+    return ok(values);
+  }
+  private function checkEngine(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    let engine: bstring = "";
+    transaction.QueryRowContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kranbelk_sql_accounts'").Scan(&engine)?;
+    if (engine != "InnoDB") { return fail(errors.New("SQL account table must use InnoDB")); }
+    return ok();
+  }
+  private function transaction(context: contextpkg.Context, work: (transaction: *sql.Tx) => Result<void>): Result<void> {
+    const pool = this.ready(context)?;
+    const checked = (transaction: *sql.Tx): Result<void> => { this.checkEngine(context, transaction)?; return work(transaction); };
+    if (this.dialect.backend() == "sqlite") { return this.database.withTransaction(context, nil, checked); }
+    const options = sql.TxOptions { Isolation: sql.LevelReadCommitted };
+    return this.database.withTransaction(context, &options, checked);
+  }
+  private function read(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring): Result<AccountRecord | null> {
+    if (!validSubject(subject)) { return fail(errors.New("invalid SQL account subject")); }
+    const pool = this.ready(context)?; const marker = this.dialect.placeholder(1)?;
+    const query = "SELECT subject,password_hash,account_role,credential_version,reset_digest,reset_expires_ms FROM kranbelk_sql_accounts WHERE account_ref=" + marker;
+    let stored: bstring = ""; let hash: bstring = ""; let role: bstring = ""; let version: bstring = ""; let digest: bstring = ""; let expires: int64 = 0;
+    let row: *sql.Row = nil;
+    if (transaction == nil) { row = pool.QueryRowContext(context, query, reference(subject)); }
+    else { row = transaction.QueryRowContext(context, query, reference(subject)); }
+    const failure = row.Scan(&stored, &hash, &role, &version, &digest, &expires);
+    if (errors.Is(failure, sql.ErrNoRows)) { return ok(null); }
+    if (failure != nil) { return fail(failure); }
+    // Compare in application memory, never using a case/accent-insensitive SQL
+    // predicate for identity, hash, role, version or proof equality.
+    if (stored != subject || !validText(hash, 4096) || !validRole(role) || !versionPattern.MatchString(version) ||
+        (digest == "" && expires != 0) || (digest != "" && (!digestPattern.MatchString(digest) || expires <= 0 || !validExpiry(time.UnixMilli(expires))))) {
+      return fail(errors.New("SQL account store returned an invalid record"));
+    }
+    return ok(new AccountRecord(stored, hash, role, version, digest, expires));
+  }
+  private function lock(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring): Result<AccountRecord | null> {
+    const marker = this.dialect.placeholder(1)?;
+    // Acquire the SQLite writer lock/server row lock BEFORE reading state or
+    // sampling time. Do not use the affected count of an unchanged MySQL row.
+    const locked = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET credential_version=credential_version WHERE account_ref=" + marker, reference(subject))?;
+    return this.read(context, transaction, subject);
+  }
+  private function now(): Result<time.Time> {
+    const value = this.clock().UTC().Truncate(time.Millisecond);
+    if (!validExpiry(value)) { return fail(errors.New("SQL account clock is outside its supported range")); }
+    return ok(value);
+  }
+  public function credential(context: contextpkg.Context, subject: bstring): Result<PasswordCredential | null> {
+    const record = this.read(context, nil, subject)?;
+    if (record == null) { return ok(null); }
+    return ok(new PasswordCredential(subject, record.hash, record.version));
+  }
+  public function role(context: contextpkg.Context, subject: bstring): Result<AccountRole | null> {
+    const record = this.read(context, nil, subject)?;
+    if (record == null) { return ok(null); }
+    return ok(new AccountRole(subject, record.role, record.version));
+  }
+  // Direct callback for CredentialSessions; a missing account cannot preserve a
+  // previously authenticated session through an empty/default version.
+  public function version(context: contextpkg.Context, subject: bstring): Result<bstring> {
+    const current = this.credential(context, subject)?;
+    if (current == null) { return fail(authenticationRequired()); }
+    return ok(current.version());
+  }
+  public function registrationAdapter(context: contextpkg.Context, initialRole: bstring): AccountRegistrationStore {
+    return AccountRegistrationStore { insert: (subject: bstring, encoded: bstring): Result<boolean> => { return this.insert(context, subject, encoded, initialRole); } };
+  }
+  public function passwordChangeAdapter(context: contextpkg.Context): PasswordChangeStore {
+    return PasswordChangeStore {
+      load: (subject: bstring): Result<PasswordCredential | null> => {
+        const value = this.credential(context, subject)?; if (value == null) { return fail(authenticationRequired()); } return ok(value);
+      },
+      replace: (expected: PasswordCredential, replacement: bstring): Result<boolean> => { return this.replacePassword(context, expected, replacement); },
+    };
+  }
+  public function roleAdapter(context: contextpkg.Context): AccountRoleStore {
+    return AccountRoleStore {
+      load: (subject: bstring): Result<AccountRole | null> => {
+        const value = this.role(context, subject)?; if (value == null) { return fail(authenticationRequired()); } return ok(value);
+      },
+      replace: (expected: AccountRole, replacement: bstring): Result<boolean> => { return this.replaceRole(context, expected, replacement); },
+    };
+  }
+  public function passwordResetAdapter(context: contextpkg.Context): PasswordResetStore {
+    return PasswordResetStore {
+      load: (subject: bstring): Result<PasswordCredential | null> => { return this.credential(context, subject); },
+      save: (expected: PasswordCredential, digest: bstring, expires: time.Time): Result<boolean> => { return this.saveReset(context, expected, digest, expires); },
+      find: (subject: bstring): Result<PasswordResetChallenge | null> => { return this.findReset(context, subject); },
+      replace: (expected: PasswordResetChallenge, replacement: bstring): Result<boolean> => { return this.replaceReset(context, expected, replacement); },
+    };
+  }
+  public function recoveryAddressAdapter(context: contextpkg.Context): RecoveryAddressStore {
+    return RecoveryAddressStore {
+      load: (subject: bstring): Result<PasswordCredential | null> => { return this.credential(context, subject); },
+      save: (expected: PasswordCredential, address: bstring, digest: bstring, expires: time.Time): Result<boolean> => { return this.saveAddress(context, expected, address, digest, expires); },
+      find: (subject: bstring): Result<RecoveryAddressChallenge | null> => { return this.findAddress(context, subject); },
+      replace: (expected: RecoveryAddressChallenge): Result<boolean> => { return this.confirmAddress(context, expected); },
+    };
+  }
+  public function passwordResetRecipients(context: contextpkg.Context): PasswordResetRecipients {
+    return PasswordResetRecipients { load: (subject: bstring): Result<PasswordResetRecipient | null> => { return this.recipient(context, subject); } };
+  }
+  private function checkTOTPEngine(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    let engine: bstring = "";
+    transaction.QueryRowContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kranbelk_sql_account_totp'").Scan(&engine)?;
+    if (engine != "InnoDB") { return fail(errors.New("SQL account TOTP table must use InnoDB")); }
+    return ok();
+  }
+  private function readTOTP(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring): Result<TOTPRecord | null> {
+    const marker = this.dialect.placeholder(1)?;
+    let stored: bstring = ""; let binding: bstring = "";
+    let id = sql.NullString {}; let fingerprint = sql.NullString {}; let counter = sql.NullInt64 {};
+    const failure = transaction.QueryRowContext(context, "SELECT a.subject,a.totp_binding,f.factor_id,f.secret_fingerprint,f.last_counter FROM kranbelk_sql_accounts a LEFT JOIN kranbelk_sql_account_totp f ON a.account_ref=f.account_ref WHERE a.account_ref=" + marker, reference(subject)).Scan(&stored, &binding, &id, &fingerprint, &counter);
+    if (errors.Is(failure, sql.ErrNoRows)) { return ok(null); }
+    if (failure != nil) { return fail(failure); }
+    if (stored != subject || (binding != "" && !versionPattern.MatchString(binding))) { return fail(errors.New("SQL account TOTP binding is invalid")); }
+    // An orphan from a deleted account is not enrollment for its new owner.
+    if (binding == "") { return ok(new TOTPRecord("", id.String, fingerprint.String, -1)); }
+    if (!id.Valid || !fingerprint.Valid || !counter.Valid || id.String != binding || !digestPattern.MatchString(fingerprint.String) || counter.Int64 < -1 || counter.Int64 > time.Date(9999, time.January, 1, 0, 0, 0, 0, time.UTC).Unix() / 30) {
+      return fail(errors.New("SQL account TOTP factor is missing or inconsistent"));
+    }
+    return ok(new TOTPRecord(binding, id.String, fingerprint.String, counter.Int64));
+  }
+  private function totpSnapshot(context: contextpkg.Context, subject: bstring): Result<TOTPRecord | null> {
+    if (!validSubject(subject)) { return fail(errors.New("invalid SQL account TOTP subject")); }
+    let found: TOTPRecord | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?;
+      const value = this.readTOTP(context, transaction, subject)?; found = value; return ok();
+    })?;
+    return ok(found);
+  }
+  // Authoritative enrollment lookup; a configuration/storage outage is not
+  // equivalent to an account without MFA. Read credentials before this lookup.
+  public function totpVersion(context: contextpkg.Context, subject: bstring): Result<bstring> {
+    const current = this.totpSnapshot(context, subject)?;
+    if (current == null) { return fail(authenticationRequired()); }
+    return ok(current.binding);
+  }
+  public function totpAdapter(context: contextpkg.Context, secret: SQLTOTPSecretResolver | null): TOTPStore {
+    return TOTPStore {
+      load: (subject: bstring): Result<TOTPFactor | null> => {
+        if (secret == null) { return fail(errors.New("SQL TOTP requires a protected secret resolver")); }
+        const current = this.totpSnapshot(context, subject)?;
+        if (current == null || current.binding == "") { return ok(null); }
+        const key = secret(subject, current.id)?;
+        validateTOTPSecret(key)?;
+        const pool = this.ready(context)?;
+        const fingerprint = totpFingerprint(subject, key);
+        if (subtle.ConstantTimeCompare(bytes.NewBufferString(fingerprint).Bytes(), bytes.NewBufferString(current.fingerprint).Bytes()) != 1) { return fail(errors.New("SQL TOTP secret configuration does not match the active factor")); }
+        return ok(new TOTPFactor(subject, current.id, key));
+      },
+      consume: (expected: TOTPFactor, counter: int64): Result<boolean> => { return this.consumeTOTP(context, expected, counter); },
+    };
+  }
+  // Trusted provisioning operation, not an enrollment HTTP endpoint. Repeating
+  // the same configuration preserves the factor ID and consumed counter. A
+  // changed/missing active configuration must never silently downgrade/reset MFA.
+  public function configureTOTP(context: contextpkg.Context, provided: PasswordCredential | null, secret: bstring): Result<bstring> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version())) { return fail(errors.New("invalid SQL account TOTP provisioning credential")); }
+    validateTOTPSecret(secret)?;
+    let version: bstring = ""; const fingerprint = totpFingerprint(expected.subject(), secret);
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?;
+      if (account == null || account.hash != expected.passwordHash() || account.version != expected.version()) { return fail(credentialsChanged()); }
+      const current = this.readTOTP(context, transaction, expected.subject())?;
+      if (current == null) { return fail(authenticationRequired()); }
+      if (current.binding != "") {
+        if (subtle.ConstantTimeCompare(bytes.NewBufferString(fingerprint).Bytes(), bytes.NewBufferString(current.fingerprint).Bytes()) != 1) { return fail(errors.New("SQL TOTP provisioning conflicts with the active factor")); }
+        version = current.id; return ok();
+      }
+      if (current.fingerprint == fingerprint) { return fail(errors.New("SQL TOTP provisioning requires a fresh secret for a recreated account")); }
+      version = random.Text() + random.Text(); const marker = this.markers(3)?;
+      let suffix: bstring = " ON CONFLICT(account_ref) DO UPDATE SET factor_id=excluded.factor_id,secret_fingerprint=excluded.secret_fingerprint,last_counter=-1";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE factor_id=VALUES(factor_id),secret_fingerprint=VALUES(secret_fingerprint),last_counter=-1"; }
+      const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_totp (account_ref,factor_id,secret_fingerprint,last_counter) VALUES (" + strings.Join(marker, ",") + ",-1)" + suffix, reference(expected.subject()), version, fingerprint)?;
+      const bound = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET totp_binding=" + marker[0] + " WHERE account_ref=" + marker[1], version, reference(expected.subject()))?;
+      this.write(context, transaction, expected.subject(), account.hash, account.role)?;
+      this.recordMutation(context, transaction, SecurityAction.MFA_ENABLE, expected.subject())?;
+      return ok();
+    })?;
+    return ok(version);
+  }
+  private function checkSetupEngine(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    let engine: bstring = "";
+    transaction.QueryRowContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kranbelk_sql_account_totp_setups'").Scan(&engine)?;
+    if (engine != "InnoDB") { return fail(errors.New("SQL TOTP setup table must use InnoDB")); }
+    return ok();
+  }
+  private function readSetup(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring): Result<PendingTOTP | null> {
+    const marker = this.dialect.placeholder(1)?;
+    let id: bstring = ""; let fingerprint: bstring = ""; let credential: bstring = ""; let expires: int64 = 0; let digits = 0; let skew = 0;
+    const failure = transaction.QueryRowContext(context, "SELECT setup_id,secret_fingerprint,credential_version,expires_ms,digits,skew FROM kranbelk_sql_account_totp_setups WHERE account_ref=" + marker, reference(subject)).Scan(&id, &fingerprint, &credential, &expires, &digits, &skew);
+    if (errors.Is(failure, sql.ErrNoRows)) { return ok(null); }
+    if (failure != nil) { return fail(failure); }
+    if (!versionPattern.MatchString(id) || !digestPattern.MatchString(fingerprint) || !versionPattern.MatchString(credential) || expires <= 0 || !validExpiry(time.UnixMilli(expires)) || (digits != 6 && digits != 8) || skew < 0 || skew > 1) { return fail(errors.New("SQL TOTP preparation is inconsistent")); }
+    return ok(new PendingTOTP(id, fingerprint, credential, expires, digits, skew));
+  }
+  public function prepareTOTP(context: contextpkg.Context, provided: PasswordCredential | null, options: SQLTOTPSetupOptions): Result<SQLTOTPSetup> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || options.lifetime < time.Minute || options.lifetime > time.Hour || options.lifetime % time.Millisecond != 0 || (options.totp.digits != 6 && options.totp.digits != 8) || options.totp.skew < 0 || options.totp.skew > 1) { return fail(errors.New("TOTP preparation requires current credentials, valid profile and a 1–60 minute lifetime")); }
+    let setup: SQLTOTPSetup | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkSetupEngine(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?;
+      if (account == null || account.hash != expected.passwordHash() || account.version != expected.version()) { return fail(credentialsChanged()); }
+      const factor = this.readTOTP(context, transaction, expected.subject())?;
+      const at = this.now()?; const expires = at.Add(options.lifetime);
+      if (!validExpiry(expires)) { return fail(errors.New("TOTP preparation expiry exceeds its supported range")); }
+      const id = random.Text() + random.Text(); const secret = createTOTPSecret(); const marker = this.markers(7)?;
+      let suffix: bstring = " ON CONFLICT(account_ref) DO UPDATE SET setup_id=excluded.setup_id,secret_fingerprint=excluded.secret_fingerprint,credential_version=excluded.credential_version,expires_ms=excluded.expires_ms,digits=excluded.digits,skew=excluded.skew";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE setup_id=VALUES(setup_id),secret_fingerprint=VALUES(secret_fingerprint),credential_version=VALUES(credential_version),expires_ms=VALUES(expires_ms),digits=VALUES(digits),skew=VALUES(skew)"; }
+      const saved = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_totp_setups (account_ref,setup_id,secret_fingerprint,credential_version,expires_ms,digits,skew) VALUES (" + strings.Join(marker, ",") + ")" + suffix, reference(expected.subject()), id, totpFingerprint(expected.subject(), secret), account.version, expires.UnixMilli(), options.totp.digits, options.totp.skew)?;
+      setup = new SQLTOTPSetup(expected.subject(), id, secret, expires, options.totp); return ok();
+    })?;
+    const completed = setup;
+    if (completed == null) { return fail(errors.New("SQL account transaction did not publish its receipt")); }
+    return ok(completed);
+  }
+  public function restoreTOTPSetup(context: contextpkg.Context, provided: PasswordCredential | null, version: bstring, secret: bstring): Result<SQLTOTPSetup> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || !versionPattern.MatchString(version)) { return fail(errors.New("invalid TOTP preparation restore input")); }
+    validateTOTPSecret(secret)?; let setup: SQLTOTPSetup | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkSetupEngine(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?;
+      if (account == null || account.hash != expected.passwordHash() || account.version != expected.version()) { return fail(credentialsChanged()); }
+      const factor = this.readTOTP(context, transaction, expected.subject())?;
+      const pending = this.readSetup(context, transaction, expected.subject())?;
+      const fingerprint = totpFingerprint(expected.subject(), secret);
+      if (pending == null || pending.id != version || pending.credential != account.version || subtle.ConstantTimeCompare(bytes.NewBufferString(pending.fingerprint).Bytes(), bytes.NewBufferString(fingerprint).Bytes()) != 1) { return fail(authenticationRequired()); }
+      const at = this.now()?; const expires = time.UnixMilli(pending.expires);
+      if (!expires.After(at)) { return fail(authenticationRequired()); }
+      setup = new SQLTOTPSetup(expected.subject(), version, secret, expires, TOTPOptions { digits: pending.digits, skew: pending.skew }); return ok();
+    })?;
+    const completed = setup;
+    if (completed == null) { return fail(errors.New("SQL account transaction did not publish its receipt")); }
+    return ok(completed);
+  }
+  private function checkTOTPSetup(provided: PasswordCredential | null, replacement: SQLTOTPReplacement): Result<void> {
+    const setup = replacement.setup;
+    if (setup == null) { return fail(errors.New("TOTP change requires a prepared setup")); }
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || setup.subject() != expected.subject() || !versionPattern.MatchString(setup.version()) || !validExpiry(setup.expires())) { return fail(errors.New("TOTP activation requires current credentials and a subject-bound setup")); }
+    validateTOTPSecret(setup.secret())?; const options = setup.options();
+    if ((options.digits != 6 && options.digits != 8) || options.skew < 0 || options.skew > 1) { return fail(errors.New("invalid TOTP setup profile")); }
+    if (len(replacement.code) != options.digits) { return fail(authenticationRequired()); }
+    for (let index = 0; index < len(replacement.code); index += 1) { if (replacement.code[index] < 48 || replacement.code[index] > 57) { return fail(authenticationRequired()); } }
+    return ok();
+  }
+  private function authorizeTOTPChange(context: contextpkg.Context, provided: PasswordCredential | null, code: bstring,
+      verify: SQLTOTPVerifier | null): Result<TOTPVerification> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || verify == null) {
+      return fail(errors.New("TOTP change requires current verified credentials and a fresh TOTP verifier"));
+    }
+    if (len(code) != 6 && len(code) != 8) { return fail(authenticationRequired()); }
+    for (let index = 0; index < len(code); index += 1) { if (code[index] < 48 || code[index] > 57) { return fail(authenticationRequired()); } }
+    const current = this.credential(context, expected.subject())?;
+    if (current == null || current.passwordHash() != expected.passwordHash() || current.version() != expected.version()) { return fail(credentialsChanged()); }
+    const receipt = verify(expected.subject(), code)?;
+    if (receipt == nil || receipt.subject() != expected.subject() || !versionPattern.MatchString(receipt.version())) { return fail(errors.New("TOTP change received an invalid authorization receipt")); }
+    return ok(receipt);
+  }
+  public function enableTOTP(context: contextpkg.Context, provided: PasswordCredential | null, replacement: SQLTOTPReplacement): Result<SQLTOTPChange> {
+    const expected = provided;
+    if (expected == null) { return fail(errors.New("TOTP change requires current credentials")); }
+    this.checkTOTPSetup(expected, replacement)?;
+    return this.activateTOTP(context, expected, replacement, null);
+  }
+  public function replaceTOTP(context: contextpkg.Context, provided: PasswordCredential | null, code: bstring,
+      verify: SQLTOTPVerifier | null, replacement: SQLTOTPReplacement): Result<SQLTOTPChange> {
+    const expected = provided;
+    if (expected == null) { return fail(errors.New("TOTP change requires current credentials")); }
+    this.checkTOTPSetup(expected, replacement)?;
+    const receipt = this.authorizeTOTPChange(context, expected, code, verify)?;
+    return this.activateTOTP(context, expected, replacement, receipt);
+  }
+  private function activateTOTP(context: contextpkg.Context, provided: PasswordCredential | null, replacement: SQLTOTPReplacement, authorization: TOTPVerification | null): Result<SQLTOTPChange> {
+    const setup = replacement.setup;
+    if (setup == null) { return fail(errors.New("TOTP change requires a prepared setup")); }
+    const expected = provided;
+    if (expected == null) { return fail(errors.New("TOTP change requires current credentials")); }
+    let changed: SQLTOTPChange | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkSetupEngine(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?;
+      if (account == null || account.hash != expected.passwordHash() || account.version != expected.version()) { return fail(credentialsChanged()); }
+      const current = this.readTOTP(context, transaction, expected.subject())?;
+      if (current == null) { return fail(authenticationRequired()); }
+      if (authorization == null) {
+        if (current.binding != "") { return fail(errors.New("TOTP activation requires an unenrolled account")); }
+      } else if (current.binding == "" || current.id != authorization.version() || current.counter < 0) { return fail(authenticationRequired()); }
+      const id = setup.version(); const secret = setup.secret(); const fingerprint = totpFingerprint(expected.subject(), secret);
+      if (id == current.id || fingerprint == current.fingerprint) { return fail(errors.New("TOTP activation requires a fresh factor and secret")); }
+      const pending = this.readSetup(context, transaction, expected.subject())?; const options = setup.options();
+      if (pending == null || pending.id != id || pending.credential != account.version || pending.fingerprint != fingerprint || pending.expires != setup.expires().UnixMilli() || pending.digits != options.digits || pending.skew != options.skew) { return fail(authenticationRequired()); }
+      const at = this.now()?; if (!time.UnixMilli(pending.expires).After(at)) { return fail(authenticationRequired()); }
+      let counter: int64 = -1;
+      const candidate = TOTPStore {
+        load: (subject: bstring): Result<TOTPFactor | null> => { return ok(new TOTPFactor(expected.subject(), id, secret)); },
+        consume: (factor: TOTPFactor, accepted: int64): Result<boolean> => { counter = accepted; return ok(true); },
+      };
+      const verifier = createTOTPVerifierWithClock(candidate, options, (): time.Time => { return at; })?;
+      const receipt = verifier.verify(expected.subject(), replacement.code)?;
+      const checked = this.now()?;
+      if (counter < 0 || checked.Before(at) || !time.UnixMilli(pending.expires).After(checked)) { return fail(authenticationRequired()); }
+      const marker = this.markers(4)?;
+      let suffix: bstring = " ON CONFLICT(account_ref) DO UPDATE SET factor_id=excluded.factor_id,secret_fingerprint=excluded.secret_fingerprint,last_counter=excluded.last_counter";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE factor_id=VALUES(factor_id),secret_fingerprint=VALUES(secret_fingerprint),last_counter=VALUES(last_counter)"; }
+      const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_totp (account_ref,factor_id,secret_fingerprint,last_counter) VALUES (" + strings.Join(marker, ",") + ")" + suffix, reference(expected.subject()), id, fingerprint, counter)?;
+      const bound = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET totp_binding=" + marker[0] + " WHERE account_ref=" + marker[1], id, reference(expected.subject()))?;
+      this.write(context, transaction, expected.subject(), account.hash, account.role)?;
+      const credential = this.read(context, transaction, expected.subject())?;
+      if (credential == null) { return fail(errors.New("TOTP activation did not persist credentials")); }
+      const claimed = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_account_totp_setups WHERE account_ref=" + marker[0] + " AND setup_id=" + marker[1] + " AND credential_version=" + marker[2] + " AND expires_ms=" + marker[3], reference(expected.subject()), id, account.version, pending.expires)?;
+      const count = claimed.RowsAffected()?; if (count != 1) { return fail(authenticationRequired()); }
+      let action = SecurityAction.MFA_ENABLE; if (authorization != null) { action = SecurityAction.MFA_REPLACE; }
+      this.recordMutation(context, transaction, action, expected.subject())?;
+      changed = new SQLTOTPChange(expected.subject(), id, credential.version, current.binding); return ok();
+    })?;
+    const completed = changed;
+    if (completed == null) { return fail(errors.New("SQL account transaction did not publish its receipt")); }
+    return ok(completed);
+  }
+  public function disableTOTP(context: contextpkg.Context, provided: PasswordCredential | null, code: bstring,
+      verify: SQLTOTPVerifier | null): Result<SQLTOTPChange> {
+    const expected = provided;
+    if (expected == null) { return fail(errors.New("TOTP change requires current credentials")); }
+    const receipt = this.authorizeTOTPChange(context, expected, code, verify)?;
+    let changed: SQLTOTPChange | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkSetupEngine(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?;
+      if (account == null || account.hash != expected.passwordHash() || account.version != expected.version()) { return fail(credentialsChanged()); }
+      const factor = this.readTOTP(context, transaction, expected.subject())?;
+      if (factor == null || factor.binding == "" || factor.id != receipt.version() || factor.counter < 0) { return fail(authenticationRequired()); }
+      const marker = this.dialect.placeholder(1)?;
+      // Retain the retired row/watermark. The empty binding also invalidates
+      // optional backup sets without requiring their schema to be installed.
+      const unbound = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET totp_binding='' WHERE account_ref=" + marker, reference(expected.subject()))?;
+      const discarded = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_account_totp_setups WHERE account_ref=" + marker, reference(expected.subject()))?;
+      this.write(context, transaction, expected.subject(), account.hash, account.role)?;
+      const credential = this.read(context, transaction, expected.subject())?;
+      if (credential == null) { return fail(errors.New("TOTP removal did not persist credentials")); }
+      this.recordMutation(context, transaction, SecurityAction.MFA_DISABLE, expected.subject())?;
+      changed = new SQLTOTPChange(expected.subject(), "", credential.version, factor.id); return ok();
+    })?;
+    const completed = changed;
+    if (completed == null) { return fail(errors.New("SQL account transaction did not publish its receipt")); }
+    return ok(completed);
+  }
+  private function consumeTOTP(context: contextpkg.Context, provided: TOTPFactor | null, counter: int64): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !versionPattern.MatchString(expected.version()) || counter < 0) { return fail(errors.New("invalid SQL account TOTP consumption")); }
+    validateTOTPSecret(expected.secret())?;
+    const fingerprint = totpFingerprint(expected.subject(), expected.secret()); let consumed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?; if (account == null) { return ok(); }
+      const current = this.readTOTP(context, transaction, expected.subject())?;
+      if (current == null || current.binding == "" || current.id != expected.version() || current.counter >= counter ||
+          subtle.ConstantTimeCompare(bytes.NewBufferString(fingerprint).Bytes(), bytes.NewBufferString(current.fingerprint).Bytes()) != 1) { return ok(); }
+      const now = this.now()?; const step = now.Unix() / 30;
+      if (counter < step - 1 || counter > step + 1) { return ok(); }
+      const marker = this.markers(2)?;
+      const updated = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_totp SET last_counter=" + marker[0] + " WHERE account_ref=" + marker[1], counter, reference(expected.subject()))?;
+      const count = updated.RowsAffected()?; if (count != 1) { return fail(errors.New("SQL account TOTP counter was not persisted")); }
+      consumed = true; return ok();
+    })?;
+    return ok(consumed);
+  }
+  private function checkRecoveryCodeEngines(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    const rows = transaction.QueryContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('kranbelk_sql_account_backup_sets','kranbelk_sql_account_backup_codes')")?;
+    defer rows.Close(); let count = 0;
+    while (rows.Next()) {
+      let engine: bstring = ""; rows.Scan(&engine)?;
+      if (engine != "InnoDB") { return fail(errors.New("SQL account recovery-code tables must use InnoDB")); }
+      count += 1;
+    }
+    const failure = rows.Err(); if (failure != nil) { return fail(failure); }
+    if (count != 2) { return fail(errors.New("SQL account recovery codes require explicit migration")); }
+    return ok();
+  }
+  private function recoveryBatch(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring, factorVersion: bstring): Result<bstring> {
+    const marker = this.dialect.placeholder(1)?; let factor: bstring = ""; let batch: bstring = "";
+    const failure = transaction.QueryRowContext(context, "SELECT factor_id,batch_id FROM kranbelk_sql_account_backup_sets WHERE account_ref=" + marker, reference(subject)).Scan(&factor, &batch);
+    if (errors.Is(failure, sql.ErrNoRows)) { return ok(""); }
+    if (failure != nil) { return fail(failure); }
+    if (factorVersion == "" || factor != factorVersion) { return ok(""); }
+    if (!versionPattern.MatchString(batch)) { return fail(errors.New("SQL account recovery-code generation is invalid")); }
+    return ok(batch);
+  }
+  // This is the recovery generation, NOT the stable TOTP factor ID. Obtain it
+  // from authoritative state after verifying the password and requiring MFA.
+  public function recoveryCodeVersion(context: contextpkg.Context, subject: bstring): Result<bstring> {
+    if (!validSubject(subject)) { return fail(errors.New("invalid SQL account recovery-code subject")); }
+    let version: bstring = "";
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkRecoveryCodeEngines(context, transaction)?;
+      const account = this.lock(context, transaction, subject)?;
+      if (account == null) { return fail(authenticationRequired()); }
+      const factor = this.readTOTP(context, transaction, subject)?;
+      if (factor == null) { return fail(authenticationRequired()); }
+      const batch = this.recoveryBatch(context, transaction, subject, factor.binding)?;
+      version = batch; return ok();
+    })?;
+    return ok(version);
+  }
+  public function recoveryCodeAdapter(context: contextpkg.Context): RecoveryCodeStore {
+    return RecoveryCodeStore { consume: (subject: bstring, version: bstring, digest: bstring): Result<boolean> => {
+      return this.consumeRecoveryCode(context, subject, version, digest);
+    } };
+  }
+  // expected must be the snapshot whose password the caller verified. Pass the
+  // fresh TOTPVerifier.verify method, never a cached receipt or recovery verifier.
+  // Proof consumption precedes the batch transaction and is not refunded if a
+  // later write fails. A plaintext batch is returned only after commit succeeds.
+  public function issueRecoveryCodes(context: contextpkg.Context, provided: PasswordCredential | null, code: bstring,
+      verify: SQLTOTPVerifier | null, count: int): Result<SQLRecoveryCodeBatch> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || verify == null || count < 1 || count > 20) { return fail(errors.New("recovery-code issuance requires current credentials, a TOTP verifier and count 1–20")); }
+    if (len(code) != 6 && len(code) != 8) { return fail(authenticationRequired()); }
+    for (let index = 0; index < len(code); index += 1) { if (code[index] < 48 || code[index] > 57) { return fail(authenticationRequired()); } }
+    const before = this.credential(context, expected.subject())?;
+    if (before == null || before.passwordHash() != expected.passwordHash() || before.version() != expected.version()) { return fail(credentialsChanged()); }
+    const receipt = verify(expected.subject(), code)?;
+    if (receipt == nil || receipt.subject() != expected.subject() || !versionPattern.MatchString(receipt.version())) { return fail(errors.New("recovery-code issuance received an invalid TOTP receipt")); }
+    let batch: SQLRecoveryCodeBatch | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkRecoveryCodeEngines(context, transaction)?;
+      const account = this.lock(context, transaction, expected.subject())?;
+      if (account == null || account.hash != expected.passwordHash() || account.version != expected.version()) { return fail(credentialsChanged()); }
+      const factor = this.readTOTP(context, transaction, expected.subject())?;
+      if (factor == null || factor.binding == "" || factor.id != receipt.version() || factor.counter < 0) { return fail(authenticationRequired()); }
+      const version = random.Text() + random.Text(); const codes = createRecoveryCodes(count)?;
+      const marker = this.markers(3)?; const key = reference(expected.subject());
+      const removed = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker[0], key)?;
+      let suffix: bstring = " ON CONFLICT(account_ref) DO UPDATE SET factor_id=excluded.factor_id,batch_id=excluded.batch_id";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE factor_id=VALUES(factor_id),batch_id=VALUES(batch_id)"; }
+      const saved = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_backup_sets (account_ref,factor_id,batch_id) VALUES (" + strings.Join(marker, ",") + ")" + suffix, key, factor.id, version)?;
+      for (const secret of codes) {
+        const digest = recoveryCodeDigest(expected.subject(), version, secret)?;
+        const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_backup_codes (account_ref,batch_id,digest) VALUES (" + strings.Join(marker, ",") + ")", key, version, digest)?;
+      }
+      this.write(context, transaction, expected.subject(), account.hash, account.role)?;
+      const current = this.read(context, transaction, expected.subject())?;
+      if (current == null) { return fail(errors.New("recovery-code credential update was not persisted")); }
+      this.recordMutation(context, transaction, SecurityAction.MFA_RECOVERY_ISSUE, expected.subject())?;
+      batch = new SQLRecoveryCodeBatch(codes, version, factor.id, current.version); return ok();
+    })?;
+    const completed = batch;
+    if (completed == null) { return fail(errors.New("SQL account transaction did not publish its receipt")); }
+    return ok(completed);
+  }
+  private function consumeRecoveryCode(context: contextpkg.Context, subject: bstring, version: bstring, digest: bstring): Result<boolean> {
+    if (!validSubject(subject) || !versionPattern.MatchString(version) || !digestPattern.MatchString(digest)) { return fail(errors.New("invalid SQL account recovery-code consumption")); }
+    let consumed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkTOTPEngine(context, transaction)?; this.checkRecoveryCodeEngines(context, transaction)?;
+      const account = this.lock(context, transaction, subject)?; if (account == null) { return ok(); }
+      const factor = this.readTOTP(context, transaction, subject)?;
+      if (factor == null || factor.binding == "") { return ok(); }
+      const active = this.recoveryBatch(context, transaction, subject, factor.id)?;
+      if (active == "" || active != version) { return ok(); }
+      const marker = this.markers(3)?; let saved: bstring = ""; let storedDigest: bstring = "";
+      const failure = transaction.QueryRowContext(context, "SELECT batch_id,digest FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker[0] + " AND digest=" + marker[1], reference(subject), digest).Scan(&saved, &storedDigest);
+      if (errors.Is(failure, sql.ErrNoRows)) { return ok(); }
+      if (failure != nil) { return fail(failure); }
+      if (saved != version || storedDigest != digest) { return fail(errors.New("SQL account recovery-code record is inconsistent")); }
+      const removed = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_account_backup_codes WHERE account_ref=" + marker[0] + " AND digest=" + marker[1] + " AND batch_id=" + marker[2], reference(subject), digest, version)?;
+      const changed = removed.RowsAffected()?;
+      if (changed < 0 || changed > 1) { return fail(errors.New("SQL account recovery-code deletion returned an invalid count")); }
+      consumed = changed == 1; return ok();
+    })?;
+    return ok(consumed);
+  }
+  private function checkRecoveryEngine(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    let engine: bstring = "";
+    transaction.QueryRowContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='kranbelk_sql_account_recovery'").Scan(&engine)?;
+    if (engine != "InnoDB") { return fail(errors.New("SQL account recovery table must use InnoDB")); }
+    return ok();
+  }
+  private function recoveryBinding(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring): Result<bstring> {
+    const marker = this.dialect.placeholder(1)?; let binding: bstring = "";
+    transaction.QueryRowContext(context, "SELECT recovery_binding FROM kranbelk_sql_accounts WHERE account_ref=" + marker, reference(subject)).Scan(&binding)?;
+    if (binding != "" && !versionPattern.MatchString(binding)) { return fail(errors.New("SQL account recovery binding is invalid")); }
+    return ok(binding);
+  }
+  private function readRecovery(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring, binding: bstring): Result<RecoveryRecord | null> {
+    const marker = this.dialect.placeholder(1)?;
+    let saved: bstring = ""; let address: bstring = ""; let pending: bstring = ""; let version: bstring = ""; let digest: bstring = ""; let expires: int64 = 0;
+    const failure = transaction.QueryRowContext(context, "SELECT account_binding,confirmed_address,pending_address,pending_version,pending_digest,pending_expires_ms FROM kranbelk_sql_account_recovery WHERE account_ref=" + marker, reference(subject)).Scan(&saved, &address, &pending, &version, &digest, &expires);
+    if (errors.Is(failure, sql.ErrNoRows)) { return ok(null); }
+    if (failure != nil) { return fail(failure); }
+    if (binding == "" || saved != binding) { return ok(null); }
+    return checkedRecovery(saved, address, pending, version, digest, expires);
+  }
+  // One statement observes the destination and credential version together.
+  // Only confirmed destinations with the current account incarnation qualify.
+  private function recipient(context: contextpkg.Context, subject: bstring): Result<PasswordResetRecipient | null> {
+    if (!validSubject(subject)) { return fail(errors.New("invalid SQL recovery recipient subject")); }
+    const pool = this.ready(context)?; const marker = this.dialect.placeholder(1)?;
+    let stored: bstring = ""; let version: bstring = ""; let binding: bstring = ""; let saved: bstring = "";
+    let address: bstring = ""; let pending: bstring = ""; let pendingVersion: bstring = ""; let digest: bstring = ""; let expires: int64 = 0;
+    const query = "SELECT a.subject,a.credential_version,a.recovery_binding,r.account_binding,r.confirmed_address,r.pending_address,r.pending_version,r.pending_digest,r.pending_expires_ms FROM kranbelk_sql_accounts a JOIN kranbelk_sql_account_recovery r ON a.account_ref=r.account_ref WHERE a.account_ref=" + marker;
+    let recipient: PasswordResetRecipient | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkRecoveryEngine(context, transaction)?;
+      const failure = transaction.QueryRowContext(context, query, reference(subject)).Scan(&stored, &version, &binding, &saved, &address, &pending, &pendingVersion, &digest, &expires);
+      if (errors.Is(failure, sql.ErrNoRows)) { return ok(); }
+      if (failure != nil) { return fail(failure); }
+      if (stored != subject || !versionPattern.MatchString(version) || (binding != "" && !versionPattern.MatchString(binding))) { return fail(errors.New("SQL recovery recipient account is invalid")); }
+      if (binding == "" || binding != saved) { return ok(); }
+      const record = checkedRecovery(saved, address, pending, pendingVersion, digest, expires)?;
+      if (record.address != "") { recipient = new PasswordResetRecipient(subject, record.address, version); }
+      return ok();
+    })?;
+    return ok(recipient);
+  }
+
+  private function saveAddress(context: contextpkg.Context, provided: PasswordCredential | null, address: bstring, digest: bstring, expires: time.Time): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || !digestPattern.MatchString(digest) || !validExpiry(expires)) { return fail(errors.New("invalid SQL recovery address challenge")); }
+    checkMailbox(address)?; const pool = this.ready(context)?; let saved = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkRecoveryEngine(context, transaction)?;
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.hash != expected.passwordHash() || current.version != expected.version()) { return ok(); }
+      let binding = this.recoveryBinding(context, transaction, expected.subject())?;
+      const previous = this.readRecovery(context, transaction, expected.subject(), binding)?;
+      const now = this.now()?; if (!expires.After(now)) { return ok(); }
+      if (expires.After(now.Add(time.Hour))) { return fail(errors.New("SQL recovery address expiry exceeds one hour")); }
+      const marker = this.markers(7)?;
+      if (binding == "") {
+        binding = random.Text() + random.Text();
+        const bound = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET recovery_binding=" + marker[0] + " WHERE account_ref=" + marker[1], binding, reference(expected.subject()))?;
+      }
+      let confirmed: bstring = ""; if (previous != null) { confirmed = previous.address; }
+      let suffix: bstring = " ON CONFLICT(account_ref) DO UPDATE SET account_binding=excluded.account_binding,confirmed_address=excluded.confirmed_address,pending_address=excluded.pending_address,pending_version=excluded.pending_version,pending_digest=excluded.pending_digest,pending_expires_ms=excluded.pending_expires_ms";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE account_binding=VALUES(account_binding),confirmed_address=VALUES(confirmed_address),pending_address=VALUES(pending_address),pending_version=VALUES(pending_version),pending_digest=VALUES(pending_digest),pending_expires_ms=VALUES(pending_expires_ms)"; }
+      const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_account_recovery (account_ref,account_binding,confirmed_address,pending_address,pending_version,pending_digest,pending_expires_ms) VALUES (" + strings.Join(marker, ",") + ")" + suffix, reference(expected.subject()), binding, confirmed, address, current.version, digest, expires.UnixMilli())?;
+      saved = true; return ok();
+    })?;
+    return ok(saved);
+  }
+  private function findAddress(context: contextpkg.Context, subject: bstring): Result<RecoveryAddressChallenge | null> {
+    if (!validSubject(subject)) { return fail(errors.New("invalid SQL recovery address subject")); }
+    let found: RecoveryAddressChallenge | null = null;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkRecoveryEngine(context, transaction)?;
+      const current = this.lock(context, transaction, subject)?; if (current == null) { return ok(); }
+      const binding = this.recoveryBinding(context, transaction, subject)?;
+      const record = this.readRecovery(context, transaction, subject, binding)?;
+      if (record != null && record.pending != "" && record.version == current.version) { found = new RecoveryAddressChallenge(subject, record.pending, record.version, record.digest, time.UnixMilli(record.expires)); }
+      return ok();
+    })?;
+    return ok(found);
+  }
+  private function confirmAddress(context: contextpkg.Context, provided: RecoveryAddressChallenge | null): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !versionPattern.MatchString(expected.version()) || !digestPattern.MatchString(expected.digest()) || !validExpiry(expected.expires())) { return fail(errors.New("invalid SQL recovery address confirmation")); }
+    checkMailbox(expected.address())?; let changed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkRecoveryEngine(context, transaction)?;
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.version != expected.version()) { return ok(); }
+      const binding = this.recoveryBinding(context, transaction, expected.subject())?;
+      const record = this.readRecovery(context, transaction, expected.subject(), binding)?;
+      if (record == null || record.version != expected.version() || record.pending != expected.address() || record.expires != expected.expires().UnixMilli() ||
+          subtle.ConstantTimeCompare(bytes.NewBufferString(record.digest).Bytes(), bytes.NewBufferString(expected.digest()).Bytes()) != 1) { return ok(); }
+      const now = this.now()?; if (!expected.expires().After(now)) { return ok(); }
+      this.writeRecovery(context, transaction, expected.subject(), record.pending)?;
+      this.write(context, transaction, expected.subject(), current.hash, current.role)?;
+      this.recordMutation(context, transaction, SecurityAction.RESET_ADDRESS_CHANGE, expected.subject())?;
+      changed = true; return ok();
+    })?;
+    return ok(changed);
+  }
+  private function writeRecovery(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring, address: bstring): Result<void> {
+    const marker = this.markers(2)?;
+    const result = transaction.ExecContext(context, "UPDATE kranbelk_sql_account_recovery SET confirmed_address=" + marker[0] + ",pending_address='',pending_version='',pending_digest='',pending_expires_ms=0 WHERE account_ref=" + marker[1], address, reference(subject))?;
+    // Confirmation/removal is already serialized by the base account row. A
+    // repeated assignment may have affected count zero on MySQL.
+    return ok();
+  }
+  public function removeRecoveryAddress(context: contextpkg.Context, provided: PasswordCredential | null): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version())) { return fail(errors.New("invalid SQL recovery address removal")); }
+    let changed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.checkRecoveryEngine(context, transaction)?;
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.hash != expected.passwordHash() || current.version != expected.version()) { return ok(); }
+      const binding = this.recoveryBinding(context, transaction, expected.subject())?;
+      const record = this.readRecovery(context, transaction, expected.subject(), binding)?;
+      if (record == null || (record.address == "" && record.pending == "")) { return ok(); }
+      this.writeRecovery(context, transaction, expected.subject(), "")?;
+      this.write(context, transaction, expected.subject(), current.hash, current.role)?;
+      this.recordMutation(context, transaction, SecurityAction.RESET_ADDRESS_REMOVE, expected.subject())?;
+      changed = true; return ok();
+    })?;
+    return ok(changed);
+  }
+  private function insert(context: contextpkg.Context, subject: bstring, encoded: bstring, role: bstring): Result<boolean> {
+    if (!validSubject(subject) || !validText(encoded, 4096) || !validRole(role)) { return fail(errors.New("invalid SQL account registration")); }
+    const pool = this.ready(context)?;
+    const version = random.Text() + random.Text(); const marker = this.markers(5)?; let inserted = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      // This also obtains SQLite's writer lock when the subject does not exist.
+      const current = this.lock(context, transaction, subject)?;
+      if (current != null) { return ok(); }
+      let suffix: bstring = " ON CONFLICT(account_ref) DO NOTHING";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE account_ref=account_ref"; }
+      const result = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_accounts (account_ref,subject,password_hash,account_role,credential_version) VALUES (" + strings.Join(marker, ",") + ")" + suffix, reference(subject), subject, encoded, role, version)?;
+      const saved = this.read(context, transaction, subject)?;
+      if (saved == null) { return fail(errors.New("SQL account was not persisted")); }
+      // This works with either MySQL clientFoundRows setting and a concurrent
+      // insert; the unique random version identifies this insertion only.
+      inserted = saved.version == version;
+      if (inserted) { this.recordMutation(context, transaction, SecurityAction.REGISTRATION, subject)?; } return ok();
+    })?;
+    return ok(inserted);
+  }
+  private function write(context: contextpkg.Context, transaction: *sql.Tx, subject: bstring, encoded: bstring, role: bstring): Result<void> {
+    const marker = this.markers(4)?; const version = random.Text() + random.Text();
+    const result = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET password_hash=" + marker[0] + ",account_role=" + marker[1] + ",credential_version=" + marker[2] + ",reset_digest='',reset_expires_ms=0 WHERE account_ref=" + marker[3], encoded, role, version, reference(subject))?;
+    const count = result.RowsAffected()?; if (count != 1) { return fail(errors.New("SQL account update was not persisted")); }
+    return ok();
+  }
+  private function replacePassword(context: contextpkg.Context, provided: PasswordCredential | null, replacement: bstring): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || !validText(replacement, 4096)) { return fail(errors.New("invalid SQL account password replacement")); }
+    let changed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.hash != expected.passwordHash() || current.version != expected.version() || current.hash == replacement) { return ok(); }
+      this.write(context, transaction, expected.subject(), replacement, current.role)?;
+      this.recordMutation(context, transaction, SecurityAction.PASSWORD_CHANGE, expected.subject())?; changed = true; return ok();
+    })?;
+    return ok(changed);
+  }
+  private function replaceRole(context: contextpkg.Context, provided: AccountRole | null, replacement: bstring): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validRole(expected.role()) || !versionPattern.MatchString(expected.version()) || !validRole(replacement)) { return fail(errors.New("invalid SQL account role replacement")); }
+    let changed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.role != expected.role() || current.version != expected.version()) { return ok(); }
+      this.write(context, transaction, expected.subject(), current.hash, replacement)?;
+      this.recordMutation(context, transaction, SecurityAction.ROLE_CHANGE, expected.subject())?; changed = true; return ok();
+    })?;
+    return ok(changed);
+  }
+  private function saveReset(context: contextpkg.Context, provided: PasswordCredential | null, digest: bstring, expires: time.Time): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !validText(expected.passwordHash(), 4096) || !versionPattern.MatchString(expected.version()) || !digestPattern.MatchString(digest) || !validExpiry(expires)) { return fail(errors.New("invalid SQL account reset challenge")); }
+    const pool = this.ready(context)?;
+    let saved = false; const marker = this.markers(3)?;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.hash != expected.passwordHash() || current.version != expected.version()) { return ok(); }
+      const now = this.now()?; if (!expires.After(now)) { return ok(); }
+      if (expires.After(now.Add(time.Hour))) { return fail(errors.New("SQL account reset expiry exceeds one hour")); }
+      const result = transaction.ExecContext(context, "UPDATE kranbelk_sql_accounts SET reset_digest=" + marker[0] + ",reset_expires_ms=" + marker[1] + " WHERE account_ref=" + marker[2], digest, expires.UnixMilli(), reference(expected.subject()))?;
+      saved = true; return ok();
+    })?;
+    return ok(saved);
+  }
+  private function findReset(context: contextpkg.Context, subject: bstring): Result<PasswordResetChallenge | null> {
+    const current = this.read(context, nil, subject)?;
+    if (current == null || current.digest == "") { return ok(null); }
+    return ok(new PasswordResetChallenge(subject, current.version, current.digest, time.UnixMilli(current.expires)));
+  }
+  private function replaceReset(context: contextpkg.Context, provided: PasswordResetChallenge | null, replacement: bstring): Result<boolean> {
+    const expected = provided;
+    if (expected == null || !validSubject(expected.subject()) || !versionPattern.MatchString(expected.version()) || !digestPattern.MatchString(expected.digest()) || !validExpiry(expected.expires()) || !validText(replacement, 4096)) { return fail(errors.New("invalid SQL account reset replacement")); }
+    let changed = false;
+    this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      const current = this.lock(context, transaction, expected.subject())?;
+      if (current == null || current.version != expected.version() || current.expires != expected.expires().UnixMilli() || current.hash == replacement ||
+          subtle.ConstantTimeCompare(bytes.NewBufferString(current.digest).Bytes(), bytes.NewBufferString(expected.digest()).Bytes()) != 1) { return ok(); }
+      const now = this.now()?; if (!expected.expires().After(now)) { return ok(); }
+      this.write(context, transaction, expected.subject(), replacement, current.role)?;
+      this.recordMutation(context, transaction, SecurityAction.PASSWORD_RESET, expected.subject())?; changed = true; return ok();
+    })?;
+    return ok(changed);
+  }
+}
+
+export function createSQLAccountStoreWithClock(database: SQLDatabase | null, backend: bstring, clock: TimeSource | null): Result<SQLAccountStore> {
+  if (database == null || clock == null) { return fail(errors.New("SQL account store requires database and clock")); }
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?; const pool = database.native()?;
+  return ok(new SQLAccountStore(database, dialect, clock));
+}
+export function createSQLAccountStore(database: SQLDatabase | null, backend: bstring): Result<SQLAccountStore> {
+  return createSQLAccountStoreWithClock(database, backend, (): time.Time => { return time.Now(); });
+}

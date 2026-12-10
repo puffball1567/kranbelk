@@ -1,0 +1,14 @@
+[project]
+name = "kranbelk-redis-client"
+version = "0.1.0"
+go-module = "github.com/puffball1567/kranbelk/adapters/redis-client"
+go-version = "1.26.0"
+
+[package]
+entry = "index.km"
+min-kinmokusei = "0.4.10"
+backend = "go"
+license = "Apache-2.0"
+
+[go.dependencies]
+"github.com/redis/go-redis/v9" = "v9.23.0"

@@ -1,0 +1,42 @@
+import { bindInput } from "kinmokusei/input";
+import go bytes from "bytes";
+import go encoding from "encoding/json";
+import go os from "os";
+
+struct RawInput { public name: bstring; public count: int; }
+class InputUser { constructor(public name: string) {} }
+
+function read(payload: bstring): Result<RawInput> {
+  let raw = RawInput { name: "", count: 0 };
+  const err = encoding.Unmarshal(bytes.NewBufferString(payload).Bytes(), &raw);
+  if (err != nil) { return fail(err); }
+  return ok(raw);
+}
+
+function construct(raw: RawInput): Result<InputUser> {
+  const name = string(raw.name)?;
+  return ok(new InputUser(name));
+}
+
+function main(): void {
+  let current = new InputUser("original");
+  const previous = current;
+  let published = 0;
+  const publish = (value: InputUser): void => { current = value; published++; };
+  const [decodeError] = bindInput(
+    (): Result<RawInput> => { return read("{\"name\":\"partial\",\"count\":\"invalid\"}"); },
+    construct, publish,
+  );
+  if (decodeError == nil || published != 0 || current.name != "original" || previous.name != "original") { os.Exit(1); }
+  const invalid: byte[] = [255];
+  const [textError] = bindInput(
+    (): Result<RawInput> => { return ok(RawInput { name: bstring(invalid), count: 1 }); },
+    construct, publish,
+  );
+  if (textError == nil || published != 0 || current.name != "original") { os.Exit(2); }
+  const [successError] = bindInput(
+    (): Result<RawInput> => { return read("{\"name\":\"日本語\",\"count\":1}"); },
+    construct, publish,
+  );
+  if (successError != nil || published != 1 || current.name != "日本語" || previous.name != "original") { os.Exit(3); }
+}

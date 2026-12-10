@@ -1,0 +1,2 @@
+ALTER TABLE workflow_report_submissions ADD COLUMN completed_at_ms BIGINT;
+CREATE INDEX workflow_report_submissions_completed_at ON workflow_report_submissions (completed_at_ms);

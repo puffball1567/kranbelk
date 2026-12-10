@@ -1,0 +1,103 @@
+import { Application, AuthenticationOptions, Container, Context, PrincipalKey, ServiceKey, ServiceProvider, ServiceResolver, authenticationRequired, createApplication, createKernel, createPolicySet, defaultCORSOptions, defaultSecurityHeadersOptions, defaultRuntimeOptions, principalFromContext } from "../../kranbelk";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+struct User { public name: bstring; public administrator: boolean; }
+const userKey = PrincipalKey<User> { name: "user" };
+const currentUserKey = ServiceKey<User> { name: "current-user" };
+const bearerOptions = AuthenticationOptions { challenge: "Bearer realm=\"demo\"" };
+const cookieOptions = AuthenticationOptions { challenge: "Session realm=\"demo\"" };
+
+// Deliberately fixed demonstration credentials, not a session/token store.
+function demoUser(credential: bstring): Result<User> {
+  if (credential == "demo-admin") { return ok(User { name: "Administrator", administrator: true }); }
+  if (credential == "demo-reader") { return ok(User { name: "Reader", administrator: false }); }
+  return fail(authenticationRequired());
+}
+
+function identityProvider(): ServiceProvider {
+  return ServiceProvider {
+    name: "identity",
+    register: (container: Container): Result<void> => {
+      return container.scoped<User>(currentUserKey, nil, (services: ServiceResolver): Result<User> => {
+        return principalFromContext<User>(services.context(), userKey);
+      });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      app.securityHeaders(defaultSecurityHeadersOptions())?;
+      app.cors(defaultCORSOptions(["https://web.example"]))?;
+      const policies = createPolicySet<User>();
+      policies.define("profile.view", (context: Context, user: User): Result<boolean> => { return ok(user.administrator); })?;
+      const bearer = app.group("/bearer");
+      bearer.authenticate<User>(userKey, bearerOptions, (context: Context): Result<User> => {
+        const credential = context.bearerToken()?;
+        return demoUser(credential);
+      })?;
+      bearer.authorizeAbility<User>(userKey, bearerOptions, policies, "profile.view")?;
+      bearer.getResult("/profile", showProfile);
+      const cookie = app.group("/cookie");
+      cookie.authenticate<User>(userKey, cookieOptions, (context: Context): Result<User> => {
+        const [credential, err] = context.cookie("demo-session");
+        if (err != nil) { return fail(authenticationRequired()); }
+        return demoUser(credential);
+      })?;
+      cookie.authorizeAbility<User>(userKey, cookieOptions, policies, "profile.view")?;
+      cookie.getResult("/profile", showProfile);
+      return ok();
+    },
+    shutdown: null,
+  };
+}
+
+function showProfile(context: Context): Result<void> {
+  const services = context.services()?;
+  const user = services.get(currentUserKey)?;
+  context.json(200, { name: user.name });
+  return ok();
+}
+
+function verifyExample(app: Application): Result<void> {
+  const headers = makeMap[bstring, bstring]();
+  const missing = app.testClient().get("/bearer/profile")?;
+  if (missing.status() != 401 || missing.header("WWW-Authenticate") != bearerOptions.challenge) { return fail(fmt.Errorf("missing bearer credential was accepted")); }
+  headers["Authorization"] = "Bearer demo-reader";
+  const denied = app.testClient().request("GET", "/bearer/profile", "", headers)?;
+  if (denied.status() != 403) { return fail(fmt.Errorf("reader was authorized")); }
+  headers["Authorization"] = "Bearer demo-admin";
+  const allowed = app.testClient().request("GET", "/bearer/profile", "", headers)?;
+  if (allowed.status() != 200 || allowed.body() != "{\"name\":\"Administrator\"}") { return fail(fmt.Errorf("request scope did not receive bearer identity")); }
+  headers["Cookie"] = "demo-session=demo-admin";
+  const cookie = app.testClient().request("GET", "/cookie/profile", "", headers)?;
+  if (cookie.status() != 200) { return fail(fmt.Errorf("cookie adapter did not authenticate")); }
+  const noCookie = app.testClient().get("/cookie/profile")?;
+  if (noCookie.status() != 401) { return fail(fmt.Errorf("cookie adapter inherited bearer identity")); }
+  headers["Origin"] = "https://web.example";
+  headers["Access-Control-Request-Method"] = "GET";
+  const preflight = app.testClient().request("OPTIONS", "/bearer/profile", "", headers)?;
+  if (preflight.status() != 204) { return fail(fmt.Errorf("preflight reached authentication")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  kernel.add(identityProvider())?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const app = kernel.start(contextpkg.Background(), time.Second)?;
+    verifyExample(app)?;
+    kernel.shutdown(contextpkg.Background())?;
+    fmt.Println("kranbelk authentication integration ok");
+    return ok();
+  }
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return kernel.runUntil(context, defaultRuntimeOptions());
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

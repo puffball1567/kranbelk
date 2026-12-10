@@ -1,0 +1,105 @@
+import { createAuthenticationCallback, AuthenticationOptions, Container, Context, Job, MailMessage, Notification, PrincipalKey, ServiceKey, ServiceResolver, createApplication, createFakeClock, createFakeJobQueue, createFakeMailTransport, createFakeNotificationChannel, createJobWorker, createNotificationDispatcher, createTaskScheduler, createTestAuthenticator, enqueueJob, mailNotificationChannel, notificationDeliveryJob, principalFromContext, registerNotificationJobHandler } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+class ReportUser {
+  constructor(public email: bstring, public canRequest: boolean) {}
+}
+
+function run(): Result<void> {
+  const jobs = createFakeJobQueue(4)?;
+  defer jobs.close();
+  const mail = createFakeMailTransport();
+  defer mail.close();
+  const audit = createFakeNotificationChannel();
+  defer audit.close();
+  const dispatcher = createNotificationDispatcher();
+  defer dispatcher.close();
+  const mailChannel = mailNotificationChannel(mail.adapter(), "reports@example.test")?;
+  dispatcher.register("mail", mailChannel)?;
+  dispatcher.register("audit", audit.adapter())?;
+  const worker = createJobWorker(jobs.adapter())?;
+  registerNotificationJobHandler(worker, dispatcher)?;
+
+  jobs.assertNothingEnqueued()?;
+  mail.assertNothingSent()?;
+  audit.assertNothingSent()?;
+  const app = createApplication();
+  const userKey = PrincipalKey<ReportUser> { name: "user" };
+  const currentUser = ServiceKey<ReportUser> { name: "current-user" };
+  const services = new Container();
+  defer services.close();
+  services.scoped<ReportUser>(currentUser, nil, (scope: ServiceResolver): Result<ReportUser> => {
+    return principalFromContext<ReportUser>(scope.context(), userKey);
+  })?;
+  app.serviceScopes(services)?;
+  const reports = app.group("/reports");
+  const options = AuthenticationOptions { challenge: "Test" };
+  const testVerify = createTestAuthenticator<ReportUser>(userKey)?;
+  const verify = createAuthenticationCallback<ReportUser>(testVerify);
+  reports.authenticate<ReportUser>(userKey, options, verify)?;
+  reports.authorize<ReportUser>(userKey, options, (context: Context, user: ReportUser): Result<boolean> => { return ok(user.canRequest); })?;
+  reports.postResult("/:id", (context: Context): Result<void> => {
+    const scope = context.services()?;
+    const user = scope.get<ReportUser>(currentUser)?;
+    const notification = new Notification(user.email, "Report " + context.param("id"), "Your report is ready.");
+    const job = notificationDeliveryJob(["audit", "mail"], notification)?;
+    enqueueJob(jobs.adapter(), context.requestContext(), job)?;
+    context.status(202);
+    return ok();
+  });
+  const guest = app.testClient().postJSON("/reports/42", "{}")?;
+  const reader = app.testClient().actingAs<ReportUser>(userKey, new ReportUser("reader@example.test", false))?;
+  const forbidden = reader.postJSON("/reports/42", "{}")?;
+  if (guest.status() != 401 || forbidden.status() != 403) { return fail(errors.New("report authorization was bypassed")); }
+  jobs.assertNothingEnqueued()?;
+  const author = app.testClient().actingAs<ReportUser>(userKey, new ReportUser("alice@example.test", true))?;
+  const response = author.postJSON("/reports/42", "{\"requested\":true}")?;
+  if (response.status() != 202) { return fail(errors.New("report request was not accepted")); }
+  const loggedOut = author.asGuest().postJSON("/reports/42", "{}")?;
+  if (loggedOut.status() != 401) { return fail(errors.New("guest test client retained its identity")); }
+  jobs.assertEnqueued((job: Job): boolean => {
+    return job.name == "kranbelk.notification.send" && strings.Contains(job.payload, "Report 42");
+  }, 1)?;
+  mail.assertNothingSent()?;
+  audit.assertNothingSent()?;
+
+  // Worker execution uses its own context after the HTTP response.
+  const background = contextpkg.Background();
+  worker.runOne(background)?;
+  mail.assertSent((message: MailMessage): boolean => {
+    return len(message.to) == 1 && message.to[0] == "alice@example.test" && message.subject == "Report 42";
+  }, 1)?;
+  audit.assertSent((notification: Notification): boolean => {
+    return notification.recipient == "alice@example.test" && notification.title == "Report 42";
+  }, 1)?;
+
+  const clock = createFakeClock(time.Unix(100, 0));
+  const scheduler = createTaskScheduler();
+  defer scheduler.close();
+  scheduler.useClock(clock.now)?;
+  scheduler.every("reports.hourly", time.Hour, (context: contextpkg.Context): Result<void> => {
+    const notification = new Notification("alice@example.test", "Hourly report", "Scheduled report is ready.");
+    const job = notificationDeliveryJob(["audit", "mail"], notification)?;
+    return enqueueJob(jobs.adapter(), context, job);
+  })?;
+  clock.advance(time.Hour)?;
+  const executed = scheduler.runDue(background)?;
+  if (executed != 1) { return fail(errors.New("scheduled report did not become due")); }
+  worker.runOne(background)?;
+  jobs.assertEnqueued((job: Job): boolean => { return job.name == "kranbelk.notification.send"; }, 2)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.subject == "Hourly report"; }, 1)?;
+  audit.assertSent((notification: Notification): boolean => { return notification.recipient == "alice@example.test"; }, 2)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.to[0] == "other@example.test"; }, 0)?;
+  fmt.Println("kranbelk feature testing integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

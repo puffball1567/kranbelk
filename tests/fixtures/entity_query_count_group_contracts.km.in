@@ -1,0 +1,110 @@
+
+import { NullableRecordCountGroup, NullableRecordIntCountGroup, NullableRecordUintCountGroup } from "../app/repositories/nullable_record_repository";
+
+function verifyCountGroups(records: NullableRecordRepository, teams: TeamRepository, members: MemberRepository, nodes: NodeRepository, database: Database): Result<void> {
+  const a = new NullableRecord(); a.title = nullable<bstring>("Group 金木犀' OR 1=1 --"); a.total = nullable<uint64>(11); a.balance = nullable<int64>(-2); const first = records.create(a)?;
+  const b = new NullableRecord(); b.title = nullable<bstring>("Group 金木犀' OR 1=1 --"); b.total = nullable<uint64>(9007199254740993); b.balance = nullable<int64>(-2); const second = records.create(b)?;
+  const c = new NullableRecord(); c.title = nullable<bstring>(""); c.total = nullable<uint64>(0); c.balance = nullable<int64>(0); const blank = records.create(c)?;
+  const absent = records.create(new NullableRecord())?;
+  const base = records.query().whereIn("id", [a.id, b.id, c.id, absent.id]);
+  const signedGroups: NullableRecordIntCountGroup[] = base.orderByCount("desc").countByInt("balance", 10, 0)?;
+  const unsignedGroups: NullableRecordUintCountGroup[] = base.countByUint("total", 10, 0)?;
+  if (len(signedGroups) != 3 || len(unsignedGroups) != 4) { return fail(errors.New("integer group counts lost a key")); }
+  const negativeKey = signedGroups[0].value; const zeroKey = unsignedGroups[1].value; const largeKey = unsignedGroups[3].value;
+  if (negativeKey == null || negativeKey.value != -2 || signedGroups[0].count != 2 || signedGroups[1].value != null || unsignedGroups[0].value != null || zeroKey == null || zeroKey.value != uint64(0) || largeKey == null || largeKey.value != uint64(9007199254740993)) { return fail(errors.New("integer group counts lost NULL, zero, sign or precision")); }
+  const [_, unsignedAsSigned] = base.countByInt("total", 1, 0);
+  const [_, signedAsUnsigned] = base.countByUint("balance", 1, 0);
+  if (unsignedAsSigned == nil || signedAsUnsigned == nil) { return fail(errors.New("integer grouping accepted the wrong key type")); }
+  const groups: NullableRecordCountGroup[] = base.orderBy("id", "desc").countBy("title", 100, 0)?;
+  if (len(groups) != 3 || groups[0].value != null || groups[0].count != 1 || groups[1].count != 1 || groups[2].count != 2) { return fail(errors.New("text grouping lost NULL/duplicate counts or deterministic ordering")); }
+  const empty = groups[1].value; const text = groups[2].value;
+  if (empty == null || empty.value != "" || text == null || text.value != "Group 金木犀' OR 1=1 --") { return fail(errors.New("empty/Unicode/SQL-looking group key changed")); }
+  const page = base.countBy("title", 1, 1)?; const beyond = base.countBy("title", 1, 3)?;
+  const noRows = base.where("id", 0).countBy("title", 10, 0)?;
+  if (len(page) != 1 || page[0].count != 1 || page[0].value == null || len(beyond) != 0 || len(noRows) != 0) { return fail(errors.New("group paging applied to input rows instead of groups")); }
+  const filtered = base.whereGroup((q) => q.where("title", "Group 金木犀' OR 1=1 --").orWhereNull("title")).countBy("title", 10, 0)?;
+  if (len(filtered) != 2 || filtered[0].value != null || filtered[1].count != 2) { return fail(errors.New("grouped OR filters changed")); }
+  const popular = base.havingCount(">=", 2).orderByCount("desc");
+  const popularRows = popular.countBy("title", 10, 0)?;
+  const desc = base.orderByCount("DESC").countBy("title", 10, 0)?;
+  const asc = base.orderByCount("asc").countBy("title", 10, 0)?;
+  const rankedPage = base.havingCount(">=", 1).havingCount("<=", 2).orderByCount("desc").countBy("title", 1, 1)?;
+  if (len(popularRows) != 1 || popularRows[0].count != 2 || len(desc) != 3 || desc[0].count != 2 || desc[1].value != null || asc[0].value != null || len(rankedPage) != 1 || rankedPage[0].value != null) { return fail(errors.New("HAVING/count ordering/tie-breaking/group page failed")); }
+  const none = base.havingCount("=", 0).countBy("title", 10, 0)?;
+  const unequal = base.havingCount("!=", 2).countBy("title", 10, 0)?;
+  if (len(none) != 0 || len(unequal) != 2) { return fail(errors.New("count comparison boundaries failed")); }
+  const [_, invalidHaving] = base.havingCount("OR 1=1", 1).countBy("title", 10, 0);
+  const [_, negativeHaving] = base.havingCount(">=", -1).countBy("title", 10, 0);
+  const [_, invalidCountOrder] = base.orderByCount("desc;DROP").countBy("title", 10, 0);
+  const [_, rowOption] = popular.get(); const [_, countOption] = popular.count();
+  const [_, scalarOption] = popular.countDistinct("title"); const [_, cursorOption] = popular.cursorPage(1, "");
+  const [_, orderOnly] = base.orderByCount("desc").first();
+  if (invalidHaving == nil || negativeHaving == nil || invalidCountOrder == nil || rowOption == nil || countOption == nil || scalarOption == nil || cursorOption == nil || orderOnly == nil) { return fail(errors.New("group-only options were ignored or accepted invalid input")); }
+  const orCounts = base.havingCount("=", 1).orHavingCount("=", 2).havingCount("<", 2).countBy("title", 10, 0)?;
+  const leadingOr = base.orHavingCount("=", 2).countBy("title", 10, 0)?;
+  const whereGuard = base.where("title", "Group 金木犀' OR 1=1 --").havingCount("=", 1).orHavingCount("=", 2).countBy("title", 10, 0)?;
+  const [_, invalidOrHaving] = base.orHavingCount("OR 1=1", 1).countBy("title", 10, 0);
+  const [_, orScalarOption] = base.orHavingCount("=", 1).count();
+  if (len(orCounts) != 2 || orCounts[0].count != 1 || orCounts[1].count != 1 || len(leadingOr) != 1 || leadingOr[0].count != 2 || len(whereGuard) != 1 || whereGuard[0].count != 2 || invalidOrHaving == nil || orScalarOption == nil) { return fail(errors.New("OR HAVING precedence/WHERE protection/refusal failed")); }
+  const total = base.count()?; const restored = base.findByID(a.id)?; const amount = restored.total;
+  if (total != 4 || amount == null || amount.value != 11) { return fail(errors.New("group projection contaminated later Entity restoration")); }
+  const saved = records.save(restored)?;
+  const app = createApplication(); app.get("/groups", (response: Context): void => { response.json(200, groups); });
+  app.get("/numeric-groups", (response: Context): void => { response.json(200, { signed: signedGroups, unsigned: unsignedGroups }); });
+  const json = app.testClient().get("/groups")?;
+  if (json.status() != 200 || !strings.Contains(json.body(), "\"value\":null") || !strings.Contains(json.body(), "\"value\":\"\"") || !strings.Contains(json.body(), "\"count\":2") || strings.Contains(json.body(), "\"value\":{\"value\"")) { return fail(errors.New("group DTO JSON lost scalar/nullable shape")); }
+  const numericJSON = app.testClient().get("/numeric-groups")?;
+  if (numericJSON.status() != 200 || !strings.Contains(numericJSON.body(), "\"value\":-2") || !strings.Contains(numericJSON.body(), "\"value\":9007199254740993") || !strings.Contains(numericJSON.body(), "\"value\":null")) { return fail(errors.New("integer count group JSON lost numeric precision or shape")); }
+  const owner = teams.createValues(TeamValues { name: "Group A" })?; const peer = teams.createValues(TeamValues { name: "Group Z" })?;
+  const one = members.createValues(MemberValues { name: "Group first", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const two = members.createValues(MemberValues { name: "Group second", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const three = members.createValues(MemberValues { name: "Group third", nickname: null, teamID: nullable<uint64>(peer.id) })?;
+  const orphan = members.createValues(MemberValues { name: "Group orphan", nickname: null, teamID: null })?;
+  const individuals = members.query().whereIn("id", [one.id, two.id, three.id, orphan.id]);
+  const joined = individuals.leftJoin("team").with("team.members");
+  const groupedTeam = joined.havingCount(">=", 2).orderByCount("desc").countByUint("team.id", 1, 0)?;
+  const groupedTeamID = groupedTeam[0].value;
+  if (len(groupedTeam) != 1 || groupedTeamID == null || groupedTeamID.value != owner.id || groupedTeam[0].count != 2) { return fail(errors.New("qualified integer group count lost JOIN or HAVING semantics")); }
+  const joinedAverages = joined.havingCount(">=", 2).avgByUint("team.id", "team.id", 1, 0)?;
+  if (len(joinedAverages) != 1) { return fail(errors.New("joined average lost group or HAVING")); }
+  const joinedMean = joinedAverages[0].value;
+  if (joinedMean == null || joinedMean.value != float64(owner.id)) { return fail(errors.New("joined average selected the wrong column")); }
+  const owners = joined.orderBy("team.name", "desc").countBy("Team.name", 10, 0)?;
+  const rankedOwners = joined.havingCount(">=", 2).orderByCount("desc").countBy("team.name", 10, 0)?;
+  if (len(rankedOwners) != 1 || rankedOwners[0].count != 2) { return fail(errors.New("JOIN grouped HAVING failed")); }
+  const has = joined.whereHas("team.members", (q) => q.where("name", one.name)).countBy("team.name", 10, 0)?;
+  if (len(owners) != 3 || owners[0].value != null || owners[0].count != 1 || owners[1].count != 2 || owners[2].count != 1 || len(has) != 1 || has[0].count != 2) { return fail(errors.New("LEFT JOIN/with/EXISTS group counts failed")); }
+  const scoped = database.session(nil, database.context())?;
+  const restricted = new MemberRepository(scoped.Where("id = ?", one.id).Or("id = ?", orphan.id)); restricted.useDatabase(database)?;
+  const scopeGroups = restricted.query().where("name", orphan.name).countBy("name", 10, 0)?;
+  if (len(scopeGroups) != 1 || scopeGroups[0].count != 1) { return fail(errors.New("existing ORM OR restriction bypassed")); }
+  const [_, numeric] = base.countBy("total", 10, 0); const [_, unknown] = base.where("id", 0).countBy("missing", 10, 0);
+  const [_, injection] = base.countBy("title;DROP TABLE users", 10, 0); const [_, wildcard] = base.countBy("*", 10, 0);
+  const [_, unjoined] = individuals.countBy("team.name", 10, 0); const [_, badWith] = joined.with("missing").countBy("name", 10, 0);
+  const [_, badOrder] = base.orderBy("missing", "asc").countBy("title", 10, 0);
+  const [_, zero] = base.countBy("title", 0, 0); const [_, large] = base.countBy("title", 101, 0); const [_, negative] = base.countBy("title", 1, -1);
+  if (numeric == nil || unknown == nil || injection == nil || wildcard == nil || unjoined == nil || badWith == nil || badOrder == nil || zero == nil || large == nil || negative == nil) { return fail(errors.New("invalid grouped aggregate was ignored")); }
+  const transient = members.query().where("name", "Group transient").havingCount(">=", 2).orderByCount("desc"); const rollback = errors.New("group-count rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const temporary = members.createValues(MemberValues { name: "Group transient", nickname: null, teamID: null })?;
+    const another = members.createValues(MemberValues { name: "Group transient", nickname: null, teamID: null })?;
+    const inside = transient.countBy("name", 10, 0)?;
+    const insideNumeric = transient.countByUint("teamID", 10, 0)?;
+    if (len(inside) != 1 || inside[0].count != 2 || len(insideNumeric) != 1 || insideNumeric[0].count != 2 || insideNumeric[0].value != null) { return fail(errors.New("group count escaped current transaction")); }
+    return fail(rollback);
+  });
+  const after = transient.countBy("name", 10, 0)?; const afterNumeric = transient.countByUint("teamID", 10, 0)?;
+  if (!errors.Is(failure, rollback) || len(after) != 0 || len(afterNumeric) != 0) { return fail(errors.New("group count retained rolled-back execution")); }
+  const [canceledContext, cancel] = contextpkg.WithCancel(database.context()); cancel();
+  const canceled = new MemberRepository(scoped.WithContext(canceledContext)); const [_, canceledError] = canceled.query().countBy("name", 10, 0);
+  if (!errors.Is(canceledError, contextpkg.Canceled)) { return fail(errors.New("group count lost cancellation identity")); }
+  const root = nodes.createValues(NodeValues { label: "Group root", nodeID: null })?;
+  const leaf = nodes.createValues(NodeValues { label: "Group leaf", nodeID: nullable<uint64>(root.id) })?;
+  const self = nodes.query().whereIn("id", [root.id, leaf.id]).leftJoin("parent").countBy("parent.label", 10, 0)?;
+  if (len(self) != 2 || self[0].value != null || self[1].count != 1) { return fail(errors.New("namespaced self-reference grouped count failed")); }
+  nodes.deleteByID(leaf.id)?; nodes.deleteByID(root.id)?;
+  records.deleteByID(a.id)?; records.deleteByID(b.id)?; records.deleteByID(c.id)?; records.deleteByID(absent.id)?;
+  members.deleteByID(one.id)?; members.deleteByID(two.id)?; members.deleteByID(three.id)?; members.deleteByID(orphan.id)?;
+  teams.deleteByID(owner.id)?; teams.deleteByID(peer.id)?;
+  return ok();
+}

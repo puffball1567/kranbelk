@@ -1,0 +1,95 @@
+import { createApplication, createKernel, Kernel, ServiceProvider, Application, ServiceResolver } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import { databaseKey, ormKey, configureDatabase } from "../app/database";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+function exercise(): Result<void> {
+  const kernel = createKernel(createApplication());
+  configureProviders(kernel)?;
+  const app = kernel.start(contextpkg.Background(), time.Second)?;
+  const services = kernel.services().resolver()?;
+  const database = services.get(databaseKey)?;
+  const orm = services.get(ormKey)?;
+  const pool = database.native()?;
+  const samePool = orm.DB()?;
+  if (samePool != pool || pool.Stats().MaxOpenConnections != 1) { return fail(errors.New("ORM does not share configured SQL pool")); }
+  const made = orm.Exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+  if (made.Error != nil) { return fail(made.Error); }
+  const inserted = orm.Exec("INSERT INTO items(name) VALUES ('Alice')");
+  if (inserted.Error != nil || inserted.RowsAffected != 1) { return fail(errors.New("ORM write failed after startup context ended")); }
+  let count: int64 = 0;
+  const counted = orm.Raw("SELECT COUNT(*) FROM items").Scan(&count);
+  if (counted.Error != nil || count != 1) { return fail(errors.New("ORM read failed")); }
+  const [canceled, cancel] = contextpkg.WithCancel(contextpkg.Background());
+  cancel();
+  const rejected = orm.WithContext(canceled).Exec("INSERT INTO items(name) VALUES ('canceled')");
+  if (!errors.Is(rejected.Error, contextpkg.Canceled)) { return fail(errors.New("query ignored context cancellation")); }
+  const response = app.testClient().get("/health")?;
+  if (response.status() != 200) { return fail(errors.New("database provider broke application boot")); }
+  kernel.shutdown(contextpkg.Background())?;
+  if (pool.Ping() == nil) { return fail(errors.New("shutdown leaked SQL pool")); }
+  const [_, closedError] = services.get(ormKey);
+  if (closedError == nil) { return fail(errors.New("stopped kernel resolved ORM")); }
+  return ok();
+}
+
+function failures(): Result<void> {
+  const [nilError] = configureDatabase(null);
+  if (nilError == nil) { return fail(errors.New("nil kernel accepted")); }
+  const kernel = createKernel(createApplication());
+  configureDatabase(kernel)?;
+  const [duplicate] = configureDatabase(kernel);
+  if (duplicate == nil) { return fail(errors.New("duplicate provider accepted")); }
+  const cause = errors.New("later provider failed");
+  let pool: *sql.DB = nil;
+  kernel.add(ServiceProvider {
+    name: "fail-after-database",
+    register: null,
+    boot: (app: Application, services: ServiceResolver, context: contextpkg.Context): Result<void> => {
+      const database = services.get(databaseKey)?;
+      const opened = database.native()?;
+      pool = opened;
+      return fail(cause);
+    },
+    shutdown: null,
+  })?;
+  const [_, startupError] = kernel.start(contextpkg.Background(), time.Second);
+  if (!errors.Is(startupError, cause) || pool == nil || pool.Ping() == nil) { return fail(errors.New("failed startup leaked pool or lost cause")); }
+  os.Setenv("KRANBELK_DB_DSN", "")?;
+  const empty = createKernel(createApplication());
+  configureDatabase(empty)?;
+  const [_, emptyError] = empty.start(contextpkg.Background(), time.Second);
+  if (emptyError == nil) { return fail(errors.New("empty database source accepted")); }
+  const canceled = createKernel(createApplication());
+  configureDatabase(canceled)?;
+  const [context, cancel] = contextpkg.WithCancel(contextpkg.Background());
+  cancel();
+  const [_, cancelError] = canceled.start(context, time.Second);
+  if (!errors.Is(cancelError, contextpkg.Canceled)) { return fail(errors.New("startup cancellation lost")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  // Default SQLite creates its file under the generated database directory.
+  os.Unsetenv("KRANBELK_DB_DSN")?;
+  exercise()?;
+  const file = os.Stat("database/app.db")?;
+  // Process values override .env; in-memory connections remain available.
+  os.WriteFile(".env", bytes.NewBufferString("KRANBELK_DB_DSN=file:/missing/kranbelk/db.sqlite\n").Bytes(), 0o600)?;
+  os.Setenv("KRANBELK_DB_DSN", ":memory:")?;
+  exercise()?;
+  failures()?;
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+  fmt.Println("generated database lifecycle ok");
+}

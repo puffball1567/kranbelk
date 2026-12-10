@@ -1,0 +1,70 @@
+import { Application, RateLimitOptions, createMemoryRateLimitStore, AuthenticationOptions, Container, Context, PrincipalKey, ServiceKey, ServiceProvider, ServiceResolver, authenticationRequired, createApplication, createKernel, principalFromContext } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import { BillingServiceKey, provideBillingService } from "../app/services/billing_service";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+const principalKey = PrincipalKey<string> { name: "user" };
+const profileKey = ServiceKey<string> { name: "profile" };
+const options = AuthenticationOptions { challenge: "Bearer" };
+
+function check(): Result<void> {
+  const limiter = createMemoryRateLimitStore(16)?;
+  const kernel = createKernel(createApplication());
+  configureProviders(kernel)?;
+  kernel.add(provideBillingService())?;
+  kernel.add(ServiceProvider {
+    name: "private-api",
+    register: (container: Container): Result<void> => {
+      return container.scoped<string>(profileKey, [BillingServiceKey.name], (services: ServiceResolver): Result<string> => {
+        const billing = services.get(BillingServiceKey)?;
+        return principalFromContext<string>(services.context(), principalKey);
+      });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      const api = app.group("/private");
+      api.authenticate<string>(principalKey, options, (context: Context): Result<string> => {
+        const token = context.bearerToken()?;
+        if (token != "demo-admin" && token != "demo-reader") { return fail(authenticationRequired()); }
+        const user = string(token)?;
+        return ok(user);
+      })?;
+      api.authorize<string>(principalKey, options, (context: Context, user: string): Result<boolean> => { return ok(user == "demo-admin"); })?;
+      api.rateLimit(RateLimitOptions { namespace: "generated/account", limit: 1, window: time.Minute }, (context: Context): Result<bstring> => { const user = context.principal<string>(principalKey)?; return ok(user); }, limiter.adapter())?;
+      api.getResult("/profile", (context: Context): Result<void> => {
+        const request = context.services()?;
+        const user = request.get(profileKey)?;
+        context.text(200, user);
+        return ok();
+      });
+      return ok();
+    },
+    shutdown: (cleanup: contextpkg.Context): Result<void> => { limiter.close(); return ok(); },
+  })?;
+  const app = kernel.start(contextpkg.Background(), time.Second)?;
+  const publicResponse = app.testClient().get("/health")?;
+  if (publicResponse.status() != 200) { return fail(fmt.Errorf("auth protected generated public routes")); }
+  const missing = app.testClient().get("/private/profile")?;
+  if (missing.status() != 401 || missing.header("WWW-Authenticate") != "Bearer") { return fail(fmt.Errorf("generated app accepted anonymous identity")); }
+  const headers = makeMap[bstring, bstring]();
+  headers["Authorization"] = "Bearer demo-reader";
+  const denied = app.testClient().request("GET", "/private/profile", "", headers)?;
+  if (denied.status() != 403) { return fail(fmt.Errorf("generated app authorized reader")); }
+  headers["Authorization"] = "Bearer demo-admin";
+  const allowed = app.testClient().request("GET", "/private/profile", "", headers)?;
+  if (allowed.status() != 200 || allowed.body() != "demo-admin" || allowed.header("X-Content-Type-Options") != "nosniff") { return fail(fmt.Errorf("generated provider did not pass typed identity to scoped factory")); }
+  const limited = app.testClient().request("GET", "/private/profile", "", headers)?;
+  if (limited.status() != 429 || limited.header("Retry-After") == "" || limited.header("Cache-Control") != "no-store") { return fail(fmt.Errorf("generated rate limit did not stop excess requests")); }
+  kernel.shutdown(contextpkg.Background())?;
+  const [afterClose, closeError] = limiter.consume(contextpkg.Background(), RateLimitOptions { namespace: "generated/account", limit: 1, window: time.Minute }, "demo-admin");
+  if (closeError == nil) { return fail(fmt.Errorf("generated provider did not close limiter")); }
+  return ok();
+}
+
+function main(): void {
+  const [err] = check();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+  fmt.Println("generated authentication and rate limit integration ok");
+}

@@ -1,0 +1,193 @@
+import go inputjson from "encoding/json";
+import go inputbinding from "github.com/gin-gonic/gin/binding";
+import { createAuthenticationCallback, Application, AuthenticationOptions, Context, MemorySessionStore, PrincipalKey, Session, SessionManager, ViewSet, authenticationRequired, createApplication, createMemorySessionStore, createMessageCatalog, createSessionManager, createViewSet, defaultFormCSRFOptions, defaultServerOptions, defaultSessionOptions, putFormFeedback, takeFormFeedback, validatedFormRequest, InputSource, RequestInput, createRequestInput } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go regexp from "regexp";
+import go signal from "os/signal";
+import go strings from "strings";
+import go syscall from "syscall";
+import go time from "time";
+import go utf8 from "unicode/utf8";
+
+const sessionKey = PrincipalKey<Session> { name: "form.session" };
+const feedbackKey = "draft.form";
+const csrfInputPattern = regexp.MustCompile("name=\"_token\" value=\"([A-Za-z0-9_-]{26,128})\"");
+
+struct DraftInput { public Title: bstring; }
+struct FormFeedback { public Title: bstring; public Error: bstring; public Notice: bstring; }
+struct FormViewData { public Lang: bstring; public Title: bstring; public Error: bstring; public Notice: bstring; public Action: bstring; public CsrfToken: bstring; }
+struct FormExample { public app: Application; public store: MemorySessionStore; }
+
+function formSession(manager: SessionManager, context: Context): Result<Session> {
+  const [existing, err] = manager.current(context);
+  if (err == nil) { return ok(existing); }
+  if (!errors.Is(err, authenticationRequired())) { return fail(err); }
+  return manager.start(context, "");
+}
+
+function buildApplication(): Result<FormExample> {
+  const root = os.Getenv("KRANBELK_FORMS_ROOT");
+  if (root == "") { return fail(errors.New("KRANBELK_FORMS_ROOT must point to examples/forms")); }
+  const views = createViewSet();
+  views.addPage("draft.form", os.DirFS(root), "templates/shared/*.html", "templates/pages/form.html", "layout")?;
+  const messages = createMessageCatalog("en")?;
+  messages.add("en", "validation.title", "Title must contain 1–{count} characters")?;
+  messages.add("ja", "validation.title", "タイトルは1～{count}文字で入力してください")?;
+  messages.add("en", "draft.accepted", "Draft accepted: {title}")?;
+  messages.add("ja", "draft.accepted", "下書きを受け付けました: {title}")?;
+  const store = createMemorySessionStore(100)?;
+  let options = defaultSessionOptions();
+  // Local HTTP demo only; production keeps the secure cookie defaults.
+  options.cookieName = "demo-form";
+  options.secure = false;
+  const manager = createSessionManager(options, store.adapter())?;
+  const app = createApplication();
+  app.getNamedResult("draft.form", "/drafts/new", (context: Context): Result<void> => {
+    const session = formSession(manager, context)?;
+    const feedback = takeFormFeedback<FormFeedback>(store.flashAdapter(), context, session, feedbackKey, FormFeedback { Title: "", Error: "", Notice: "" }, decodeFormFeedback)?;
+    const action = app.urlFor("draft.submit", makeMap[bstring, bstring]())?;
+    const locale = messages.locale(context)?;
+    return views.render(context, 200, "draft.form", FormViewData {
+      Lang: locale, Title: feedback.Title, Error: feedback.Error, Notice: feedback.Notice,
+      Action: action, CsrfToken: session.csrfToken(),
+    });
+  })?;
+  const forms = app.group("/drafts");
+  forms.authenticate<Session>(sessionKey, AuthenticationOptions { challenge: "Session" }, createAuthenticationCallback<Session>(manager.current))?;
+  forms.csrfForm(defaultFormCSRFOptions(), (context: Context): Result<bstring> => {
+    const session = context.principal<Session>(sessionKey)?;
+    return ok(session.csrfToken());
+  })?;
+  const submit = validatedFormRequest<DraftInput, bstring>(
+    inputDraftInput(),
+    (context: Context, input: DraftInput): Result<bstring[]> => {
+      const title = strings.TrimSpace(input.Title);
+      if (title == "" || utf8.RuneCountInString(title) > 80 || len(input.Title) > 1024) {
+        const issue = messages.forRequest(context, "validation.title", 80, nil)?;
+        return ok([issue]);
+      }
+      return ok([]);
+    },
+    (context: Context, input: DraftInput, issues: bstring[]): Result<void> => {
+      const session = context.principal<Session>(sessionKey)?;
+      let feedback = FormFeedback { Title: "", Error: issues[0], Notice: "" };
+      if (len(input.Title) <= 1024) { feedback.Title = input.Title; }
+      putFormFeedback<FormFeedback>(store.flashAdapter(), context, session, feedbackKey, feedback)?;
+      const destination = app.urlFor("draft.form", makeMap[bstring, bstring]())?;
+      context.redirect(303, destination);
+      return ok();
+    },
+    (context: Context, input: DraftInput): Result<void> => {
+      const session = context.principal<Session>(sessionKey)?;
+      let parameters = makeMap[bstring, bstring]();
+      parameters["title"] = strings.TrimSpace(input.Title);
+      const notice = messages.forRequest(context, "draft.accepted", 1, parameters)?;
+      const feedback = FormFeedback { Title: "", Error: "", Notice: notice };
+      putFormFeedback<FormFeedback>(store.flashAdapter(), context, session, feedbackKey, feedback)?;
+      const destination = app.urlFor("draft.form", makeMap[bstring, bstring]())?;
+      context.redirect(303, destination);
+      return ok();
+    })?;
+  forms.postNamedResult("draft.submit", "/new", submit)?;
+  return ok(FormExample { app: app, store: store });
+}
+
+function pageToken(page: bstring): Result<bstring> {
+  const matches = csrfInputPattern.FindStringSubmatch(page);
+  if (len(matches) != 2) { return fail(errors.New("form page has no CSRF input")); }
+  return ok(matches[1]);
+}
+
+function verifyExample(app: Application): Result<void> {
+  const client = app.testClient();
+  const first = client.get("/drafts/new")?;
+  if (first.status() != 200 || first.header("Cache-Control") != "no-store" || !strings.Contains(first.body(), "action=\"/drafts/new\"") || first.header("Set-Cookie") == "") {
+    return fail(errors.New("initial form was not rendered"));
+  }
+  const token = pageToken(first.body())?;
+  let headers = makeMap[bstring, bstring]();
+  headers["Content-Type"] = "application/x-www-form-urlencoded";
+  const refused = client.request("POST", "/drafts/new", "Title=ignored", headers)?;
+  if (refused.status() != 403) { return fail(errors.New("form accepted a missing CSRF token")); }
+  const otherClient = app.testClient();
+  const otherPage = otherClient.get("/drafts/new")?;
+  const otherToken = pageToken(otherPage.body())?;
+  const crossed = otherClient.request("POST", "/drafts/new", "_token=" + token + "&Title=ignored", headers)?;
+  if (crossed.status() != 403 || otherToken == token) { return fail(errors.New("form token crossed sessions")); }
+  const invalid = client.request("POST", "/drafts/new", "_token=" + token + "&Title=%3Cscript%3E" + strings.Repeat("x", 81), headers)?;
+  if (invalid.status() != 303 || invalid.header("Location") != "/drafts/new") { return fail(errors.New("invalid input did not redirect")); }
+  const restored = client.get(invalid.header("Location"))?;
+  if (restored.status() != 200 || !strings.Contains(restored.body(), "Title must contain 1") || !strings.Contains(restored.body(), "&lt;script&gt;") || strings.Contains(restored.body(), "<script>") || !strings.Contains(restored.body(), "value=\"&lt;script&gt;")) {
+    return fail(errors.New("invalid input or error was not restored safely"));
+  }
+  const consumed = client.get("/drafts/new")?;
+  if (strings.Contains(consumed.body(), "Title must contain 1") || strings.Contains(consumed.body(), "&lt;script&gt;")) { return fail(errors.New("invalid form flash was shown twice")); }
+  const isolated = otherClient.get("/drafts/new")?;
+  if (strings.Contains(isolated.body(), "Title must contain 1")) { return fail(errors.New("form feedback crossed sessions")); }
+  const success = client.request("POST", "/drafts/new", "_token=" + token + "&Title=Kinmokusei", headers)?;
+  if (success.status() != 303 || success.header("Location") != "/drafts/new") { return fail(errors.New("valid form did not redirect")); }
+  const shown = client.get(success.header("Location"))?;
+  const spent = client.get("/drafts/new")?;
+  if (!strings.Contains(shown.body(), "Draft accepted: Kinmokusei") || strings.Contains(spent.body(), "Draft accepted: Kinmokusei")) { return fail(errors.New("success notice was not consumed once")); }
+  headers["Accept-Language"] = "ja-JP, en;q=0.5";
+  const japaneseInvalid = client.request("POST", "/drafts/new", "_token=" + token + "&Title=", headers)?;
+  if (japaneseInvalid.status() != 303) { return fail(errors.New("localized validation did not redirect")); }
+  const japanesePage = client.request("GET", "/drafts/new", "", headers)?;
+  if (!strings.Contains(japanesePage.body(), "lang=\"ja\"") || !strings.Contains(japanesePage.body(), "タイトルは1～80文字")) {
+    return fail(errors.New("localized validation was not rendered"));
+  }
+  const japaneseSuccess = client.request("POST", "/drafts/new", "_token=" + token + "&Title=Kinmokusei", headers)?;
+  if (japaneseSuccess.status() != 303) { return fail(errors.New("localized success did not redirect")); }
+  const japaneseNotice = client.request("GET", "/drafts/new", "", headers)?;
+  if (!strings.Contains(japaneseNotice.body(), "下書きを受け付けました: Kinmokusei")) { return fail(errors.New("localized success was not rendered")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const example = buildApplication()?;
+  defer example.store.close();
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    verifyExample(example.app)?;
+    fmt.Println("kranbelk forms integration ok");
+    return ok();
+  }
+  const server = example.app.server(defaultServerOptions("127.0.0.1:8080"))?;
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return server.runUntil(context, 10 * time.Second);
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}
+
+struct RawDraftInput { public Title: bstring; }
+function inputDraftInput(): RequestInput<DraftInput> {
+  return createRequestInput<RawDraftInput, DraftInput>((source: InputSource): Result<RawDraftInput> => {
+    let raw = makeSlice[RawDraftInput](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawDraftInput): Result<DraftInput> => {
+    return ok(DraftInput { Title: raw.Title });
+  });
+}
+
+struct RawDecodedFormFeedback { public Title: bstring; public Error: bstring; public Notice: bstring; }
+
+function decodeFormFeedback(payload: byte[]): Result<FormFeedback> {
+  let raw = makeSlice[RawDecodedFormFeedback](1)[0];
+  const err = inputjson.Unmarshal(payload, &raw);
+  if (err != nil) { return fail(err); }
+  return ok(FormFeedback { Title: raw.Title, Error: raw.Error, Notice: raw.Notice });
+}

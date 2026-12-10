@@ -1,0 +1,76 @@
+import { Context, SQLDatabase, createApplication, createSQLiteCacheStore, openSQLDatabase, sqliteCacheSchema } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go sqlite from "modernc.org/sqlite";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function run(): Result<void> {
+  if (len(os.Args) < 2) { return fail(errors.New("expected init, write KEY or verify")); }
+  const path = os.Getenv("KRANBELK_SHARED_CACHE_DB");
+  if (path == "") { return fail(errors.New("example requires an isolated SQLite database path")); }
+  let driver = sqlite.Driver {}; sql.Register("shared-cache-sqlite", &driver);
+  const context = contextpkg.Background();
+  const database = openSQLDatabase(context, "shared-cache-sqlite", path + "?_pragma=busy_timeout(5000)")?;
+  const [failure] = execute(database, context, os.Args[1]);
+  const [closeFailure] = database.close();
+  if (failure != nil || closeFailure != nil) { return fail(errors.Join(failure, closeFailure)); }
+  return ok();
+}
+
+function execute(database: SQLDatabase, context: contextpkg.Context, action: bstring): Result<void> {
+  if (action == "init") {
+    database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+      for (const statement of sqliteCacheSchema()) { const [_, failure] = transaction.ExecContext(context, statement); if (failure != nil) { return fail(failure); } }
+      return ok();
+    })?;
+  }
+  const store = createSQLiteCacheStore(database, 5)?;
+  defer store.close();
+  store.configure(context)?;
+  const cache = store.adapter();
+  if (action == "init") { return ok(); }
+  if (action == "write" && len(os.Args) == 3) {
+    const key = os.Args[2];
+    const [failure] = cache.put(context, "workers", key, "cached:" + key, 10 * time.Minute);
+    if (failure != nil) {
+      if (!strings.Contains(failure.Error(), "cache store capacity exhausted")) { return fail(failure); }
+      fmt.Println("full");
+    } else { fmt.Println("stored"); }
+    return ok();
+  }
+  if (action == "verify") {
+    const pool = database.native()?;
+    const rows = pool.QueryContext(context, "SELECT cache_key FROM kranbelk_cache_entries ORDER BY cache_key")?;
+    defer rows.Close();
+    let keys: bstring[] = [];
+    while (rows.Next()) { let key: bstring = ""; rows.Scan(&key)?; keys = append(keys, key); }
+    rows.Err()?; rows.Close()?;
+    if (len(keys) != 5) { return fail(errors.New("multiple processes exceeded or lost shared cache capacity")); }
+    const app = createApplication();
+    app.getResult("/cache/:key", (request: Context): Result<void> => {
+      const value = cache.get(request.requestContext(), "workers", request.param("key"))?;
+      if (value == null) { return fail(errors.New("cache adapter returned no result")); }
+      if (!value.found()) { request.status(404); } else { request.text(200, value.value()); }
+      return ok();
+    });
+    for (const key of keys) {
+      const response = app.testClient().get("/cache/" + key)?;
+      if (response.status() != 200 || response.body() != "cached:" + key) { return fail(errors.New("HTTP did not read persisted shared cache data")); }
+    }
+    cache.remove(context, "workers", keys[0])?;
+    const missing = app.testClient().get("/cache/" + keys[0])?;
+    if (missing.status() != 404) { return fail(errors.New("removed cache value remained visible")); }
+    fmt.Println("kranbelk shared SQLite cache integration ok");
+    return ok();
+  }
+  return fail(errors.New("unknown shared cache example action"));
+}
+
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+}

@@ -1,0 +1,9 @@
+import go contextpkg from "context";
+import go sql from "database/sql";
+
+export function seedAccounts(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+  const [_, insertError] = transaction.ExecContext(context,
+    "INSERT INTO seed_accounts (id, name) VALUES (?, ?) ON CONFLICT(id) DO NOTHING", 1, "demo");
+  if (insertError != nil) { return fail(insertError); }
+  return ok();
+}

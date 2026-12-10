@@ -1,0 +1,52 @@
+name: Real library integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      vasest_repository:
+        description: Vasest source repository (owner/repository)
+        required: true
+        type: string
+      vasest_ref:
+        description: Vasest source commit (full 40-character SHA)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Validate source selection
+        env:
+          VASEST_REPOSITORY: ${{ inputs.vasest_repository }}
+          VASEST_REF: ${{ inputs.vasest_ref }}
+        run: |
+          [[ "$VASEST_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$VASEST_REF" =~ ^[0-9a-fA-F]{40}$ ]]
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.vasest_repository }}
+          ref: ${{ inputs.vasest_ref }}
+          path: integration-sources/vasest
+      - uses: actions/checkout@v4
+        with:
+          repository: puffball1567/km-validate
+          ref: v0.3.0
+          path: integration-sources/km-validate
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test real libraries
+        env:
+          KEIKA: keika
+        run: sh scripts/test_vasest_integration.sh integration-sources/vasest integration-sources/km-validate
+      - name: Test km-validate v0.3 HTTP integration
+        run: sh scripts/test_validate_integration.sh integration-sources/km-validate

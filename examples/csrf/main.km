@@ -1,0 +1,151 @@
+import { Application, AuthenticationOptions, Container, Context, PrincipalKey, ServiceKey, ServiceProvider, ServiceResolver, authenticationRequired, createApplication, createCSRFToken, createKernel, defaultCORSOptions, defaultCSRFOptions, defaultMultipartCSRFOptions, defaultRuntimeOptions, defaultSecurityHeadersOptions, principalFromContext } from "../../kranbelk";
+import go bytes from "bytes";
+import go multipart from "mime/multipart";
+import go io from "io";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+class DemoSession {
+  private user: bstring;
+  private token: bstring;
+  constructor(user: bstring) { this.user = user; this.token = createCSRFToken(); }
+  public function userName(): bstring { return this.user; }
+  public function csrfToken(): bstring { return this.token; }
+}
+const sessionKey = PrincipalKey<DemoSession> { name: "session" };
+const requestSessionKey = ServiceKey<DemoSession> { name: "request-session" };
+
+function cookieProvider(): ServiceProvider {
+  // Fixed demonstration cookie IDs, with separate server-held tokens per session.
+  // This is not a session store or a login/expiration/rotation implementation.
+  const sessions = makeMap[bstring, DemoSession]();
+  sessions["demo-alice-one"] = new DemoSession("Alice");
+  sessions["demo-alice-two"] = new DemoSession("Alice");
+  sessions["demo-bob"] = new DemoSession("Bob");
+  return ServiceProvider {
+    name: "cookie-csrf",
+    register: (container: Container): Result<void> => {
+      return container.scoped<DemoSession>(requestSessionKey, nil, (services: ServiceResolver): Result<DemoSession> => { return principalFromContext<DemoSession>(services.context(), sessionKey); });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      app.securityHeaders(defaultSecurityHeadersOptions())?;
+      let cors = defaultCORSOptions(["https://web.example"]);
+      cors.allowCredentials = true;
+      cors.allowedHeaders = append(cors.allowedHeaders, "X-CSRF-Token");
+      app.cors(cors)?;
+      const authenticate = (context: Context): Result<DemoSession> => {
+        const [id, err] = context.cookie("demo-session");
+        const session = sessions[id];
+        if (err != nil || session == null) { return fail(authenticationRequired()); }
+        return ok(session);
+      };
+      const expectedToken = (context: Context): Result<bstring> => {
+        const request = context.services()?;
+        const session = request.get(requestSessionKey)?;
+        return ok(session.csrfToken());
+      };
+      const account = app.group("/account");
+      account.authenticate<DemoSession>(sessionKey, AuthenticationOptions { challenge: "Session" }, authenticate)?;
+      account.csrf(defaultCSRFOptions(), expectedToken)?;
+      account.getResult("/csrf", (context: Context): Result<void> => {
+        const session = context.principal<DemoSession>(sessionKey)?;
+        context.setHeader("Cache-Control", "no-store");
+        context.text(200, session.csrfToken());
+        return ok();
+      });
+      account.postResult("/update", (context: Context): Result<void> => {
+        const session = context.principal<DemoSession>(sessionKey)?;
+        context.json(200, { user: session.userName(), updated: true });
+        return ok();
+      });
+      const uploads = app.group("/uploads");
+      uploads.authenticate<DemoSession>(sessionKey, AuthenticationOptions { challenge: "Session" }, authenticate)?;
+      uploads.limitBody(1048576)?;
+      uploads.csrfMultipart(defaultMultipartCSRFOptions(), expectedToken)?;
+      uploads.postResult("/document", (context: Context): Result<void> => {
+        const contents = context.uploadBytes("document", 4096)?;
+        if (contents == nil || len(contents) > 4096) { context.status(422); return ok(); }
+        const session = context.principal<DemoSession>(sessionKey)?;
+        context.json(201, { user: session.userName(), bytes: len(contents) });
+        return ok();
+      });
+      return ok();
+    },
+    shutdown: null,
+  };
+}
+
+struct DemoUpload { body: bstring; contentType: bstring; }
+function demoUpload(token: bstring): Result<DemoUpload> {
+  const output = bytes.NewBuffer(nil);
+  const writer = multipart.NewWriter(output);
+  writer.WriteField("_token", token)?;
+  const file = writer.CreateFormFile("document", "example.txt")?;
+  const count = file.Write(bytes.NewBufferString("hello").Bytes())?;
+  writer.Close()?;
+  return ok(DemoUpload { body: output.String(), contentType: writer.FormDataContentType() });
+}
+
+function verifyExample(app: Application): Result<void> {
+  const headers = makeMap[bstring, bstring]();
+  headers["Cookie"] = "demo-session=demo-alice-one";
+  const token = app.testClient().request("GET", "/account/csrf", "", headers)?;
+  if (token.status() != 200 || token.header("Cache-Control") != "no-store") { return fail(fmt.Errorf("session token endpoint failed")); }
+  const missing = app.testClient().request("POST", "/account/update", "", headers)?;
+  if (missing.status() != 403) { return fail(fmt.Errorf("missing CSRF token was accepted")); }
+  headers["X-CSRF-Token"] = token.body();
+  const updated = app.testClient().request("POST", "/account/update", "", headers)?;
+  if (updated.status() != 200 || updated.body() != "{\"updated\":true,\"user\":\"Alice\"}") { return fail(fmt.Errorf("valid session CSRF token was rejected")); }
+  headers["Cookie"] = "demo-session=demo-alice-two";
+  const otherSession = app.testClient().request("POST", "/account/update", "", headers)?;
+  if (otherSession.status() != 403) { return fail(fmt.Errorf("token crossed sessions of the same user")); }
+  headers["Cookie"] = "demo-session=demo-bob";
+  const bob = app.testClient().request("POST", "/account/update", "", headers)?;
+  if (bob.status() != 403) { return fail(fmt.Errorf("token crossed user sessions")); }
+  const anonymous = app.testClient().request("POST", "/account/update", "", nil)?;
+  if (anonymous.status() != 401) { return fail(fmt.Errorf("CSRF ran before authentication")); }
+  headers["Origin"] = "https://web.example";
+  headers["Access-Control-Request-Method"] = "POST";
+  headers["Access-Control-Request-Headers"] = "X-CSRF-Token";
+  const preflight = app.testClient().request("OPTIONS", "/account/update", "", headers)?;
+  if (preflight.status() != 204 || preflight.header("Access-Control-Allow-Credentials") != "true") { return fail(fmt.Errorf("CSRF rejected allowed preflight")); }
+  const upload = demoUpload(token.body())?;
+  const formHeaders = makeMap[bstring, bstring]();
+  formHeaders["Cookie"] = "demo-session=demo-alice-one";
+  formHeaders["Content-Type"] = upload.contentType;
+  const uploaded = app.testClient().request("POST", "/uploads/document", upload.body, formHeaders)?;
+  if (uploaded.status() != 201 || uploaded.body() != "{\"bytes\":5,\"user\":\"Alice\"}") { return fail(fmt.Errorf("multipart CSRF/upload integration failed")); }
+  formHeaders["Cookie"] = "demo-session=demo-alice-two";
+  const crossedUpload = app.testClient().request("POST", "/uploads/document", upload.body, formHeaders)?;
+  if (crossedUpload.status() != 403) { return fail(fmt.Errorf("multipart token crossed sessions")); }
+  const wrong = demoUpload("invalid")?;
+  formHeaders["Cookie"] = "demo-session=demo-alice-one";
+  formHeaders["Content-Type"] = wrong.contentType;
+  const refusedUpload = app.testClient().request("POST", "/uploads/document", wrong.body, formHeaders)?;
+  if (refusedUpload.status() != 403) { return fail(fmt.Errorf("multipart upload accepted an invalid token")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  kernel.add(cookieProvider())?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const app = kernel.start(contextpkg.Background(), time.Second)?;
+    verifyExample(app)?;
+    kernel.shutdown(contextpkg.Background())?;
+    fmt.Println("kranbelk CSRF integration ok");
+    return ok();
+  }
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return kernel.runUntil(context, defaultRuntimeOptions());
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

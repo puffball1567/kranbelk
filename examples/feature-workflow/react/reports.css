@@ -1,0 +1,16 @@
+:root { font-family: system-ui, sans-serif; color: #172b3a; background: #f1f5f5; line-height: 1.6; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+.report-shell { max-width: 42rem; margin: 5rem auto; padding: 2.5rem; background: white; border: 1px solid #d4dfdf; border-radius: 1rem; }
+.eyebrow { color: #41656b; font-size: .85rem; font-weight: 650; letter-spacing: .06em; }
+h1 { font-size: 2rem; line-height: 1.2; margin: .75rem 0 2rem; }
+label { display: block; font-weight: 650; margin-bottom: .5rem; }
+input { width: 100%; padding: .8rem; font: inherit; border: 1px solid #6b8588; border-radius: .35rem; }
+button { padding: .8rem 1.2rem; border: 0; border-radius: .35rem; background: #075c60; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+button:disabled { opacity: .6; cursor: default; }
+input:focus-visible, button:focus-visible { outline: 3px solid #c17b17; outline-offset: 3px; }
+#title-help, .reference, footer { color: #48616a; font-size: .9rem; }
+.error { color: #8b241e; background: #fff1ee; border-left: 3px solid #b64135; padding: 1rem; }
+.saved-title, .error, .reference { overflow-wrap: anywhere; }
+footer { margin-top: 2.5rem; border-top: 1px solid #d4dfdf; padding-top: 1rem; }
+@media (max-width: 48rem) { .report-shell { margin: 1rem; padding: 1.5rem; } h1 { font-size: 1.7rem; } button { width: 100%; } }

@@ -1,0 +1,30 @@
+import { createLocalStorageStore } from "../../kranbelk";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+
+function run(): Result<void> {
+  const [directory, createError] = os.MkdirTemp("", "kranbelk-storage-");
+  if (createError != nil) { return fail(createError); }
+  defer os.RemoveAll(directory);
+  const local = createLocalStorageStore(directory, "/uploads")?;
+  const storage = local.adapter();
+  const request = contextpkg.Background();
+  storage.put(request, "notes/hello.txt", bytes.NewBufferString("hello").Bytes())?;
+  const saved = storage.get(request, "notes/hello.txt")?;
+  if (!saved.found() || bstring(saved.bytes()) != "hello") { return fail(fmt.Errorf("stored file did not roundtrip")); }
+  const link = storage.url("notes/hello.txt")?;
+  if (link != "/uploads/notes/hello.txt") { return fail(fmt.Errorf("unexpected storage URL: %s", link)); }
+  storage.remove(request, "notes/hello.txt")?;
+  const removed = storage.get(request, "notes/hello.txt")?;
+  if (removed.found()) { return fail(fmt.Errorf("removed file remained available")); }
+  local.close()?;
+  fmt.Println("kranbelk storage integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

@@ -1,0 +1,132 @@
+
+function verifyIntegerAggregates(records: NullableRecordRepository, database: Database): Result<void> {
+  const a = new NullableRecord(); a.balance = nullable<int64>(-3); a.quantity = nullable<int>(-2); a.title = nullable<bstring>("Aggregate 金木犀' OR 1=1 --"); a.ratio = nullable<float64>(1.5); a.total = nullable<uint64>(9007199254740993); const first = records.create(a)?;
+  const b = new NullableRecord(); b.balance = nullable<int64>(0); b.quantity = nullable<int>(0); b.title = nullable<bstring>(""); b.total = nullable<uint64>(0); const zero = records.create(b)?;
+  const c = new NullableRecord(); c.balance = nullable<int64>(5); c.quantity = nullable<int>(4); c.ratio = nullable<float64>(3.0); c.total = nullable<uint64>(9007199254740993); const third = records.create(c)?;
+  const absent = records.create(new NullableRecord())?;
+  const base = records.query().whereIn("id", [a.id, b.id, c.id, absent.id]);
+  const grouped = base.sumBy("title", "balance", 10, 0)?;
+  const minima = base.minBy("title", "balance", 10, 0)?;
+  const maxima = base.maxBy("title", "balance", 10, 0)?;
+  if (len(grouped) != 3 || len(minima) != 3 || len(maxima) != 3) { return fail(errors.New("integer grouping did not preserve NULL and empty keys")); }
+  const emptyKey = grouped[1].key; const minZero = minima[1].value; const maxNullKey = maxima[0].value;
+  if (grouped[0].key != null || grouped[0].total != 5 || emptyKey == null || emptyKey.value != "" || grouped[1].total != 0 || grouped[2].total != -3 || minZero == null || minZero.value != 0 || maxNullKey == null || maxNullKey.value != 5) { return fail(errors.New("integer groups changed signed or nullable values")); }
+  const allNullGroups = base.whereNull("balance");
+  const allNullSum = allNullGroups.sumBy("title", "balance", 1, 0)?;
+  const allNullMin = allNullGroups.minBy("title", "balance", 1, 0)?;
+  const allNullMax = allNullGroups.maxBy("title", "balance", 1, 0)?;
+  const emptyGroups = base.where("id", 0).sumBy("title", "balance", 1, 0)?;
+  const popular = base.havingCount(">=", 2).orderByCount("desc").sumBy("title", "balance", 1, 0)?;
+  const firstOffset = base.orderBy("balance", "desc").sumBy("title", "balance", 1, 1)?;
+  if (len(allNullSum) != 1 || allNullSum[0].total != 0 || allNullMin[0].value != null || allNullMax[0].value != null || len(emptyGroups) != 0 || len(popular) != 1 || popular[0].total != 5 || len(firstOffset) != 1 || firstOffset[0].total != 0) { return fail(errors.New("grouped integer NULL, HAVING or paging semantics changed")); }
+  const highest = base.orderByAggregate("DESC").sumBy("title", "balance", 10, 0)?;
+  const lowest = base.orderByAggregate("asc").minBy("title", "balance", 1, 0)?;
+  const lowestValue = lowest[0].value;
+  if (highest[0].total != 5 || highest[2].total != -3 || lowestValue == null || lowestValue.value != -3) { return fail(errors.New("integer groups were not ordered by their aggregate")); }
+  const [_, invalidAggregateOrder] = base.orderByAggregate("desc;DROP").maxBy("title", "balance", 1, 0);
+  const [_, conflictingOrders] = base.orderByCount("asc").orderByAggregate("desc").maxBy("title", "balance", 1, 0);
+  const [_, orderedCount] = base.orderByAggregate("asc").countBy("title", 1, 0);
+  const [_, orderedRows] = base.orderByAggregate("asc").get();
+  if (invalidAggregateOrder == nil || conflictingOrders == nil || orderedCount == nil || orderedRows == nil) { return fail(errors.New("invalid aggregate ordering was accepted")); }
+  const average = base.avg("balance")?; const ratioAverage = base.avg("ratio")?;
+  const averagePage = base.orderByAggregate("desc").avgBy("title", "ratio", 2, 1)?;
+  const pageAverage = averagePage[0].value;
+  const emptyAverage = base.where("id", 0).avg("balance")?;
+  const nullAverage = allNullGroups.avg("balance")?;
+  if (average == null || average.value < 0.6666666666 || average.value > 0.6666666667 || ratioAverage == null || ratioAverage.value != 2.25 || len(averagePage) != 2 || pageAverage == null || pageAverage.value != 1.5 || averagePage[1].value != null || emptyAverage != null || nullAverage != null) { return fail(errors.New("averages lost fractional precision, null semantics or group ordering")); }
+  const [_, invalidAverage] = base.avg("title"); const [_, invalidAverageKey] = base.avgBy("balance", "ratio", 1, 0);
+  if (invalidAverage == nil || invalidAverageKey == nil) { return fail(errors.New("invalid average inputs were accepted")); }
+  const signedTotals = base.sumByInt("quantity", "balance", 10, 0)?;
+  const signedMinima = base.orderByAggregate("asc").minByInt("quantity", "balance", 10, 0)?;
+  const signedMaxima = base.orderByAggregate("desc").maxByInt("quantity", "balance", 1, 1)?;
+  const signedAverages = base.orderByAggregate("desc").avgByInt("quantity", "ratio", 4, 0)?;
+  if (len(signedTotals) != 4 || len(signedMinima) != 4 || len(signedMaxima) != 1 || len(signedAverages) != 4) { return fail(errors.New("signed grouping changed cardinality")); }
+  const signedKey = signedTotals[1].key; const signedMin = signedMinima[0].value; const signedMax = signedMaxima[0].value;
+  const signedMean = signedAverages[0].value;
+  if (signedTotals[0].key != null || signedTotals[0].total != 0 || signedKey == null || signedKey.value != -2 || signedTotals[1].total != -3 || signedMin == null || signedMin.value != -3 || signedMinima[3].value != null || signedMax == null || signedMax.value != 0 || signedMean == null || signedMean.value != 3.0) { return fail(errors.New("signed aggregate groups lost zero, NULL, key sign or order")); }
+  const ranked = base.havingCount(">=", 2).orderByAggregate("desc");
+  const unsignedTotals = ranked.sumByUint("total", "balance", 1, 0)?;
+  const unsignedMinima = ranked.minByUint("total", "balance", 1, 0)?;
+  const unsignedMaxima = ranked.maxByUint("total", "balance", 1, 0)?;
+  const unsignedAverages = ranked.avgByUint("total", "ratio", 1, 0)?;
+  if (len(unsignedTotals) != 1 || len(unsignedMinima) != 1 || len(unsignedMaxima) != 1 || len(unsignedAverages) != 1) { return fail(errors.New("unsigned grouping ignored HAVING or paging")); }
+  const unsignedKey = unsignedAverages[0].key; const unsignedMin = unsignedMinima[0].value;
+  const unsignedMax = unsignedMaxima[0].value; const unsignedMean = unsignedAverages[0].value;
+  if (unsignedKey == null || unsignedKey.value != uint64(9007199254740993) || unsignedTotals[0].total != 2 || unsignedMin == null || unsignedMin.value != -3 || unsignedMax == null || unsignedMax.value != 5 || unsignedMean == null || unsignedMean.value != 2.25) { return fail(errors.New("unsigned aggregate groups lost precision or aggregate value")); }
+  const [_, wrongSignedKey] = base.sumByInt("total", "balance", 1, 0);
+  const [_, wrongUnsignedKey] = base.avgByUint("quantity", "ratio", 1, 0);
+  const [_, wrongMeasure] = base.maxByUint("total", "title", 1, 0);
+  if (wrongSignedKey == nil || wrongUnsignedKey == nil || wrongMeasure == nil) { return fail(errors.New("integer group terminal accepted a mismatched key or value type")); }
+  const [_, invalidKey] = base.sumBy("balance", "quantity", 1, 0);
+  const [_, invalidValue] = base.maxBy("title", "total", 1, 0);
+  const [_, invalidPath] = base.minBy("title", "owner.balance", 1, 0);
+  const [_, invalidGroupPage] = base.sumBy("title", "balance", 101, 0);
+  const [_, invalidGroupWith] = base.with("missing").sumBy("title", "balance", 1, 0);
+  if (invalidKey == nil || invalidValue == nil || invalidPath == nil || invalidGroupPage == nil || invalidGroupWith == nil) { return fail(errors.New("invalid grouped integer options were accepted")); }
+  const sum = base.sum("balance")?; const minimum = base.min("balance")?; const maximum = base.max("balance")?;
+  const quantities = base.orderBy("quantity", "desc").sum("quantity")?;
+  if (sum != 2 || minimum == null || minimum.value != -3 || maximum == null || maximum.value != 5 || quantities != 2) { return fail(errors.New("signed integer aggregates lost precision, zero or negative values")); }
+  const none = base.where("id", 0); const allNull = base.whereNull("balance");
+  const emptySum = none.sum("balance")?; const emptyMin = none.min("balance")?; const emptyMax = none.max("balance")?;
+  const nullSum = allNull.sum("balance")?; const nullMin = allNull.min("balance")?; const nullMax = allNull.max("balance")?;
+  const zeroMin = base.where("balance", int64(0)).min("balance")?;
+  if (emptySum != 0 || emptyMin != null || emptyMax != null || nullSum != 0 || nullMin != null || nullMax != null || zeroMin == null || zeroMin.value != 0) { return fail(errors.New("empty/all-NULL aggregate confused zero and NULL")); }
+  const filtered = base.whereGroup((q) => q.where("balance", int64(-3)).orWhere("balance", int64(5))).sum("balance")?;
+  const scoped = database.session(nil, database.context())?;
+  const restricted = new NullableRecordRepository(scoped.Where("id = ?", a.id).Or("id = ?", c.id)); restricted.useDatabase(database)?;
+  const restrictedSum = restricted.query().whereCompare("quantity", ">", 0).sum("balance")?;
+  if (filtered != 2 || restrictedSum != 5) { return fail(errors.New("integer aggregate bypassed OR/group/ORM constraints")); }
+  const app = createApplication(); app.get("/integer-aggregates", (response: Context): void => { response.json(200, { minimum: minimum, maximum: maximum, sum: sum }); });
+  app.get("/integer-groups", (response: Context): void => { response.json(200, { totals: grouped, extrema: allNullMax }); });
+  app.get("/averages", (response: Context): void => { response.json(200, { average: ratioAverage, groups: averagePage }); });
+  app.get("/numeric-aggregates", (response: Context): void => { response.json(200, { totals: signedTotals, averages: unsignedAverages }); });
+  const json = app.testClient().get("/integer-aggregates")?;
+  if (json.status() != 200 || !strings.Contains(json.body(), "\"minimum\":-3") || !strings.Contains(json.body(), "\"maximum\":5") || !strings.Contains(json.body(), "\"sum\":2")) { return fail(errors.New("aggregate JSON exposed Nullable wrappers")); }
+  const groupJSON = app.testClient().get("/integer-groups")?;
+  if (groupJSON.status() != 200 || !strings.Contains(groupJSON.body(), "\"key\":null") || !strings.Contains(groupJSON.body(), "\"total\":-3") || !strings.Contains(groupJSON.body(), "\"value\":null")) { return fail(errors.New("integer group DTO JSON lost its scalar shape")); }
+  const averageJSON = app.testClient().get("/averages")?;
+  if (averageJSON.status() != 200 || !strings.Contains(averageJSON.body(), "\"average\":2.25") || !strings.Contains(averageJSON.body(), "\"value\":1.5") || !strings.Contains(averageJSON.body(), "\"value\":null")) { return fail(errors.New("average JSON exposed Nullable wrappers")); }
+  const integerKeyJSON = app.testClient().get("/numeric-aggregates")?;
+  if (integerKeyJSON.status() != 200 || !strings.Contains(integerKeyJSON.body(), "\"key\":9007199254740993") || !strings.Contains(integerKeyJSON.body(), "\"key\":-2") || !strings.Contains(integerKeyJSON.body(), "\"key\":null")) { return fail(errors.New("aggregate JSON changed numeric group keys")); }
+  const loaded = base.findByID(a.id)?; const balance = loaded.balance;
+  if (balance == null || balance.value != -3 || loaded.title == null) { return fail(errors.New("aggregate projection leaked into Entity restoration")); }
+  const saved = records.save(loaded)?;
+  const [_, unsigned] = base.sum("total"); const [_, floatColumn] = base.sum("ratio"); const [_, textColumn] = base.min("title");
+  const [_, wildcard] = base.max("*"); const [_, injected] = base.sum("balance;DROP TABLE users");
+  const [_, unknown] = none.max("missing"); const [_, wrongOrder] = base.orderBy("missing", "asc").sum("balance");
+  const [_, groupedOption] = base.havingCount(">=", 1).sum("balance"); const [_, orderOption] = base.orderByCount("desc").max("balance");
+  const [_, badWith] = base.with("missing").min("balance");
+  const [_, badOperation] = records.readQueryIntegerAggregate(new NullableRecordConditions().conditionPlan(), [], "balance", "SUM);DROP");
+  if (unsigned == nil || floatColumn == nil || textColumn == nil || wildcard == nil || injected == nil || unknown == nil || wrongOrder == nil || groupedOption == nil || orderOption == nil || badWith == nil || badOperation == nil) { return fail(errors.New("invalid integer aggregate input/options were ignored")); }
+  const rollback = errors.New("integer aggregate rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const inside = records.findByID(a.id)?; inside.balance = nullable<int64>(10); const updated = records.save(inside)?;
+    const current = base.sum("balance")?; const largest = base.max("balance")?;
+    const currentGroups = base.sumBy("title", "balance", 10, 0)?;
+    const currentAverage = base.avg("balance")?;
+    const insideUnsigned = ranked.sumByUint("total", "balance", 1, 0)?;
+    if (current != 15 || largest == null || largest.value != 10 || currentGroups[2].total != 10 || currentAverage == null || currentAverage.value != 5 || len(insideUnsigned) != 1 || insideUnsigned[0].total != 15) { return fail(errors.New("numeric aggregate escaped live transaction")); }
+    return fail(rollback);
+  });
+  const after = base.sum("balance")?; if (!errors.Is(failure, rollback) || after != 2) { return fail(errors.New("integer aggregate retained rolled-back session")); }
+  const afterGroups = base.sumBy("title", "balance", 10, 0)?;
+  const afterUnsigned = ranked.sumByUint("total", "balance", 1, 0)?;
+  if (afterGroups[2].total != -3 || len(afterUnsigned) != 1 || afterUnsigned[0].total != 2) { return fail(errors.New("grouped integer aggregate retained rolled-back value")); }
+  const [canceledContext, cancel] = contextpkg.WithCancel(database.context()); cancel();
+  const canceled = new NullableRecordRepository(scoped.WithContext(canceledContext)); const [_, canceledError] = canceled.query().sum("balance");
+  if (!errors.Is(canceledError, contextpkg.Canceled)) { return fail(errors.New("integer aggregate lost cancellation identity")); }
+  const precise = new NullableRecord(); precise.balance = nullable<int64>(9007199254740993); const exact = records.create(precise)?;
+  const exactSum = records.query().where("id", precise.id).sum("balance")?;
+  const exactGroups = records.query().where("id", precise.id).sumBy("title", "balance", 1, 0)?;
+  if (exactSum != 9007199254740993 || len(exactGroups) != 1 || exactGroups[0].total != 9007199254740993) { return fail(errors.New("integer aggregate was converted through floating point")); }
+  const huge = new NullableRecord(); huge.balance = nullable<int64>(9223372036854775807); const maximumRow = records.create(huge)?;
+  const one = new NullableRecord(); one.balance = nullable<int64>(1); const extra = records.create(one)?;
+  const overflowQuery = records.query().whereIn("id", [huge.id, one.id]); const [_, overflow] = overflowQuery.sum("balance");
+  const [_, groupedOverflow] = overflowQuery.sumBy("title", "balance", 1, 0);
+  const [_, unsignedKeyOverflow] = overflowQuery.sumByUint("total", "balance", 1, 0);
+  const exactMax = overflowQuery.max("balance")?;
+  if (overflow == nil || groupedOverflow == nil || unsignedKeyOverflow == nil || exactMax == null || exactMax.value != 9223372036854775807) { return fail(errors.New("integer overflow silently wrapped or maximum lost precision")); }
+  records.deleteByID(a.id)?; records.deleteByID(b.id)?; records.deleteByID(c.id)?; records.deleteByID(absent.id)?;
+  records.deleteByID(precise.id)?; records.deleteByID(huge.id)?; records.deleteByID(one.id)?;
+  return ok();
+}

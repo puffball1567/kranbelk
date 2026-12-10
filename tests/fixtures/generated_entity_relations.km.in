@@ -1,0 +1,401 @@
+import { Context, createApplication, createKernel } from "kranbelk";
+import { configureDatabase, ormKey } from "../app/database";
+import { Database, databaseSessionKey } from "../app/database_scope";
+import { nullable } from "../app/nullable";
+import { NullableRecord, NullableRecordValues, nullableRecordFromValues } from "../app/entities/nullable_record";
+import { NullableRecordRepository, NullableRecordRepositoryKey, provideNullableRecordRepository } from "../app/repositories/nullable_record_repository";
+import { Team, TeamValues } from "../app/entities/team";
+import { TeamRepository, TeamRepositoryKey, provideTeamRepository } from "../app/repositories/team_repository";
+import { LabelValues } from "../app/entities/label";
+import { LabelRepository, LabelRepositoryKey, provideLabelRepository } from "../app/repositories/label_repository";
+import { Member, MemberValues } from "../app/entities/member";
+import { MemberRepository, MemberWithRelations, MemberRepositoryKey, provideMemberRepository } from "../app/repositories/member_repository";
+import { Node, NodeValues } from "../app/entities/admin/node";
+import { NodeRepository, NodeRepositoryKey, provideNodeRepository } from "../app/repositories/admin/node_repository";
+import go adapter from "github.com/puffball1567/kranbelk/adapters/gorm";
+import go models from "example.com/entity-relations/orm-models";
+import go namespaceRecords from "example.com/entity-relations/orm-models/admin";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go gorm from "gorm.io/gorm";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function verifyNulls(repository: NullableRecordRepository, database: Database): Result<void> {
+  const context = database.context();
+  const record = new NullableRecord();
+  const created = repository.create(record)?;
+  let loaded = repository.findByID(created.id)?;
+  if (loaded.title != null || loaded.enabled != null || loaded.quantity != null || loaded.balance != null || loaded.total != null || loaded.ratio != null || loaded.occurredAt != null || loaded.payload != null) { return fail(errors.New("SQL NULL lost during class restoration")); }
+  let count: int64 = 0;
+  database.connection().QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_nullable_records WHERE title IS NULL AND enabled IS NULL AND quantity IS NULL AND balance IS NULL AND total IS NULL AND ratio IS NULL AND occurred_at IS NULL AND payload IS NULL").Scan(&count)?;
+  if (count != 1) { return fail(errors.New("nullable defaults were not stored as SQL NULL")); }
+  const shared = nullable<bstring>("before");
+  const copied = nullableRecordFromValues(NullableRecordValues { title: shared, enabled: null, quantity: null, balance: null, total: null, ratio: null, occurredAt: null, payload: null });
+  shared.value = "after";
+  const copiedTitle = copied.title;
+  if (copiedTitle == null || copiedTitle.value != "before") { return fail(errors.New("value Struct shared its Nullable object with the class")); }
+  loaded.title = nullable<bstring>("");
+  loaded.enabled = nullable<boolean>(false);
+  loaded.quantity = nullable<int>(0);
+  loaded.balance = nullable<int64>(0);
+  loaded.total = nullable<uint64>(0);
+  loaded.ratio = nullable<float64>(0);
+  loaded.occurredAt = nullable<time.Time>(time.Unix(1700000000, 0).UTC());
+  let data: byte[] = [];
+  loaded.payload = nullable<byte[]>(data);
+  const updated = repository.save(loaded)?;
+  const zero = repository.findByID(record.id)?;
+  const title = zero.title;
+  const enabled = zero.enabled;
+  const quantity = zero.quantity;
+  const balance = zero.balance;
+  const total = zero.total;
+  const ratio = zero.ratio;
+  const occurredAt = zero.occurredAt;
+  const payload = zero.payload;
+  if (title == null || enabled == null || quantity == null || balance == null || total == null || ratio == null || occurredAt == null || payload == null) { return fail(errors.New("present zero became SQL NULL")); }
+  if (title.value != "" || enabled.value || quantity.value != 0 || balance.value != 0 || total.value != 0 || ratio.value != 0 || len(payload.value) != 0 || !occurredAt.value.Equal(time.Unix(1700000000, 0).UTC())) { return fail(errors.New("nullable zero values changed")); }
+  count = 0;
+  database.connection().QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_nullable_records WHERE title IS NOT NULL AND enabled IS NOT NULL AND quantity IS NOT NULL AND balance IS NOT NULL AND total IS NOT NULL AND ratio IS NOT NULL AND occurred_at IS NOT NULL AND payload IS NOT NULL").Scan(&count)?;
+  if (count != 1) { return fail(errors.New("empty blob or scalar zero was stored as NULL")); }
+  const app = createApplication();
+  app.get("/zero", (response: Context): void => { response.json(200, zero); });
+  const json = app.testClient().get("/zero")?;
+  if (json.status() != 200 || !strings.Contains(json.body(), "\"title\":\"\"") || !strings.Contains(json.body(), "\"enabled\":false") || strings.Contains(json.body(), "\"value\"")) { return fail(errors.New("Nullable JSON exposed its wrapper")); }
+  loaded.title = nullable<bstring>("金木犀");
+  loaded.enabled = nullable<boolean>(true);
+  loaded.quantity = nullable<int>(7);
+  loaded.balance = nullable<int64>(-9);
+  loaded.total = nullable<uint64>(11);
+  loaded.ratio = nullable<float64>(1.25);
+  let nonempty: byte[] = [65, 0, 66];
+  loaded.payload = nullable<byte[]>(nonempty);
+  const changed = repository.save(loaded)?;
+  const present = repository.findByID(record.id)?;
+  const presentTitle = present.title;
+  const presentData = present.payload;
+  if (presentTitle == null || presentTitle.value != "金木犀" || presentData == null || len(presentData.value) != 3 || presentData.value[1] != 0) { return fail(errors.New("nullable nonzero values did not round trip")); }
+  loaded.title = null; loaded.enabled = null; loaded.quantity = null; loaded.balance = null;
+  loaded.total = null; loaded.ratio = null; loaded.occurredAt = null; loaded.payload = null;
+  const cleared = repository.save(loaded)?;
+  const empty = repository.findByID(record.id)?;
+  if (empty.title != null || empty.payload != null || empty.occurredAt != null) { return fail(errors.New("update did not write SQL NULL")); }
+  app.get("/null", (response: Context): void => { response.json(200, empty); });
+  const emptyJSON = app.testClient().get("/null")?;
+  if (!strings.Contains(emptyJSON.body(), "\"title\":null") || !strings.Contains(emptyJSON.body(), "\"payload\":null")) { return fail(errors.New("SQL NULL was not represented as JSON null")); }
+  return ok();
+}
+
+function verifyRelations(teams: TeamRepository, members: MemberRepository, nodes: NodeRepository, database: Database): Result<void> {
+  const context = database.context();
+  const team = teams.createValues(TeamValues { name: "Core" })?;
+  const other = teams.createValues(TeamValues { name: "Other" })?;
+  const member = members.createValues(MemberValues { name: "Alice", nickname: null, teamID: nullable<uint64>(team.id) })?;
+  const orphan = members.createValues(MemberValues { name: "No team", nickname: null, teamID: null })?;
+  const filtered = members.query().where("teamID", team.id).where("name", "Alice").with("team");
+  const filteredMember = filtered.first()?; const filteredCount = filtered.count()?;
+  const filteredTeam = filteredMember.team;
+  if (filteredCount != 1 || filteredMember.id != member.id || filteredTeam == null || filteredTeam.id != team.id) { return fail(errors.New("filtered relation query did not restore class graph")); }
+  const savedFiltered = members.save(filteredMember)?;
+  const plainQuery = members.query();
+  const parentQuery = plainQuery.with("team");
+  const graphQuery = parentQuery.with("team.members").with("Team.Members");
+  const plainResult = plainQuery.findByID(member.id)?;
+  const parentResult = parentQuery.findByID(member.id)?;
+  const graphResult = graphQuery.findByID(member.id)?;
+  const plainParent = parentResult.team;
+  const graphParent = graphResult.team;
+  if (plainResult.relationLoaded("team") || plainResult.team != null || plainParent == null || plainParent.relationLoaded("members") || graphParent == null || !graphResult.relationLoaded("team.members") || !graphResult.relationLoaded("Team.Members") || len(graphParent.members) != 1) { return fail(errors.New("query branches shared selections or relation aliases duplicated rows")); }
+  const [_, unknownSelection] = parentQuery.with("unknown").findByID(member.id);
+  if (unknownSelection == nil) { return fail(errors.New("Query accepted an unknown relation")); }
+  const parentAgain = parentQuery.findByID(orphan.id)?;
+  if (!parentAgain.relationLoaded("team") || parentAgain.team != null || parentAgain.relationLoaded("team.members")) { return fail(errors.New("Query cached a result or mutated a previous branch")); }
+  const transactionQuery = members.query().with("team.members.team");
+  const unread = members.query().findByID(member.id)?;
+  if (unread.relationLoaded("Team") || unread.team != null) { return fail(errors.New("unrequested parent was loaded")); }
+  const loaded = members.query().with("team").findByID(member.id)?;
+  const parent = loaded.team;
+  if (!loaded.relationLoaded("Team") || parent == null || parent.id != team.id || parent.name != "Core") { return fail(errors.New("belongs-to was not restored as a class")); }
+  const missingParent = members.query().with("team").findByID(orphan.id)?;
+  if (!missingParent.relationLoaded("Team") || missingParent.team != null) { return fail(errors.New("loaded-null parent was confused with an unloaded relation")); }
+  const grouped = teams.query().with("members").with("members").findByID(team.id)?;
+  if (!grouped.relationLoaded("Members") || len(grouped.members) != 1 || grouped.members[0].id != member.id) { return fail(errors.New("has-many was not restored as classes")); }
+  const emptyGroup = teams.query().with("members").findByID(other.id)?;
+  if (!emptyGroup.relationLoaded("Members") || len(emptyGroup.members) != 0) { return fail(errors.New("loaded empty collection lost its loaded flag")); }
+  const page = members.query().with("team").page(1, 0)?;
+  if (len(page) != 1 || page[0].id != member.id || page[0].team == null || !page[0].relationLoaded("Team")) { return fail(errors.New("related pagination failed")); }
+  const nested = members.query().with("team.members.team").with("team.members").with("team.members.team").findByID(member.id)?;
+  const nestedTeam = nested.team;
+  if (nestedTeam == null || !nested.relationLoaded("Team") || !nested.relationLoaded("Team.Members.Team") || !nestedTeam.relationLoaded("Members.Team") || len(nestedTeam.members) != 1) { return fail(errors.New("nested belongs-to/collection paths or loaded flags were lost")); }
+  const nestedMember = nestedTeam.members[0];
+  const nestedParent = nestedMember.team;
+  if (nestedParent == null || nestedParent.id != team.id || !nestedMember.relationLoaded("Team") || nestedParent.relationLoaded("Members") || len(nestedParent.members) != 0) { return fail(errors.New("bidirectional graph did not stop at the requested depth")); }
+  const nestedEmpty = teams.query().with("members.team").findByID(other.id)?;
+  const nestedNull = members.query().with("team.members").findByID(orphan.id)?;
+  if (!nestedEmpty.relationLoaded("Members.Team") || len(nestedEmpty.members) != 0 || !nestedNull.relationLoaded("Team.Members") || nestedNull.team != null) { return fail(errors.New("nested empty/null graph lost requested paths")); }
+  const nestedPage = teams.query().with("members.team.members").page(1, 0)?;
+  if (len(nestedPage) != 1 || len(nestedPage[0].members) != 1) { return fail(errors.New("nested pagination changed root counts")); }
+  const pageParent = nestedPage[0].members[0].team;
+  if (pageParent == null || !pageParent.relationLoaded("Members") || len(pageParent.members) != 1) { return fail(errors.New("nested pagination did not restore deeper classes")); }
+  const graphApp = createApplication();
+  graphApp.get("/graph", (response: Context): void => { response.json(200, nested); });
+  const graphJSON = graphApp.testClient().get("/graph")?;
+  if (graphJSON.status() != 200 || !strings.Contains(graphJSON.body(), "\"members\":[{") || strings.Contains(graphJSON.body(), "loadedAssociations") || len(graphJSON.body()) > 10000) { return fail(errors.New("nested JSON was incomplete, cyclic, or leaked state")); }
+  nestedMember.name = "nested save";
+  const savedNested = members.save(nestedMember)?;
+  if (savedNested.id != nestedMember.id || nestedMember.relationLoaded("Team") || nestedMember.team != null || !nestedTeam.relationLoaded("Members")) { return fail(errors.New("saving a nested subclass did not invalidate just its own snapshots")); }
+  for (const invalidPath of ["Team.Unknown", "Team..Members", "Team.", ".Team", "", "Team.Members.Unknown"]) {
+    const [_, invalidNested] = members.query().with(invalidPath).findByID(orphan.id);
+    if (invalidNested == nil || errors.Is(invalidNested, gorm.ErrRecordNotFound)) { return fail(errors.New("invalid nested path was not rejected before querying")); }
+  }
+  const [_, invalidEmpty] = teams.query().with("members.unknown").page(10, 0);
+  if (invalidEmpty == nil) { return fail(errors.New("unknown descendant accepted on an empty collection")); }
+  const app = createApplication();
+  app.get("/member", (response: Context): void => { response.json(200, loaded); });
+  const response = app.testClient().get("/member")?;
+  if (response.status() != 200 || !strings.Contains(response.body(), "\"team\":{") || !strings.Contains(response.body(), "\"name\":\"Core\"") || !strings.Contains(response.body(), "\"name\":\"Alice\"") || strings.Contains(response.body(), "loadedAssociations")) { return fail(errors.New("related class JSON lost fields or leaked bookkeeping")); }
+  parent.name = "not cascaded";
+  loaded.name = "Alice updated";
+  loaded.teamID = nullable<uint64>(other.id);
+  const saved = members.save(loaded)?;
+  const [sameView, keptView] = saved as? MemberWithRelations;
+  if (!keptView || sameView != loaded || loaded.relationLoaded("Team") || loaded.team != null) { return fail(errors.New("saving a related class did not clear its relation snapshot")); }
+  const unchanged = teams.findByID(team.id)?;
+  if (unchanged.name != "Core") { return fail(errors.New("save cascaded into a parent")); }
+  const reassigned = members.query().with("team").findByID(member.id)?;
+  const newParent = reassigned.team;
+  if (newParent == null || newParent.id != other.id) { return fail(errors.New("nullable foreign key update did not change the loaded parent")); }
+  const relatedChildren = teams.query().with("members").findByID(other.id)?;
+  relatedChildren.members[0].name = "not cascaded child";
+  const savedParent = teams.save(relatedChildren)?;
+  const unchangedChild = members.findByID(member.id)?;
+  if (unchangedChild.name != "Alice updated" || relatedChildren.relationLoaded("Members") || len(relatedChildren.members) != 0) { return fail(errors.New("save cascaded into children or retained stale relations")); }
+  const [_, invalid] = members.query().with("team.unknown").findByID(member.id);
+  const [_, invalidPage] = teams.query().with("team").page(10, 0);
+  if (invalid == nil || invalidPage == nil) { return fail(errors.New("unknown relation was accepted")); }
+  const rollback = errors.New("rollback related writes");
+  const [failure] = database.transaction((): Result<void> => {
+    const transientTeam = teams.createValues(TeamValues { name: "Transient" })?;
+    const transientMember = members.createValues(MemberValues { name: "Transient", nickname: null, teamID: nullable<uint64>(transientTeam.id) })?;
+    const inside = transactionQuery.findByID(transientMember.id)?;
+    const insideParent = inside.team;
+    if (insideParent == null || insideParent.id != transientTeam.id || len(insideParent.members) != 1 || !insideParent.members[0].relationLoaded("Team")) { return fail(errors.New("preload escaped the shared transaction")); }
+    return fail(rollback);
+  });
+  const remaining = teams.page(100, 0)?;
+  if (!errors.Is(failure, rollback) || len(remaining) != 2) { return fail(errors.New("related writes did not roll back")); }
+  const root = nodes.createValues(NodeValues { label: "root", nodeID: null })?;
+  const leaf = nodes.createValues(NodeValues { label: "leaf", nodeID: nullable<uint64>(root.id) })?;
+  const tree = nodes.query().with("children").with("parent").findByID(root.id)?;
+  if (len(tree.children) != 1 || tree.children[0].id != leaf.id || tree.parent != null || !tree.relationLoaded("Node")) { return fail(errors.New("namespaced self relation failed")); }
+  const parentNode = nodes.query().with("parent").findByID(leaf.id)?;
+  const rootNode = parentNode.parent;
+  if (rootNode == null || rootNode.id != root.id) { return fail(errors.New("self parent was not restored as a class")); }
+  const twig = nodes.createValues(NodeValues { label: "twig", nodeID: nullable<uint64>(leaf.id) })?;
+  const deepTree = nodes.query().with("children.children.parent.parent").findByID(root.id)?;
+  if (len(deepTree.children) != 1 || len(deepTree.children[0].children) != 1) { return fail(errors.New("nested self collections were not restored")); }
+  const twigView = deepTree.children[0].children[0];
+  const leafView = twigView.parent;
+  if (twigView.id != twig.id || leafView == null || leafView.id != leaf.id) { return fail(errors.New("nested self parent was lost")); }
+  const rootView = leafView.parent;
+  if (rootView == null || rootView.id != root.id || rootView.relationLoaded("Children")) { return fail(errors.New("self graph did not stop at requested ancestor")); }
+  const boundary = nodes.query().with("children.children.children.children.children.children.children.children").findByID(root.id)?;
+  const [_, tooDeep] = nodes.query().with("children.children.children.children.children.children.children.children.children").findByID(root.id);
+  let tooMany: bstring[] = [];
+  for (let index = 0; index < 65; index++) { tooMany = append(tooMany, "Children"); }
+  let wideQuery = nodes.query();
+  for (const path of tooMany) { wideQuery = wideQuery.with(path); }
+  const [_, tooWide] = wideQuery.page(10, 0);
+  if (tooDeep == nil || tooWide == nil || !boundary.relationLoaded("Children")) { return fail(errors.New("relation graph traversal limits were not enforced")); }
+  return ok();
+}
+
+function verifyManyToMany(teams: TeamRepository, labels: LabelRepository, members: MemberRepository, database: Database): Result<void> {
+  const team = teams.createValues(TeamValues { name: "Label owner" })?;
+  const other = teams.createValues(TeamValues { name: "Label peer" })?;
+  const empty = teams.createValues(TeamValues { name: "No labels" })?;
+  const a = labels.createValues(LabelValues { name: "金木犀" })?;
+  const b = labels.createValues(LabelValues { name: "Second" })?;
+  const member = members.createValues(MemberValues { name: "Member with labels", nickname: null, teamID: nullable<uint64>(team.id) })?;
+  teams.attachLabels(team.id, [b.id, a.id, a.id])?;
+  teams.attachLabels(team.id, [a.id])?;
+  labels.attachTeams(a.id, [other.id])?;
+  const roots = teams.query().whereIn("id", [team.id, other.id, empty.id]);
+  const selected = roots.whereHas("labels", (q) => q.where("name", b.name)).with("labels");
+  const row = selected.first()?;
+  const absent = roots.doesntHave("labels").with("labels").first()?;
+  const plain = roots.findByID(team.id)?;
+  const count = roots.has("labels").count()?;
+  const page = roots.has("labels").page(1, 1)?;
+  const orCount = roots.whereHas("labels", (q) => q.where("name", a.name).orWhere("name", b.name)).count()?;
+  if (row.id != team.id || !row.relationLoaded("Labels") || len(row.labels) != 2 || absent.id != empty.id || !absent.relationLoaded("labels") || len(absent.labels) != 0 || plain.relationLoaded("labels") || count != 2 || orCount != 2 || len(page) != 1 || page[0].id != other.id) { return fail(errors.New("many-to-many preload/filter changed root paging or relation snapshots")); }
+  const reverse = labels.query().with("teams.labels").findByID(a.id)?;
+  const nested = members.query().where("id", member.id).whereHas("team.labels", (q) => q.where("name", a.name)).with("team.labels").first()?;
+  const parent = nested.team;
+  if (len(reverse.teams) != 2 || !reverse.teams[0].relationLoaded("labels") || parent == null || len(parent.labels) != 2) { return fail(errors.New("reverse or nested many-to-many relations were lost")); }
+  const [_, collectionJoin] = roots.join("labels").count();
+  const [_, invalidTarget] = roots.whereHas("labels", (q) => q.where("teams", 1)).count();
+  if (collectionJoin == nil || invalidTarget == nil) { return fail(errors.New("invalid many-to-many query was accepted")); }
+  const pending = roots.where("id", empty.id).has("labels").with("labels");
+  const rollback = errors.New("rollback a many-to-many link");
+  const [failure] = database.transaction((): Result<void> => {
+    teams.attachLabels(empty.id, [a.id])?;
+    teams.syncLabels(team.id, [b.id])?;
+    teams.detachLabels(other.id, [a.id])?;
+    const inside = pending.first()?;
+    const insideCount = roots.whereHas("labels", (q) => q.where("name", a.name)).count()?;
+    if (len(inside.labels) != 1 || inside.labels[0].id != a.id || insideCount != 1) { return fail(errors.New("many-to-many read escaped the current transaction")); }
+    return fail(rollback);
+  });
+  const after = pending.exists()?;
+  if (!errors.Is(failure, rollback) || after) { return fail(errors.New("many-to-many link was not rolled back")); }
+  row.labels[0].name = "Do not save this label";
+  const saved = teams.save(row)?;
+  const reloaded = roots.with("labels").findByID(team.id)?;
+  const changed = labels.query().where("name", "Do not save this label").exists()?;
+  if (changed || row.relationLoaded("labels") || len(reloaded.labels) != 2) { return fail(errors.New("saving the root mutated many-to-many links or target rows")); }
+  const [missingTarget] = teams.syncLabels(team.id, [b.id, 999999999]);
+  const [missingOwner] = teams.detachLabels(999999999, [a.id]);
+  const [invalidID] = teams.attachLabels(team.id, [0]);
+  const intact = roots.with("labels").findByID(team.id)?;
+  if (!errors.Is(missingTarget, gorm.ErrRecordNotFound) || !errors.Is(missingOwner, gorm.ErrRecordNotFound) || invalidID == nil || len(intact.labels) != 2) { return fail(errors.New("invalid many-to-many writes changed links")); }
+  database.manualTransaction((tx) => {
+    teams.syncLabels(team.id, [b.id])?;
+    teams.detachLabels(other.id, [b.id])?;
+    teams.detachLabels(other.id, [a.id])?;
+    return tx.commit();
+  })?;
+  const only = roots.with("labels").findByID(team.id)?;
+  const totalLinks = roots.has("labels").count()?;
+  if (len(only.labels) != 1 || only.labels[0].id != b.id || totalLinks != 1) { return fail(errors.New("sync or detach failed to persist an exact set")); }
+  teams.syncLabels(team.id, [])?;
+  const none = roots.has("labels").exists()?;
+  if (none) { return fail(errors.New("sync with an empty list did not remove all links for the owner")); }
+  return ok();
+}
+
+function verifyProjections(records: NullableRecordRepository, teams: TeamRepository, members: MemberRepository, database: Database): Result<void> {
+  const source = new NullableRecord();
+  source.title = nullable<bstring>("金木犀");
+  source.balance = nullable<int64>(9007199254740993);
+  source.payload = nullable<byte[]>([65, 0, 66]);
+  source.total = nullable<uint64>(7);
+  const a = records.create(source)?;
+  const zero = new NullableRecord();
+  zero.title = nullable<bstring>(""); zero.enabled = nullable<boolean>(false); zero.balance = nullable<int64>(0);
+  const b = records.create(zero)?;
+  const base = records.query().whereIn("id", [a.id, b.id]);
+  const summaries = base.pageSummary(2, 0)?;
+  const identity = base.orderBy("id", "desc").pageIdentity(1, 1)?;
+  if (len(summaries) != 2 || len(identity) != 1 || identity[0].id != a.id || identity[0].createdAt.IsZero()) { return fail(errors.New("projection lost paging, ID or timestamps")); }
+  const precise = summaries[0].balance; const label = summaries[0].title; const bytes = summaries[0].payload;
+  const falseValue = summaries[1].enabled; const emptyText = summaries[1].title; const zeroAmount = summaries[1].balance;
+  if (precise == null || precise.value != 9007199254740993 || label == null || label.value != "金木犀" || bytes == null || len(bytes.value) != 3 || bytes.value[1] != 0 || summaries[0].enabled != null || falseValue == null || falseValue.value || emptyText == null || emptyText.value != "" || zeroAmount == null || zeroAmount.value != 0) { return fail(errors.New("projection changed types, NULL, zero or precision")); }
+  const app = createApplication();
+  app.get("/projection", (response: Context): void => { response.json(200, summaries); });
+  const json = app.testClient().get("/projection")?;
+  if (json.status() != 200 || !strings.Contains(json.body(), "\"balance\":9007199254740993") || !strings.Contains(json.body(), "\"enabled\":null") || !strings.Contains(json.body(), "\"enabled\":false") || strings.Contains(json.body(), "\"total\"") || strings.Contains(json.body(), "\"id\"") || strings.Contains(json.body(), "\"value\"")) { return fail(errors.New("projection JSON included undeclared columns or wrapper values")); }
+  const [_, badWith] = base.with("invalid").pageSummary(1, 0);
+  const [_, badPage] = base.pageSummary(0, 0);
+  const [_, badGroup] = base.havingCount(">=", 1).pageSummary(1, 0);
+  if (badWith == nil || badPage == nil || badGroup == nil) { return fail(errors.New("invalid projection options were ignored")); }
+  const rollback = errors.New("projection transaction rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const original = records.findByID(a.id)?; original.title = nullable<bstring>("temporary");
+    const saved = records.save(original)?;
+    const current = base.pageSummary(1, 0)?; const title = current[0].title;
+    if (title == null || title.value != "temporary") { return fail(errors.New("projection escaped the current transaction")); }
+    return fail(rollback);
+  });
+  const after = base.pageSummary(1, 0)?; const restored = after[0].title;
+  const complete = base.findByID(a.id)?; const fullTotal = complete.total;
+  if (!errors.Is(failure, rollback) || restored == null || restored.value != "金木犀" || fullTotal == null || fullTotal.value != 7) { return fail(errors.New("projection changed Entity restoration or rollback")); }
+  const owner = teams.createValues(TeamValues { name: "Projection team" })?;
+  const member = members.createValues(MemberValues { name: "Projection member", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const joined = members.query().join("team").where("team.name", owner.name).orderBy("team.name", "desc").pageSummary(1, 0)?;
+  if (len(joined) != 1 || joined[0].id != member.id || joined[0].name != member.name) { return fail(errors.New("projection changed joined predicates or selected the wrong table")); }
+  const orphan = members.createValues(MemberValues { name: "No joined team", nickname: null, teamID: null })?;
+  const roster = members.query().whereIn("id", [member.id, orphan.id]);
+  const left = roster.leftJoin("team").pageRoster(2, 0)?;
+  const inner = roster.join("team").pageRoster(2, 0)?;
+  if (len(left) != 2 || len(inner) != 1 || inner[0].id != member.id) { return fail(errors.New("joined DTO changed root cardinality")); }
+  const teamName = left[0].teamName; const relatedID = left[0].relatedID;
+  if (left[0].id != member.id || left[0].name != member.name || teamName == null || teamName.value != owner.name || relatedID == null || relatedID.value != owner.id || left[1].id != orphan.id || left[1].teamName != null || left[1].relatedID != null) { return fail(errors.New("joined values collided with root columns or lost NULL")); }
+  app.get("/roster", (response: Context): void => { response.json(200, left); });
+  const joinedJSON = app.testClient().get("/roster")?;
+  if (joinedJSON.status() != 200 || !strings.Contains(joinedJSON.body(), "\"teamName\":\"Projection team\"") || !strings.Contains(joinedJSON.body(), "\"teamName\":null") || strings.Contains(joinedJSON.body(), "kranbelk_p") || strings.Contains(joinedJSON.body(), "\"teamID\"") || strings.Contains(joinedJSON.body(), "\"value\"")) { return fail(errors.New("joined DTO JSON lost explicit aliases or exposed internal fields")); }
+  const [_, missingJoin] = roster.pageRoster(2, 0);
+  const [_, typeMismatch] = roster.leftJoin("team").pageTypeCheck(2, 0);
+  const [_, invalidWith] = roster.leftJoin("team").with("team").pageRoster(2, 0);
+  if (missingJoin == nil || typeMismatch == nil || invalidWith == nil) { return fail(errors.New("invalid joined projection executed")); }
+  const leftPlan = roster.leftJoin("team");
+  const [joinFailure] = database.transaction((): Result<void> => {
+    const pending = teams.findByID(owner.id)?; pending.name = "";
+    const saved = teams.save(pending)?;
+    const changed = leftPlan.pageRoster(1, 0)?;
+    const emptyName = changed[0].teamName;
+    if (emptyName == null || emptyName.value != "") { return fail(errors.New("joined projection escaped transaction or confused empty text with NULL")); }
+    return fail(rollback);
+  });
+  const reloaded = leftPlan.pageRoster(1, 0)?;
+  const restoredName = reloaded[0].teamName;
+  if (!errors.Is(joinFailure, rollback) || restoredName == null || restoredName.value != owner.name) { return fail(errors.New("joined projection ignored transaction rollback")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  configureDatabase(kernel)?;
+  kernel.add(provideNullableRecordRepository(ormKey))?;
+  kernel.add(provideTeamRepository(ormKey))?;
+  kernel.add(provideLabelRepository(ormKey))?;
+  kernel.add(provideMemberRepository(ormKey))?;
+  kernel.add(provideNodeRepository(ormKey))?;
+  const app = kernel.start(contextpkg.Background(), 5 * time.Second)?;
+  const services = kernel.services().scope()?;
+  defer services.close();
+  const orm = services.get(ormKey)?;
+  const database = services.get(databaseSessionKey)?;
+  const nullableRecords = services.get(NullableRecordRepositoryKey)?;
+  const teams = services.get(TeamRepositoryKey)?;
+  const labels = services.get(LabelRepositoryKey)?;
+  const members = services.get(MemberRepositoryKey)?;
+  const nodes = services.get(NodeRepositoryKey)?;
+  let nullableModel = models.NullableRecord {};
+  let teamModel = models.Team {};
+  let labelModel = models.Label {};
+  let memberModel = models.Member {};
+  let nodeModel = namespaceRecords.Node {};
+  adapter.AutoMigrateModel<models.NullableRecord>(orm, &nullableModel)?;
+  adapter.AutoMigrateModel<models.Team>(orm, &teamModel)?;
+  adapter.AutoMigrateModel<models.Label>(orm, &labelModel)?;
+  adapter.AutoMigrateModel<models.Member>(orm, &memberModel)?;
+  adapter.AutoMigrateModel<namespaceRecords.Node>(orm, &nodeModel)?;
+  const [nullError] = verifyNulls(nullableRecords, database);
+  let workError: error = nullError;
+  if (workError == nil) { const [queryError] = verifyQueryBuilder(nullableRecords, database); workError = queryError; }
+  if (workError == nil) { const [relationError] = verifyRelations(teams, members, nodes, database); workError = relationError; }
+  if (workError == nil) { const [relatedError] = verifyRelatedQueries(teams, members, nodes, database); workError = relatedError; }
+  if (workError == nil) { const [joinError] = verifyJoinedQueries(teams, members, nodes, database); workError = joinError; }
+  if (workError == nil) { const [cursorError] = verifyCursorQueries(teams, members, nullableRecords, database); workError = cursorError; }
+  if (workError == nil) { const [countError] = verifyColumnCounts(nullableRecords, teams, members, database); workError = countError; }
+  if (workError == nil) { const [groupCountError] = verifyCountGroups(nullableRecords, teams, members, nodes, database); workError = groupCountError; }
+  if (workError == nil) { const [integerError] = verifyIntegerAggregates(nullableRecords, database); workError = integerError; }
+  if (workError == nil) { const [manyToManyError] = verifyManyToMany(teams, labels, members, database); workError = manyToManyError; }
+  if (workError == nil) { const [projectionError] = verifyProjections(nullableRecords, teams, members, database); workError = projectionError; }
+  const dropLinks = orm.Exec("DROP TABLE IF EXISTS kranbelk_team_labels").Error;
+  const dropMember = adapter.DropModelTable<models.Member>(orm, &memberModel);
+  const dropTeam = adapter.DropModelTable<models.Team>(orm, &teamModel);
+  const dropLabel = adapter.DropModelTable<models.Label>(orm, &labelModel);
+  const dropNode = adapter.DropModelTable<namespaceRecords.Node>(orm, &nodeModel);
+  const dropNullable = adapter.DropModelTable<models.NullableRecord>(orm, &nullableModel);
+  const [shutdownError] = kernel.shutdown(contextpkg.Background());
+  const combined = errors.Join(workError, dropLinks, dropMember, dropTeam, dropLabel, dropNode, dropNullable, shutdownError);
+  if (combined != nil) { return fail(combined); }
+  fmt.Println("nullable and related Entity integration ok");
+  return ok();
+}
+function main(): void { const [err] = run(); if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); } }

@@ -1,0 +1,999 @@
+import { Choice, Command, Flag, Text, RequiredText } from "kinmokusei-cli";
+import { runDevelopmentWatch, runDevelopmentServers, joinProcessErrors } from "./watch";
+import { frontendBuildCommand, frontendDevelopmentCommand } from "./assets";
+import { generateSchedulerEntrypointWithLease, generateOutboxEntrypoint, generateAccountNoticeEntrypoint, generateBatchEntrypoint, GeneratedMigration, createProjectWithDatabase, generateArtifact, generateRequestForSource, generateAlterMigrationBlueprintTemplate, generateAlterTableMigration, generateCreateTableMigration, generateCreateTableBlueprintMigration, generateMigrationBlueprintTemplate, writeArtifact, writeGORMModelWithTable, writeGORMEntityConfigured, EntityGenerationOptions } from "../../cli/generator";
+import go bytes from "bytes";
+import go errors from "errors";
+import go json from "encoding/json";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go exec from "os/exec";
+import go filepath from "path/filepath";
+import go regexp from "regexp";
+import go strings from "strings";
+import go strconv from "strconv";
+import go syscall from "syscall";
+import go time from "time";
+
+function main(): void {
+  const exitCode = run(os.Args[1:]);
+  if (exitCode != 0) {
+    os.Exit(exitCode);
+  }
+}
+
+// Process arguments and filesystem paths may contain arbitrary bytes. Keep the
+// parser's raw contract instead of claiming that these inputs are verified text.
+function run(args: bstring[]): int {
+  const root = new Command("kranbelk", "Kranbelk application development tools");
+  root.setVersion("0.1.0");
+
+  const newCommand = new Command("new", "Create a new Kranbelk project");
+  newCommand.setArgumentRange(1, 1);
+  newCommand.option(RequiredText("module", "m", "Go module path for the project"));
+  newCommand.option(Choice("preset", "p", "Project preset", ["api", "html", "react"], "api"));
+  newCommand.option(Choice("database", "", "Database backend", ["none", "sqlite", "postgres", "mariadb", "mysql"], "none"));
+  root.subcommand(newCommand);
+
+  const makeCommand = new Command("make", "Generate an application component");
+  const makeController = generatorCommand("controller", "Generate a controller");
+  const makeModel = generatorCommand("model", "Generate a model");
+  makeModel.option(Choice("orm", "", "Model style", ["plain", "gorm"], "plain"));
+  makeModel.option(Text("fields", "", "GORM fields (name:type[:modifier...],...)", ""));
+  makeModel.option(Text("belongs-to", "", "GORM parent models in the same package (Team,Owner)", ""));
+  makeModel.option(Text("has-many", "", "GORM collections (Users:User:TeamID,...)", ""));
+  makeModel.option(Text("table", "", "Explicit GORM table name", ""));
+  makeModel.option(Flag("migration", "", "Create a versioned SQL migration for this model"));
+  makeModel.option(Text("references", "", "Migration parent tables (Team:teams,...)", ""));
+  makeModel.option(Choice("backend", "", "SQL dialect for generated migration", ["postgres", "mariadb", "mysql", "sqlite"], "postgres"));
+  const makeEntity = generatorCommand("entity", "Generate a class Entity and mapped CRUD repository");
+  makeEntity.option(Text("fields", "", "Entity fields (name:type[:modifier...],...)", ""));
+  makeEntity.option(Text("belongs-to", "", "Parent Entity names; suffix ? for nullable foreign keys", ""));
+  makeEntity.option(Text("has-many", "", "Entity collections (Users:User:TeamID,...)", ""));
+  makeEntity.option(Text("many-to-many", "", "Entity collections through a join table (Roles:Role:user_roles:UserID:RoleID,...)", ""));
+  makeEntity.option(Text("projection", "", "Named Entity DTOs (Card:id,name;Export:id,createdAt)", ""));
+  makeEntity.option(Flag("optimistic-lock", "", "Protect updates and deletes with a managed version column"));
+  makeEntity.option(Text("table", "", "Explicit database table name", ""));
+  const makeOutbox = new Command("outbox", "Generate an opt-in portable SQL outbox entrypoint");
+  makeOutbox.setArgumentRange(0, 0);
+  makeOutbox.option(RequiredText("backend", "", "Configured SQL backend (sqlite, postgres, mysql, mariadb)"));
+  makeOutbox.option(Flag("force", "", "Overwrite the existing entrypoint"));
+  const makeBatch = new Command("batch", "Generate the SQL batch administration entrypoint");
+  makeBatch.setArgumentRange(0, 0);
+  makeBatch.option(Flag("force", "", "Overwrite the existing entrypoint"));
+  const makeAccountNotices = new Command("account-notices", "Generate an opt-in SQL account notification entrypoint");
+  makeAccountNotices.setArgumentRange(0, 0);
+  makeAccountNotices.option(RequiredText("backend", "", "Configured SQL backend (sqlite, postgres, mysql, mariadb)"));
+  makeAccountNotices.option(Flag("force", "", "Overwrite the existing entrypoint"));
+  const makeSeeder = generatorCommand("seeder", "Generate a SQL seed callback");
+  const makeJob = generatorCommand("job", "Generate a job handler");
+  const makeTask = generatorCommand("task", "Generate a scheduled task handler");
+  const makeScheduler = new Command("scheduler", "Generate an interval or cron scheduler entrypoint");
+  makeScheduler.setArgumentRange(0, 0);
+  makeScheduler.option(RequiredText("backend", "", "Scheduler backend (interval, cron)"));
+  makeScheduler.option(Text("timezone", "", "Required explicit IANA time zone or UTC for cron", ""));
+  makeScheduler.option(Text("lease", "", "Optional shared lease backend (redis)", ""));
+  makeScheduler.option(Flag("force", "", "Overwrite the existing entrypoint"));
+  const makeRequest = generatorCommand("request", "Generate a typed request and input adapter");
+  makeRequest.option(RequiredText("fields", "", "Fields (name:type,...); validation rules remain explicit"));
+  makeRequest.option(Choice("source", "", "Input source", ["json", "query", "form", "uri"], "json"));
+  const makeMigration = new Command("migration", "Create SQL up/down migration files");
+  makeMigration.setArgumentRange(1, 1);
+  makeMigration.option(Text("table", "", "Create-table name for a generated SQL migration", ""));
+  makeMigration.option(Text("fields", "", "Columns (name:type[:modifier...],...)", ""));
+  makeMigration.option(Text("belongs-to", "", "Foreign keys (Team:teams,...)", ""));
+  makeMigration.option(Choice("backend", "", "SQL dialect for generated SQL", ["postgres", "mariadb", "mysql", "sqlite"], "postgres"));
+  makeMigration.option(Flag("blueprint", "", "Create an editable Kinmokusei migration blueprint"));
+  makeMigration.option(Flag("alter", "", "Start a blueprint for an existing table"));
+  const makeService = generatorCommand("service", "Generate a service");
+  const makeMiddleware = generatorCommand("middleware", "Generate middleware");
+  makeCommand.subcommand(makeController);
+  makeCommand.subcommand(makeModel);
+  makeCommand.subcommand(makeEntity);
+  makeCommand.subcommand(makeOutbox);
+  makeCommand.subcommand(makeBatch);
+  makeCommand.subcommand(makeAccountNotices);
+  makeCommand.subcommand(makeSeeder);
+  makeCommand.subcommand(makeJob);
+  makeCommand.subcommand(makeTask);
+  makeCommand.subcommand(makeScheduler);
+  makeCommand.subcommand(makeRequest);
+  makeCommand.subcommand(makeMigration);
+  makeCommand.subcommand(makeService);
+  makeCommand.subcommand(makeMiddleware);
+  root.subcommand(makeCommand);
+
+  const migrateCommand = new Command("migrate", "Apply pending SQL migrations");
+  migrateCommand.setArgumentRange(0, 0);
+  migrateCommand.option(Flag("precompiled", "", "Use existing SQL files without compiling blueprints"));
+  root.subcommand(migrateCommand);
+  const rollbackCommand = new Command("migrate:rollback", "Roll back one SQL migration");
+  rollbackCommand.setArgumentRange(0, 0);
+  rollbackCommand.option(Flag("precompiled", "", "Use existing SQL files without compiling blueprints"));
+  root.subcommand(rollbackCommand);
+  const statusCommand = new Command("migrate:status", "Show the current migration version");
+  statusCommand.setArgumentRange(0, 0);
+  root.subcommand(statusCommand);
+  const compileCommand = new Command("migrate:compile", "Compile Kinmokusei migration blueprints to SQL");
+  compileCommand.setArgumentRange(0, 0);
+  compileCommand.option(Choice("backend", "", "SQL dialect", ["postgres", "mariadb", "mysql"], "postgres"));
+  compileCommand.option(Flag("verify", "", "Check committed SQL against blueprints without writing"));
+  root.subcommand(compileCommand);
+  const seedCommand = new Command("db:seed", "Run the application's SQL seed entrypoint");
+  seedCommand.setArgumentRange(0, 0);
+  seedCommand.option(Text("environment", "", "Required seed environment", ""));
+  root.subcommand(seedCommand);
+
+  const batchStatus = new Command("batch:status", "Read a batch's committed progress as JSON");
+  batchStatus.setArgumentRange(1, 1);
+  const batchStatuses = new Command("batch:statuses", "Read committed progress for 1–100 batch run keys as JSON");
+  batchStatuses.setArgumentRange(1, 100);
+  const batchSchema = new Command("batch:schema", "Print checkpoint SQL for application migrations");
+  batchSchema.setArgumentRange(0, 0);
+  batchSchema.option(RequiredText("backend", "", "SQL backend (sqlite, postgres, mysql, mariadb)"));
+  const batchList = new Command("batch:list", "List committed batch progress as JSON");
+  batchList.setArgumentRange(0, 0);
+  batchList.option(Text("limit", "", "Maximum runs (1–100)", "20"));
+  batchList.option(Text("after", "", "Next cursor from the previous page", ""));
+  batchList.option(Choice("state", "", "Completion filter", ["all", "unfinished", "completed"], "all"));
+  root.subcommand(batchStatus);
+  root.subcommand(batchStatuses);
+  root.subcommand(batchSchema);
+  root.subcommand(batchList);
+
+  const workerCommand = backgroundCommand("queue:work", "Run the application's job worker");
+  workerCommand.option(Text("max-jobs", "", "Exit after 1–1000000 successfully handled jobs", ""));
+  const schedulerCommand = backgroundCommand("schedule:work", "Run the application's scheduler");
+  const scheduleListCommand = new Command("schedule:list", "List registered schedules as JSON without running tasks");
+  scheduleListCommand.setArgumentRange(0, 0);
+  scheduleListCommand.option(Text("shutdown-grace", "", "Child process shutdown grace", "10s"));
+  const outboxCommand = backgroundCommand("outbox:work", "Run the application's durable outbox worker");
+  outboxCommand.option(Text("heartbeat", "", "Enable SQL lease renewal: auto or duration (1ms–20m)", ""));
+  outboxCommand.option(Text("job-timeout", "", "Maximum heartbeat job duration (1ms–24h; default 15m)", ""));
+  outboxCommand.option(Flag("drain", "", "Finish the active heartbeat job on shutdown"));
+  outboxCommand.option(Text("max-jobs", "", "Exit after 1–1000000 acknowledged jobs", ""));
+  outboxCommand.option(Flag("stop-when-empty", "", "Exit when no job is currently eligible for delivery"));
+  const outboxSchemaCommand = new Command("outbox:schema", "Print outbox SQL for application migrations");
+  outboxSchemaCommand.setArgumentRange(0, 0);
+  root.subcommand(workerCommand);
+  root.subcommand(schedulerCommand);
+  root.subcommand(scheduleListCommand);
+  root.subcommand(outboxCommand);
+  root.subcommand(outboxSchemaCommand);
+  const outboxFailedCommand = new Command("outbox:failed", "List failed outbox metadata as JSON");
+  outboxFailedCommand.setArgumentRange(0, 0);
+  outboxFailedCommand.option(Text("limit", "", "Maximum failed jobs (1–100)", "20"));
+  outboxFailedCommand.option(Text("after", "", "Last ID from the previous page", ""));
+  const outboxRetryCommand = new Command("outbox:retry", "Requeue one failed generation with its failure receipt");
+  outboxRetryCommand.setArgumentRange(0, 0);
+  outboxRetryCommand.option(RequiredText("id", "", "Failed job ID"));
+  outboxRetryCommand.option(RequiredText("receipt", "", "Failure receipt from outbox:failed"));
+  root.subcommand(outboxFailedCommand);
+  root.subcommand(outboxRetryCommand);
+
+  const outboxDiscardCommand = new Command("outbox:discard", "Discard one failed generation and release its capacity");
+  outboxDiscardCommand.setArgumentRange(0, 0);
+  outboxDiscardCommand.option(RequiredText("id", "", "Failed job ID"));
+  outboxDiscardCommand.option(RequiredText("receipt", "", "Failure receipt from outbox:failed"));
+  root.subcommand(outboxDiscardCommand);
+
+  const noticeWork = backgroundCommand("account-notices:work", "Run the application's SQL account notification worker");
+  noticeWork.option(Text("poll", "", "Idle polling interval (1ms–1m)", "1s"));
+  const noticeSchema = new Command("account-notices:schema", "Print account notification SQL without connecting to the database");
+  noticeSchema.setArgumentRange(0, 0);
+  noticeSchema.option(Flag("upgrade-failures", "", "Print only the optional failure-administration upgrade"));
+  const noticeFailed = new Command("account-notices:failed", "List bounded failed notification metadata as JSON");
+  noticeFailed.setArgumentRange(0, 0); noticeFailed.option(Text("limit", "", "Maximum failures (1–100)", "20"));
+  const noticeRetry = new Command("account-notices:retry", "Requeue one failed notification generation");
+  const noticeDiscard = new Command("account-notices:discard", "Explicitly discard one failed notification generation");
+  for (const control of [noticeRetry, noticeDiscard]) {
+    control.setArgumentRange(0, 0); control.option(RequiredText("id", "", "Failed event ID"));
+    control.option(RequiredText("receipt", "", "Generation receipt from account-notices:failed"));
+  }
+  for (const control of [noticeWork, noticeSchema, noticeFailed, noticeRetry, noticeDiscard]) { root.subcommand(control); }
+
+  const serveCommand = new Command("serve", "Run the development server");
+  serveCommand.setArgumentRange(0, 0);
+  serveCommand.option(Text("address", "a", "Listen address", "127.0.0.1:8080"));
+  serveCommand.option(Flag("watch", "", "Rebuild and restart after project source changes"));
+  serveCommand.option(Flag("frontend", "", "Run the frontend dev script alongside the backend"));
+  serveCommand.option(Text("shutdown-grace", "", "Time to wait after forwarding a shutdown signal", "10s"));
+  root.subcommand(serveCommand);
+
+  const routesCommand = new Command("routes", "Print the registered route table");
+  routesCommand.setArgumentRange(0, 0);
+  root.subcommand(routesCommand);
+
+  const testCommand = new Command("test", "Type-check the application and run its smoke test");
+  testCommand.setArgumentRange(0, 0);
+  testCommand.option(Flag("vasest", "", "Run Vasest suites after the smoke test"));
+  root.subcommand(testCommand);
+
+  const buildCommand = new Command("build", "Build the application executable");
+  buildCommand.setArgumentRange(0, 0);
+  buildCommand.option(Text("output", "o", "Output executable path", filepath.Join("build", "server")));
+  buildCommand.option(Flag("frontend", "", "Build frontend assets before the application"));
+  buildCommand.option(Text("shutdown-grace", "", "Time to wait after forwarding a build shutdown signal", "10s"));
+  root.subcommand(buildCommand);
+  const assetsCommand = new Command("assets:build", "Run the frontend build script");
+  assetsCommand.setArgumentRange(0, 0);
+  assetsCommand.option(Text("shutdown-grace", "", "Time to wait after forwarding a build shutdown signal", "10s"));
+  root.subcommand(assetsCommand);
+
+  const [parsed, parseError] = root.parse(args);
+  if (parseError != nil) {
+    fmt.Fprintln(os.Stderr, "error:", parseError.Error());
+    fmt.Fprint(os.Stderr, root.help());
+    return 2;
+  }
+  if (parsed.versionRequested) {
+    fmt.Println("kranbelk 0.1.0");
+    return 0;
+  }
+  if (parsed.helpRequested || parsed.command == "kranbelk") {
+    if (parsed.command == "assets:build") { fmt.Print(assetsCommand.help()); return 0; }
+    if (parsed.command == "outbox") { fmt.Print(makeOutbox.help()); return 0; }
+    if (parsed.command == "batch") { fmt.Print(makeBatch.help()); return 0; }
+    if (parsed.command == "batch:status") { fmt.Print(batchStatus.help()); return 0; }
+    if (parsed.command == "batch:statuses") { fmt.Print(batchStatuses.help()); return 0; }
+    if (parsed.command == "batch:schema") { fmt.Print(batchSchema.help()); return 0; }
+    if (parsed.command == "batch:list") { fmt.Print(batchList.help()); return 0; }
+    if (parsed.command == "scheduler") { fmt.Print(makeScheduler.help()); return 0; }
+    if (parsed.command == "outbox:discard") { fmt.Print(outboxDiscardCommand.help()); return 0; }
+    if (parsed.command == "account-notices") { fmt.Print(makeAccountNotices.help()); return 0; }
+    if (parsed.command == "account-notices:work") { fmt.Print(noticeWork.help()); return 0; }
+    if (parsed.command == "account-notices:schema") { fmt.Print(noticeSchema.help()); return 0; }
+    if (parsed.command == "account-notices:failed") { fmt.Print(noticeFailed.help()); return 0; }
+    if (parsed.command == "account-notices:retry") { fmt.Print(noticeRetry.help()); return 0; }
+    if (parsed.command == "account-notices:discard") { fmt.Print(noticeDiscard.help()); return 0; }
+    printHelp(parsed.command, root, newCommand, makeCommand, makeController, makeModel, makeEntity, makeSeeder, makeJob, makeTask, makeRequest, makeMigration, makeService, makeMiddleware, migrateCommand, rollbackCommand, statusCommand, compileCommand, seedCommand, workerCommand, schedulerCommand, scheduleListCommand, outboxCommand, outboxSchemaCommand, outboxFailedCommand, outboxRetryCommand, serveCommand, routesCommand, testCommand, buildCommand);
+    return 0;
+  }
+
+  let operationError: error | null = null;
+  if (parsed.command == "new") {
+    const [createError] = createProjectWithDatabase(parsed.positionals[0], parsed.text("module"), parsed.text("preset"), parsed.text("database"));
+    operationError = createError;
+    if (operationError == null) {
+      fmt.Println("Created Kranbelk project at " + parsed.positionals[0]);
+    }
+  } else if (parsed.command == "entity") {
+    const [targets, writeError] = writeGORMEntityConfigured(".", parsed.positionals[0], parsed.text("fields"), parsed.text("belongs-to"), parsed.text("has-many"), parsed.text("table"), EntityGenerationOptions { optimisticLock: parsed.flag("optimistic-lock"), manyToMany: parsed.text("many-to-many"), projections: parsed.text("projection") }, parsed.flag("force"));
+    operationError = writeError;
+    if (operationError == null) {
+      operationError = runKeika(["deps", "lock"], []);
+      if (operationError == null) { for (const target of targets) { fmt.Println("Created " + target); } }
+    }
+  } else if (parsed.command == "model" && parsed.text("orm") == "gorm") {
+    const withMigration = parsed.flag("migration");
+    const table = parsed.text("table");
+    const fields = parsed.text("fields");
+    const belongsTo = parsed.text("belongs-to");
+    const references = parsed.text("references");
+    if (withMigration && table == "") {
+      operationError = fmt.Errorf("--migration requires --table");
+    } else if (withMigration && parsed.flag("force")) {
+      operationError = fmt.Errorf("--migration cannot be combined with --force; create a separate migration for an existing model");
+    } else if (!withMigration && references != "") {
+      operationError = fmt.Errorf("--references requires --migration");
+    } else {
+      if (withMigration) {
+        operationError = validateMigrationReferences(belongsTo, references);
+        if (operationError == null) {
+          const [_, generateError] = generateCreateTableMigration(parsed.text("backend"), table, fields, references);
+          operationError = generateError;
+        }
+        if (operationError == null) {
+          const [_, lookError] = exec.LookPath(migrationBinary());
+          operationError = lookError;
+        }
+      }
+      if (operationError == null) {
+        const [targets, writeError] = writeGORMModelWithTable(".", parsed.positionals[0], fields, belongsTo, parsed.text("has-many"), table, parsed.flag("force"));
+        operationError = writeError;
+        if (operationError == null) {
+          operationError = runKeika(["deps", "lock"], []);
+          if (operationError == null && withMigration) {
+            operationError = createMigration("create_" + table, table, fields, references, parsed.text("backend"), false, false);
+          }
+          if (operationError == null) { for (const target of targets) { fmt.Println("Created " + target); } }
+        }
+      }
+    }
+  } else if (parsed.command == "model" && (parsed.text("fields") != "" || parsed.text("belongs-to") != "" || parsed.text("has-many") != "" || parsed.text("table") != "" || parsed.text("references") != "" || parsed.flag("migration"))) {
+    operationError = fmt.Errorf("GORM model options require --orm gorm");
+  } else if (parsed.command == "scheduler") {
+    const [artifact, generateError] = generateSchedulerEntrypointWithLease(parsed.text("backend"), parsed.text("timezone"), parsed.text("lease")); operationError = generateError;
+    if (parsed.has("lease") && parsed.text("lease") == "") { operationError = errors.New("--lease requires redis"); }
+    if (parsed.text("backend") == "interval" && parsed.has("timezone")) { operationError = errors.New("--timezone is only supported for cron scheduling"); }
+    if (operationError == null) {
+      const [target, writeError] = writeArtifact(".", artifact, parsed.flag("force")); operationError = writeError;
+      if (writeError == nil) { fmt.Println("Created " + target); }
+    }
+  } else if (parsed.command == "outbox") {
+    const [artifact, generateError] = generateOutboxEntrypoint(parsed.text("backend")); operationError = generateError;
+    if (operationError == null) {
+      const [target, writeError] = writeArtifact(".", artifact, parsed.flag("force")); operationError = writeError;
+      if (writeError == nil) { fmt.Println("Created " + target); }
+    }
+  } else if (parsed.command == "batch") {
+    const [database, failure] = os.Stat("app/database.km");
+    if (failure != nil || !database.Mode().IsRegular()) { operationError = errors.New("make batch requires a database-enabled project"); }
+    else {
+      const [target, writeError] = writeArtifact(".", generateBatchEntrypoint(), parsed.flag("force")); operationError = writeError;
+      if (writeError == nil) { fmt.Println("Created " + target); }
+    }
+  } else if (parsed.command == "account-notices") {
+    const [artifact, generateError] = generateAccountNoticeEntrypoint(parsed.text("backend")); operationError = generateError;
+    if (operationError == null) {
+      const [target, writeError] = writeArtifact(".", artifact, parsed.flag("force")); operationError = writeError;
+      if (writeError == nil) { fmt.Println("Created " + target); }
+    }
+  } else if (parsed.command == "request") {
+    const [artifact, generateError] = generateRequestForSource(parsed.positionals[0], parsed.text("fields"), parsed.text("source"));
+    operationError = generateError;
+    if (operationError == null) {
+      const [target, writeError] = writeArtifact(".", artifact, parsed.flag("force"));
+      operationError = writeError;
+      if (writeError == nil) { fmt.Println("Created " + target); }
+    }
+  } else if (parsed.command == "controller" || parsed.command == "model" || parsed.command == "seeder" || parsed.command == "job" || parsed.command == "task" || parsed.command == "service" || parsed.command == "middleware") {
+    const [artifact, generateError] = generateArtifact(parsed.command, parsed.positionals[0]);
+    if (generateError != nil) {
+      operationError = generateError;
+    } else {
+      const [target, writeError] = writeArtifact(".", artifact, parsed.flag("force"));
+      operationError = writeError;
+      if (writeError == nil) {
+        fmt.Println("Created " + target);
+      }
+    }
+  } else if (parsed.command == "migration") {
+    operationError = createMigration(parsed.positionals[0], parsed.text("table"), parsed.text("fields"), parsed.text("belongs-to"), parsed.text("backend"), parsed.flag("blueprint"), parsed.flag("alter"));
+  } else if (parsed.command == "migrate" || parsed.command == "migrate:rollback" || parsed.command == "migrate:status") {
+    operationError = runMigration(parsed.command, parsed.flag("precompiled"));
+  } else if (parsed.command == "migrate:compile") {
+    operationError = compileBlueprintMigrations(filepath.Join("database", "migrations"), parsed.text("backend"), parsed.flag("verify"));
+  } else if (parsed.command == "db:seed") {
+    const entrypoint = filepath.Join("database", "seeders", "main.km");
+    const [info, statError] = os.Stat(entrypoint);
+    if (statError != nil) {
+      operationError = fmt.Errorf("seed entrypoint %s is unavailable: %w", entrypoint, statError);
+    } else if (info.IsDir()) {
+      operationError = fmt.Errorf("seed entrypoint %s is a directory", entrypoint);
+    } else if (parsed.text("environment") == "") {
+      operationError = fmt.Errorf("db:seed requires --environment");
+    } else {
+      operationError = runKeika(["run", entrypoint], ["KRANBELK_SEED_ENVIRONMENT=" + parsed.text("environment")]);
+    }
+  } else if (parsed.command == "batch:status") {
+    const runKey = parsed.positionals[0];
+    if (!validBatchRunKey(runKey)) { operationError = errors.New("invalid SQL batch run key"); }
+    else { operationError = runBatchControl("status", ["KRANBELK_BATCH_RUN_KEY=" + runKey]); }
+  } else if (parsed.command == "batch:statuses") {
+    operationError = runBatchStatuses(parsed.positionals);
+  } else if (parsed.command == "batch:schema") {
+    const backend = parsed.text("backend");
+    if (backend != "sqlite" && backend != "postgres" && backend != "mysql" && backend != "mariadb") {
+      operationError = errors.New("--backend must be sqlite, postgres, mysql, or mariadb");
+    } else { operationError = runBatchControl("schema", ["KRANBELK_BATCH_BACKEND=" + backend]); }
+  } else if (parsed.command == "batch:list") {
+    const text = parsed.text("limit");
+    const [limit, invalid] = strconv.Atoi(text);
+    const after = parsed.text("after");
+    if (invalid != nil || limit < 1 || limit > 100 || strconv.Itoa(limit) != text) { operationError = errors.New("--limit must be an integer from 1 to 100"); }
+    else if (after != "" && !validBatchRunKey(after)) { operationError = errors.New("--after must be a valid SQL batch run key"); }
+    else { operationError = runBatchControl("list", ["KRANBELK_BATCH_LIMIT=" + text, "KRANBELK_BATCH_AFTER=" + after, "KRANBELK_BATCH_STATE=" + parsed.text("state")]); }
+  } else if (strings.HasPrefix(parsed.command, "account-notices:")) {
+    let action = strings.TrimPrefix(parsed.command, "account-notices:"); let grace = 10 * time.Second;
+    let environment: bstring[] = ["GIN_MODE=release", "KRANBELK_ACCOUNT_NOTICE_ONCE=0", "KRANBELK_ACCOUNT_NOTICE_POLL=1s", "KRANBELK_ACCOUNT_NOTICE_LIMIT=20", "KRANBELK_ACCOUNT_NOTICE_ID=", "KRANBELK_ACCOUNT_NOTICE_RECEIPT="];
+    if (action == "work") {
+      const [poll, invalidPoll] = time.ParseDuration(parsed.text("poll"));
+      const [duration, invalidGrace] = time.ParseDuration(parsed.text("shutdown-grace"));
+      if (invalidPoll != nil || poll < time.Millisecond || poll > time.Minute) { operationError = errors.New("--poll must be a duration from 1ms to 1m"); }
+      else if (invalidGrace != nil || duration <= 0) { operationError = errors.New("--shutdown-grace must be a positive duration"); }
+      else { grace = duration; environment = append(environment, "KRANBELK_ACCOUNT_NOTICE_POLL=" + poll.String()); }
+      if (parsed.flag("once")) { environment = append(environment, "KRANBELK_ACCOUNT_NOTICE_ONCE=1"); }
+    } else if (action == "schema") {
+      if (parsed.flag("upgrade-failures")) { action = "failure-schema"; }
+    } else if (action == "failed") {
+      const [limit, invalid] = strconv.Atoi(parsed.text("limit"));
+      if (invalid != nil || limit < 1 || limit > 100) { operationError = errors.New("--limit must be an integer from 1 to 100"); }
+      else { environment = append(environment, "KRANBELK_ACCOUNT_NOTICE_LIMIT=" + strconv.Itoa(limit)); }
+    } else {
+      const id = parsed.text("id"); const receipt = parsed.text("receipt");
+      if (!regexp.MustCompile("^[A-Z2-7]{26}$").MatchString(id) || !regexp.MustCompile("^[A-Z2-7]{52}$").MatchString(receipt)) { operationError = errors.New("--id and --receipt must be valid account notification references"); }
+      else { environment = append(environment, "KRANBELK_ACCOUNT_NOTICE_ID=" + id, "KRANBELK_ACCOUNT_NOTICE_RECEIPT=" + receipt); }
+    }
+    if (operationError == null) {
+      operationError = checkAccountNoticeEntrypoint();
+      if (operationError == null) { operationError = runBuiltEntrypoint("app/account_notices.km", append(environment, "KRANBELK_ACCOUNT_NOTICE_ACTION=" + action), grace); }
+    }
+  } else if (parsed.command == "outbox:schema") {
+    operationError = runBuiltEntrypoint("app/outbox.km", ["KRANBELK_OUTBOX_SCHEMA=1", "KRANBELK_OUTBOX_ONCE=0", "KRANBELK_OUTBOX_ACTION=schema", "KRANBELK_OUTBOX_HEARTBEAT=off", "KRANBELK_OUTBOX_JOB_TIMEOUT=", "KRANBELK_OUTBOX_DRAIN=0", "KRANBELK_OUTBOX_MAX_JOBS=0", "KRANBELK_OUTBOX_STOP_WHEN_EMPTY=0"], 10 * time.Second);
+  } else if (parsed.command == "outbox:failed" || parsed.command == "outbox:retry" || parsed.command == "outbox:discard") {
+    const reference = regexp.MustCompile("^[A-Za-z0-9_-]{26,128}$");
+    let environment: bstring[] = ["KRANBELK_OUTBOX_SCHEMA=0", "KRANBELK_OUTBOX_ONCE=0", "KRANBELK_OUTBOX_LIMIT=20", "KRANBELK_OUTBOX_AFTER=", "KRANBELK_OUTBOX_JOB_ID=", "KRANBELK_OUTBOX_FAILURE_RECEIPT=", "KRANBELK_OUTBOX_HEARTBEAT=off", "KRANBELK_OUTBOX_JOB_TIMEOUT=", "KRANBELK_OUTBOX_DRAIN=0", "KRANBELK_OUTBOX_MAX_JOBS=0", "KRANBELK_OUTBOX_STOP_WHEN_EMPTY=0", "GIN_MODE=release"];
+    if (parsed.command == "outbox:failed") {
+      const [limit, invalid] = strconv.Atoi(parsed.text("limit"));
+      const after = parsed.text("after");
+      if (invalid != nil || limit < 1 || limit > 100) { operationError = errors.New("--limit must be an integer from 1 to 100"); }
+      else if (after != "" && !reference.MatchString(after)) { operationError = errors.New("--after must be an outbox ID"); }
+      else { environment = append(environment, "KRANBELK_OUTBOX_ACTION=failed", "KRANBELK_OUTBOX_LIMIT=" + strconv.Itoa(limit), "KRANBELK_OUTBOX_AFTER=" + after); }
+    } else {
+      const id = parsed.text("id"); const receipt = parsed.text("receipt");
+      if (!reference.MatchString(id) || (receipt != "legacy" && !reference.MatchString(receipt)) || (parsed.command == "outbox:discard" && (len(id) != 26 || len(receipt) != 26))) { operationError = errors.New("--id and --receipt must be valid outbox references"); }
+      else { environment = append(environment, "KRANBELK_OUTBOX_ACTION=" + strings.TrimPrefix(parsed.command, "outbox:"), "KRANBELK_OUTBOX_JOB_ID=" + id, "KRANBELK_OUTBOX_FAILURE_RECEIPT=" + receipt); }
+    }
+    if (operationError == null) {
+      operationError = checkOutboxControlEntrypoint(parsed.command == "outbox:discard");
+      if (operationError == null) { operationError = runBuiltEntrypoint("app/outbox.km", environment, 10 * time.Second); }
+    }
+  } else if (parsed.command == "schedule:list") {
+    const [grace, durationError] = time.ParseDuration(parsed.text("shutdown-grace"));
+    if (durationError != nil || grace <= 0) { operationError = errors.New("--shutdown-grace must be a positive duration"); }
+    else {
+      operationError = checkSchedulerListEntrypoint();
+      if (operationError == null) {
+        operationError = runBuiltEntrypoint("app/scheduler.km", ["KRANBELK_SCHEDULER_ACTION=list", "KRANBELK_SCHEDULER_ONCE=0"], grace);
+      }
+    }
+  } else if (parsed.command == "queue:work" || parsed.command == "schedule:work" || parsed.command == "outbox:work") {
+    let maxJobs: bstring = "0";
+    if ((parsed.command == "queue:work" || parsed.command == "outbox:work") && parsed.has("max-jobs")) {
+      const text = parsed.text("max-jobs");
+      const [limit, invalid] = strconv.Atoi(text);
+      if (invalid != nil || limit < 1 || limit > 1000000 || strconv.Itoa(limit) != text) { operationError = errors.New("--max-jobs must be an integer between 1 and 1000000"); }
+      else if (parsed.flag("once")) { operationError = errors.New("--once and --max-jobs cannot be combined"); }
+      else { maxJobs = text; if (parsed.command == "queue:work") { operationError = checkWorkerControlEntrypoint(); } }
+    }
+    let heartbeat: bstring = "off"; let jobTimeout: bstring = "";
+    if (parsed.command == "outbox:work") {
+      if (parsed.flag("once") && parsed.flag("stop-when-empty")) { operationError = errors.New("--once and --stop-when-empty cannot be combined"); }
+      if (parsed.flag("drain") && !parsed.has("heartbeat")) { operationError = errors.New("--drain requires --heartbeat"); }
+      if (parsed.has("job-timeout") && !parsed.has("heartbeat")) { operationError = errors.New("--job-timeout requires --heartbeat"); }
+      if (parsed.has("heartbeat")) {
+        const text = parsed.text("heartbeat");
+        if (text == "auto") { heartbeat = "auto"; }
+        else {
+          const [interval, invalid] = time.ParseDuration(text);
+          if (invalid != nil || interval < time.Millisecond || interval > 20 * time.Minute) { operationError = errors.New("--heartbeat must be auto or a duration from 1ms to 20m; interval must also fit lease/3"); }
+          else { heartbeat = interval.String(); }
+        }
+        jobTimeout = "15m";
+        if (parsed.has("job-timeout")) {
+          const [duration, invalid] = time.ParseDuration(parsed.text("job-timeout"));
+          if (invalid != nil || duration < time.Millisecond || duration > 24 * time.Hour) { operationError = errors.New("--job-timeout must be a duration from 1ms to 24h"); }
+          else { jobTimeout = duration.String(); }
+        }
+      }
+    }
+    const [grace, durationError] = time.ParseDuration(parsed.text("shutdown-grace"));
+    if (durationError != nil || grace <= 0) {
+      operationError = fmt.Errorf("--shutdown-grace must be a positive duration");
+    } else if (operationError == null) {
+      let entrypoint: bstring = "app/worker.km";
+      let onceVariable: bstring = "KRANBELK_WORKER_ONCE";
+      if (parsed.command == "schedule:work") { entrypoint = "app/scheduler.km"; onceVariable = "KRANBELK_SCHEDULER_ONCE"; }
+      if (parsed.command == "outbox:work") { entrypoint = "app/outbox.km"; onceVariable = "KRANBELK_OUTBOX_ONCE"; }
+      let once: bstring = "0";
+      if (parsed.flag("once")) { once = "1"; }
+      let environment: bstring[] = [onceVariable + "=" + once, "KRANBELK_OUTBOX_SCHEMA=0", "KRANBELK_OUTBOX_ACTION=work"];
+      if (parsed.command == "outbox:work") {
+        let drain: bstring = "0"; if (parsed.flag("drain")) { drain = "1"; }
+        let stopWhenEmpty: bstring = "0"; if (parsed.flag("stop-when-empty")) { stopWhenEmpty = "1"; }
+        environment = append(environment, "KRANBELK_OUTBOX_HEARTBEAT=" + heartbeat, "KRANBELK_OUTBOX_JOB_TIMEOUT=" + jobTimeout, "KRANBELK_OUTBOX_DRAIN=" + drain, "KRANBELK_OUTBOX_MAX_JOBS=" + maxJobs, "KRANBELK_OUTBOX_STOP_WHEN_EMPTY=" + stopWhenEmpty);
+      }
+      if (parsed.command == "queue:work") { environment = append(environment, "KRANBELK_WORKER_MAX_JOBS=" + maxJobs); }
+      if (parsed.command == "schedule:work") { environment = append(environment, "KRANBELK_SCHEDULER_ACTION=work"); }
+      if (heartbeat != "off") { operationError = checkOutboxHeartbeatEntrypoint(parsed.flag("drain")); }
+      if (operationError == null && parsed.command == "outbox:work" && (maxJobs != "0" || parsed.flag("stop-when-empty"))) { operationError = checkOutboxWorkerEntrypoint(); }
+      if (operationError == null) { operationError = runBuiltEntrypoint(entrypoint, environment, grace); }
+    }
+  } else if (parsed.command == "serve") {
+    const [grace, durationError] = time.ParseDuration(parsed.text("shutdown-grace"));
+    if (durationError != nil || grace <= 0) {
+      operationError = fmt.Errorf("--shutdown-grace must be a positive duration");
+    } else if (parsed.flag("frontend")) {
+      const [frontend, frontendError] = frontendDevelopmentCommand();
+      operationError = frontendError;
+      if (frontendError == nil) {
+        const [developmentError] = runDevelopmentServers(["KRANBELK_ADDRESS=" + parsed.text("address")], grace, parsed.flag("watch"), frontend);
+        operationError = developmentError;
+      }
+    } else if (parsed.flag("watch")) {
+      const [watchError] = runDevelopmentWatch(["KRANBELK_ADDRESS=" + parsed.text("address")], grace);
+      operationError = watchError;
+    } else {
+      operationError = runBuiltEntrypoint("app/main.km", ["KRANBELK_ADDRESS=" + parsed.text("address")], grace);
+    }
+  } else if (parsed.command == "routes") {
+    operationError = runBuiltEntrypoint("app/main.km", ["KRANBELK_ROUTES=1", "GIN_MODE=release"], 10 * time.Second);
+  } else if (parsed.command == "test") {
+    operationError = runKeika(["check", "app/main.km"], []);
+    if (operationError == null) {
+      operationError = runBuiltEntrypoint("tests/smoke.km", ["GIN_MODE=release"], 10 * time.Second);
+    }
+    if (operationError == null && parsed.flag("vasest")) {
+      operationError = runCommand("vasest", [], []);
+    }
+  } else if (parsed.command == "assets:build" || parsed.command == "build") {
+    const [grace, durationError] = time.ParseDuration(parsed.text("shutdown-grace"));
+    if (durationError != nil || grace <= 0) {
+      operationError = errors.New("--shutdown-grace must be a positive duration");
+    } else {
+      let steps: BuildStep[] = [];
+      if (parsed.command == "assets:build" || parsed.flag("frontend")) {
+        steps = append(steps, new BuildStep(frontendBuildCommand));
+      }
+      if (parsed.command == "build") {
+        const output = parsed.text("output");
+        steps = append(steps, new BuildStep((): Result<*exec.Cmd> => {
+          const directoryError = os.MkdirAll(filepath.Dir(output), 0o755);
+          if (directoryError != nil) { return fail(directoryError); }
+          let compiler = os.Getenv("KEIKA"); if (compiler == "") { compiler = "keika"; }
+          const command = exec.Command(compiler, "build", "-o", output, "app/main.km");
+          command.Env = os.Environ();
+          return ok(command);
+        }));
+      }
+      operationError = runManagedCommands(steps, grace);
+    }
+  }
+
+  if (operationError != null) {
+    fmt.Fprintln(os.Stderr, "error:", operationError.Error());
+    return 1;
+  }
+  return 0;
+}
+
+function generatorCommand(name: bstring, description: bstring): Command {
+  const command = new Command(name, description);
+  command.setArgumentRange(1, 1);
+  command.option(Flag("force", "f", "Overwrite an existing file"));
+  return command;
+}
+
+function backgroundCommand(name: bstring, description: bstring): Command {
+  const command = new Command(name, description);
+  command.setArgumentRange(0, 0);
+  command.option(Flag("once", "", "Run one job or one sweep of due tasks"));
+  command.option(Text("shutdown-grace", "", "Time to wait after forwarding a shutdown signal", "10s"));
+  return command;
+}
+
+function checkWorkerControlEntrypoint(): error | null {
+  const path = "app/worker.km";
+  const [info, failure] = os.Stat(path);
+  if (failure != nil) { return fmt.Errorf("application entrypoint %s is unavailable: %w", path, failure); }
+  if (!info.Mode().IsRegular()) { return errors.New("worker control entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile(path);
+  if (readFailure != nil) { return readFailure; }
+  if (!regexp.MustCompile("(?m)^[ \\t]*export const workerControlVersion[ \\t]*=[ \\t]*1;[ \\t]*\\r?$").MatchString(bstring(source))) {
+    return errors.New("app/worker.km does not support job limits; update the entrypoint first");
+  }
+  return null;
+}
+
+const batchRunKeyPattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_.-]{0,127}$");
+
+function validBatchRunKey(key: bstring): boolean {
+  return batchRunKeyPattern.MatchString(key);
+}
+
+function runBatchStatuses(runKeys: bstring[]): error | null {
+  const seen = makeMap[bstring, boolean]();
+  for (const runKey of runKeys) {
+    if (!validBatchRunKey(runKey)) { return errors.New("invalid SQL batch run key"); }
+    if (seen[runKey]) { return errors.New("duplicate SQL batch run key"); }
+    seen[runKey] = true;
+  }
+  return runBatchControl("statuses", ["KRANBELK_BATCH_RUN_KEYS=" + strings.Join(runKeys, ",")]);
+}
+
+function runBatchControl(action: bstring, environment: bstring[]): error | null {
+  const path = "app/batch.km";
+  const [info, failure] = os.Stat(path);
+  if (failure != nil) { return fmt.Errorf("application entrypoint %s is unavailable; run kranbelk make batch: %w", path, failure); }
+  if (!info.Mode().IsRegular()) { return errors.New("batch administration entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile(path);
+  if (readFailure != nil) { return readFailure; }
+  const version = regexp.MustCompile("(?m)^[ \t]*export const batchControlVersion[ \t]*=[ \t]*([123]);[ \t]*\r?$").FindStringSubmatch(bstring(source));
+  if (len(version) == 0) {
+    return errors.New("app/batch.km does not support batch administration; update the entrypoint first");
+  }
+  if (action == "list" && version[1] == "1") { return errors.New("app/batch.km does not support batch listing; update the entrypoint first"); }
+  if (action == "statuses" && version[1] != "3") { return errors.New("app/batch.km does not support batch:statuses; update the entrypoint first"); }
+  return runBuiltEntrypoint(path, append(environment, "KRANBELK_BATCH_ACTION=" + action, "GIN_MODE=release"), 10 * time.Second);
+}
+
+function checkSchedulerListEntrypoint(): error | null {
+  const path = "app/scheduler.km";
+  const [info, failure] = os.Stat(path);
+  if (failure != nil) { return fmt.Errorf("application entrypoint %s is unavailable: %w", path, failure); }
+  if (!info.Mode().IsRegular()) { return errors.New("scheduler listing entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile(path);
+  if (readFailure != nil) { return readFailure; }
+  if (!regexp.MustCompile("(?m)^[ \\t]*export const schedulerControlVersion[ \\t]*=[ \\t]*1;[ \\t]*\\r?$").MatchString(bstring(source))) {
+    return errors.New("app/scheduler.km does not support schedule listing; update the entrypoint first");
+  }
+  return null;
+}
+
+function checkAccountNoticeEntrypoint(): error | null {
+  const path = "app/account_notices.km"; const [info, failure] = os.Stat(path);
+  if (failure != nil) { return errors.New("account notification entrypoint is unavailable; generate or configure app/account_notices.km"); }
+  if (!info.Mode().IsRegular()) { return errors.New("account notification entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile(path); if (readFailure != nil) { return readFailure; }
+  if (!regexp.MustCompile("(?m)^[ \t]*export const accountNoticeControlVersion[ \t]*=[ \t]*1;[ \t]*\r?$").MatchString(bstring(source))) { return errors.New("app/account_notices.km does not support the account notification control protocol; update the entrypoint first"); }
+  return null;
+}
+
+function checkOutboxWorkerEntrypoint(): error | null {
+  const [info, failure] = os.Stat("app/outbox.km"); if (failure != nil) { return failure; }
+  if (!info.Mode().IsRegular()) { return errors.New("outbox worker entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile("app/outbox.km"); if (readFailure != nil) { return readFailure; }
+  if (!regexp.MustCompile("(?m)^[ \t]*export const outboxWorkerVersion[ \t]*=[ \t]*1;[ \t]*\r?$").MatchString(bstring(source))) { return errors.New("app/outbox.km does not support worker limits; update the entrypoint first"); }
+  return null;
+}
+
+function checkOutboxHeartbeatEntrypoint(drain: boolean): error | null {
+  const path = "app/outbox.km";
+  const [info, failure] = os.Stat(path); if (failure != nil) { return failure; }
+  if (!info.Mode().IsRegular()) { return errors.New("outbox heartbeat entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile(path); if (readFailure != nil) { return readFailure; }
+  if (!regexp.MustCompile("(?m)^[ \t]*export const outboxHeartbeatVersion[ \t]*=[ \t]*1;[ \t]*\r?$").MatchString(bstring(source))) { return errors.New("app/outbox.km does not support automatic lease renewal; update the entrypoint first"); }
+  if (drain && !regexp.MustCompile("(?m)^[ \t]*export const outboxDrainVersion[ \t]*=[ \t]*1;[ \t]*\r?$").MatchString(bstring(source))) { return errors.New("app/outbox.km does not support draining; update the entrypoint first"); }
+  return null;
+}
+
+function checkOutboxControlEntrypoint(discard: boolean): error | null {
+  const path = "app/outbox.km";
+  const [info, failure] = os.Stat(path);
+  if (failure != nil) { return fmt.Errorf("application entrypoint %s is unavailable: %w", path, failure); }
+  if (!info.Mode().IsRegular()) { return errors.New("outbox administration entrypoint must be a regular file"); }
+  const [source, readFailure] = os.ReadFile(path);
+  if (readFailure != nil) { return readFailure; }
+  let versions: bstring = "(1|2)"; if (discard) { versions = "2"; }
+  if (!regexp.MustCompile("(?m)^[ \t]*export const outboxControlVersion[ \t]*=[ \t]*" + versions + ";[ \t]*\r?$").MatchString(bstring(source))) {
+    return errors.New("app/outbox.km does not support the outbox administration protocol; update the entrypoint first");
+  }
+  return null;
+}
+
+function runBuiltEntrypoint(entrypoint: bstring, environment: bstring[], grace: time.Duration): error | null {
+  const [info, statError] = os.Stat(entrypoint);
+  if (statError != nil) { return fmt.Errorf("application entrypoint %s is unavailable: %w", entrypoint, statError); }
+  if (!info.Mode().IsRegular()) { return fmt.Errorf("application entrypoint %s must be a regular file", entrypoint); }
+  const [directory, directoryError] = os.MkdirTemp("", "kranbelk-process-");
+  if (directoryError != nil) { return directoryError; }
+  defer os.RemoveAll(directory);
+  const executable = filepath.Join(directory, "application.exe");
+  const buildError = runKeika(["build", "-o", executable, entrypoint], []);
+  if (buildError != null) { return buildError; }
+  return runBackgroundProcess(executable, environment, grace);
+}
+
+// Run the compiled application directly so shutdown signals reach its context,
+// rather than leaving a keika-run grandchild behind when the CLI stops.
+function runBackgroundProcess(executable: bstring, environment: bstring[], grace: time.Duration): error | null {
+  const command = exec.Command(executable);
+  command.Env = append(os.Environ(), environment...);
+  return runManagedCommand(command, grace);
+}
+
+function runManagedCommand(command: *exec.Cmd, grace: time.Duration): error | null {
+  return runManagedCommands([new BuildStep((): Result<*exec.Cmd> => { return ok(command); })], grace);
+}
+
+class BuildStep {
+  public prepare: () => Result<*exec.Cmd>;
+  constructor(prepare: () => Result<*exec.Cmd>) { this.prepare = prepare; }
+}
+
+function runManagedCommands(steps: BuildStep[], grace: time.Duration): error | null {
+  const signals = goChannel[os.Signal](2);
+  signal.Notify(signals, os.Interrupt, syscall.SIGTERM);
+  defer signal.Stop(signals);
+  let interrupted = false;
+  const run = (command: *exec.Cmd): error | null => {
+    command.Stdin = os.Stdin;
+    command.Stdout = os.Stdout;
+    command.Stderr = os.Stderr;
+    const startError = command.Start();
+    if (startError != nil) { return startError; }
+    const finished = goChannel[error | null](1);
+    const wait = (): void => { finished <- command.Wait(); };
+    go wait();
+    let shutdownSignal: os.Signal | null = null;
+    select {
+      case const exitError = <-finished { return exitError; }
+      case const received = <-signals { shutdownSignal = received; }
+    }
+    if (shutdownSignal == null) {
+      command.Process.Kill(); const exitError = <-finished;
+      return joinProcessErrors(errors.New("background signal channel closed"), exitError);
+    }
+    interrupted = true;
+    const forwardError = command.Process.Signal(shutdownSignal);
+    if (errors.Is(forwardError, os.ErrProcessDone)) { return <-finished; }
+    if (forwardError != nil) {
+      command.Process.Kill();
+      const exitError = <-finished;
+      return joinProcessErrors(fmt.Errorf("forward shutdown signal: %w", forwardError), exitError);
+    }
+    const timer = time.NewTimer(grace);
+    defer timer.Stop();
+    select {
+      case const exitError = <-finished { return exitError; }
+      case <-signals {
+        command.Process.Kill();
+        const exitError = <-finished;
+        return joinProcessErrors(fmt.Errorf("background process forced to stop after a second signal"), exitError);
+      }
+      case <-timer.C {
+        command.Process.Kill();
+        const exitError = <-finished;
+        return joinProcessErrors(fmt.Errorf("background process exceeded shutdown grace %s", grace), exitError);
+      }
+    }
+  };
+  for (const step of steps) {
+    select { case <-signals { return null; } default {} }
+    const [command, prepareError] = step.prepare();
+    if (prepareError != nil) { return prepareError; }
+    select { case <-signals { return null; } default {} }
+    const failure = run(command);
+    if (failure != null || interrupted) { return failure; }
+  }
+  return null;
+}
+
+function migrationBinary(): bstring {
+  const configured = os.Getenv("KRANBELK_MIGRATE_BINARY");
+  if (configured != "") { return configured; }
+  return "migrate";
+}
+
+function validateMigrationReferences(belongsTo: bstring, references: bstring): error | null {
+  let parents: bstring[] = [];
+  if (strings.TrimSpace(belongsTo) != "") {
+    for (const item of strings.Split(belongsTo, ",")) { parents = append(parents, strings.TrimSpace(item)); }
+  }
+  let mapped: bstring[] = [];
+  if (strings.TrimSpace(references) != "") {
+    for (const item of strings.Split(references, ",")) {
+      const parts = strings.Split(strings.TrimSpace(item), ":");
+      if (len(parts) != 2) { return fmt.Errorf("--references entry %q requires Model:table", item); }
+      const parent = strings.TrimSpace(parts[0]);
+      let expected = false;
+      for (const name of parents) { if (name == parent) { expected = true; } }
+      if (!expected) { return fmt.Errorf("--references includes undeclared parent %q", parent); }
+      for (const name of mapped) { if (name == parent) { return fmt.Errorf("duplicate --references parent %q", parent); } }
+      mapped = append(mapped, parent);
+    }
+  }
+  for (const parent of parents) {
+    let present = false;
+    for (const name of mapped) { if (name == parent) { present = true; } }
+    if (!present) { return fmt.Errorf("--belongs-to %q requires a --references Model:table entry", parent); }
+  }
+  return null;
+}
+
+function createMigration(name: bstring, table: bstring, fields: bstring, belongsTo: bstring, backend: bstring, blueprint: boolean, alter: boolean): error | null {
+  if (!regexp.MustCompile("^[A-Za-z][A-Za-z0-9_-]{0,63}$").MatchString(name)) {
+    return fmt.Errorf("migration name must be 1–64 ASCII letters, digits, underscores, or hyphens and start with a letter");
+  }
+  if (table == "" && (fields != "" || belongsTo != "")) {
+    return fmt.Errorf("--fields and --belongs-to require --table");
+  }
+  if (blueprint && table == "") { return fmt.Errorf("--blueprint requires --table"); }
+  if (alter && !blueprint) { return fmt.Errorf("--alter requires --blueprint"); }
+  if (backend == "sqlite" && blueprint) { return fmt.Errorf("SQLite migrations currently require SQL pairs; --blueprint is not supported"); }
+  if (blueprint && (fields != "" || belongsTo != "")) { return fmt.Errorf("edit blueprint methods in the migration file instead of using --fields or --belongs-to"); }
+  let up: bstring = "";
+  let down: bstring = "";
+  let template: bstring = "";
+  if (blueprint) {
+    let generated: bstring = "";
+    let generateError: error | null = null;
+    if (alter) { [generated, generateError] = generateAlterMigrationBlueprintTemplate(table); }
+    else { [generated, generateError] = generateMigrationBlueprintTemplate(table); }
+    if (generateError != null) { return generateError; }
+    template = generated;
+  } else if (table != "") {
+    const [generated, generateError] = generateCreateTableMigration(backend, table, fields, belongsTo);
+    if (generateError != nil) { return generateError; }
+    up = generated.up;
+    down = generated.down;
+  }
+  const directory = filepath.Join("database", "migrations");
+  const mkdirError = os.MkdirAll(directory, 0o755);
+  if (mkdirError != nil) { return mkdirError; }
+  const pattern = filepath.Join(directory, "*_" + name + ".up.sql");
+  const [before, beforeError] = filepath.Glob(pattern);
+  if (beforeError != nil) { return beforeError; }
+  const createError = runCommand(migrationBinary(), ["create", "-ext", "sql", "-dir", directory, "-seq", name], []);
+  if (createError != null || table == "") { return createError; }
+  const [after, afterError] = filepath.Glob(pattern);
+  if (afterError != nil) { return afterError; }
+  let upPath: bstring = "";
+  for (const candidate of after) {
+    let existing = false;
+    for (const previous of before) { if (candidate == previous) { existing = true; } }
+    if (!existing) {
+      if (upPath != "") { return fmt.Errorf("migration tool created multiple files for %s", name); }
+      upPath = candidate;
+    }
+  }
+  if (upPath == "") { return fmt.Errorf("migration tool did not create an up file for %s", name); }
+  const downPath = upPath[:len(upPath) - len(".up.sql")] + ".down.sql";
+  if (blueprint) {
+    const sourcePath = upPath[:len(upPath) - len(".up.sql")] + ".km";
+    const sourceError = os.WriteFile(sourcePath, bytes.NewBufferString(template).Bytes(), 0o644);
+    if (sourceError != nil) { return sourceError; }
+    return compileBlueprintMigration(sourcePath, backend, false);
+  }
+  const upError = os.WriteFile(upPath, bytes.NewBufferString(up).Bytes(), 0o644);
+  if (upError != nil) { return upError; }
+  return os.WriteFile(downPath, bytes.NewBufferString(down).Bytes(), 0o644);
+}
+
+function runMigration(command: bstring, precompiled: boolean): error | null {
+  const directory = filepath.Join("database", "migrations");
+  const [info, statError] = os.Stat(directory);
+  if (statError != nil) { return fmt.Errorf("migration directory %s is unavailable: %w", directory, statError); }
+  if (!info.IsDir()) { return fmt.Errorf("migration path %s is not a directory", directory); }
+  const databaseURL = os.Getenv("KRANBELK_MIGRATION_DATABASE_URL");
+  if (databaseURL == "") { return fmt.Errorf("KRANBELK_MIGRATION_DATABASE_URL must be set"); }
+  if (command != "migrate:status") {
+    if (precompiled) {
+      const verifyError = verifyMigrationPairs(directory);
+      if (verifyError != null) { return verifyError; }
+    } else {
+      let backend: bstring = "";
+      if (strings.HasPrefix(databaseURL, "postgres:")) { backend = "postgres"; }
+      if (strings.HasPrefix(databaseURL, "mysql:")) { backend = "mysql"; }
+      const compileError = compileBlueprintMigrations(directory, backend, false);
+      if (compileError != null) { return compileError; }
+    }
+  }
+  let action: bstring = "up";
+  let arguments: bstring[] = ["-path", directory, "-database", databaseURL];
+  if (command == "migrate:rollback") { action = "down"; }
+  if (command == "migrate:status") { action = "version"; }
+  arguments = append(arguments, action);
+  if (command == "migrate:rollback") { arguments = append(arguments, "1"); }
+  return runCommand(migrationBinary(), arguments, []);
+}
+
+function compileBlueprintMigrations(directory: bstring, backend: bstring, verify: boolean): error | null {
+  const [sources, globError] = filepath.Glob(filepath.Join(directory, "*.km"));
+  if (globError != nil) { return globError; }
+  if (verify) {
+    const pairError = verifyMigrationPairs(directory);
+    if (pairError != null) { return pairError; }
+  }
+  if (len(sources) > 0 && backend != "postgres" && backend != "mysql" && backend != "mariadb") {
+    return fmt.Errorf("migration blueprint requires a postgres, mysql, or mariadb backend");
+  }
+  for (const source of sources) {
+    const compileError = compileBlueprintMigration(source, backend, verify);
+    if (compileError != null) { return compileError; }
+  }
+  return null;
+}
+
+function verifyMigrationPairs(directory: bstring): error | null {
+  const [upFiles, upError] = filepath.Glob(filepath.Join(directory, "*.up.sql"));
+  if (upError != nil) { return upError; }
+  const [downFiles, downError] = filepath.Glob(filepath.Join(directory, "*.down.sql"));
+  if (downError != nil) { return downError; }
+  if (len(upFiles) == 0 && len(downFiles) == 0) { return fmt.Errorf("migration directory %s has no SQL pairs", directory); }
+  for (const path of upFiles) {
+    const counterpart = strings.TrimSuffix(path, ".up.sql") + ".down.sql";
+    const [contents, readError] = os.ReadFile(path);
+    if (readError != nil) { return readError; }
+    if (strings.TrimSpace(bstring(contents)) == "") { return fmt.Errorf("migration SQL %s is empty", path); }
+    const [downContents, downReadError] = os.ReadFile(counterpart);
+    if (downReadError != nil) { return fmt.Errorf("migration SQL %s is missing: %w", counterpart, downReadError); }
+    if (strings.TrimSpace(bstring(downContents)) == "") { return fmt.Errorf("migration SQL %s is empty", counterpart); }
+  }
+  for (const path of downFiles) {
+    const counterpart = strings.TrimSuffix(path, ".down.sql") + ".up.sql";
+    const [_, statError] = os.Stat(counterpart);
+    if (statError != nil) { return fmt.Errorf("migration SQL %s is missing: %w", counterpart, statError); }
+  }
+  return null;
+}
+
+function compileBlueprintMigration(source: bstring, backend: bstring, verify: boolean): error | null {
+  const [specFile, createError] = os.CreateTemp("", "kranbelk-migration-*.json");
+  if (createError != nil) { return createError; }
+  const specPath = specFile.Name();
+  defer os.Remove(specPath);
+  const closeError = specFile.Close();
+  if (closeError != nil) { return closeError; }
+  const runError = runKeika(["run", source], ["KRANBELK_MIGRATION_SPEC=" + specPath]);
+  if (runError != null) { return fmt.Errorf("compile migration %s: %w", source, runError); }
+  const [contents, readError] = os.ReadFile(specPath);
+  if (readError != nil) { return readError; }
+  let spec = makeMap[bstring, bstring]();
+  const unmarshalError = json.Unmarshal(contents, &spec);
+  if (unmarshalError != nil) { return fmt.Errorf("invalid migration blueprint %s: %w", source, unmarshalError); }
+  let generatedSQL = GeneratedMigration { up: "", down: "" };
+  let generateError: error | null = null;
+  if (spec["table"] != "") { [generatedSQL, generateError] = generateCreateTableBlueprintMigration(backend, spec["table"], spec["fields"], spec["references"], spec["includeID"] != "false", spec["includeTimestamps"] != "false", spec["primaryColumns"], spec["indexes"]); }
+  else { [generatedSQL, generateError] = generateAlterTableMigration(backend, spec["upSteps"], spec["downSteps"]); }
+  if (generateError != null) { return fmt.Errorf("invalid migration blueprint %s: %w", source, generateError); }
+  const base = source[:len(source) - len(".km")];
+  const upPath = base + ".up.sql";
+  const downPath = base + ".down.sql";
+  const [_, upError] = os.Stat(upPath);
+  if (upError != nil) { return upError; }
+  const [_, downError] = os.Stat(downPath);
+  if (downError != nil) { return downError; }
+  if (verify) {
+    const [upContents, upReadError] = os.ReadFile(upPath);
+    if (upReadError != nil) { return upReadError; }
+    const [downContents, downReadError] = os.ReadFile(downPath);
+    if (downReadError != nil) { return downReadError; }
+    if (bstring(upContents) != generatedSQL.up || bstring(downContents) != generatedSQL.down) {
+      return fmt.Errorf("migration SQL for %s differs from its blueprint; run migrate:compile and review the changes", source);
+    }
+    return null;
+  }
+  const writeUpError = os.WriteFile(upPath, bytes.NewBufferString(generatedSQL.up).Bytes(), 0o644);
+  if (writeUpError != nil) { return writeUpError; }
+  return os.WriteFile(downPath, bytes.NewBufferString(generatedSQL.down).Bytes(), 0o644);
+}
+
+function runKeika(args: bstring[], environment: bstring[]): error | null {
+  const configured = os.Getenv("KEIKA");
+  if (configured != "") { return runCommand(configured, args, environment); }
+  return runCommand("keika", args, environment);
+}
+
+function runCommand(name: bstring, args: bstring[], environment: bstring[]): error | null {
+  const command = exec.Command(name, args...);
+  command.Stdin = os.Stdin;
+  command.Stdout = os.Stdout;
+  command.Stderr = os.Stderr;
+  command.Env = append(os.Environ(), environment...);
+  return command.Run();
+}
+
+function printHelp(command: bstring, root: Command, newCommand: Command, makeCommand: Command, makeController: Command, makeModel: Command, makeEntity: Command, makeSeeder: Command, makeJob: Command, makeTask: Command, makeRequest: Command, makeMigration: Command, makeService: Command, makeMiddleware: Command, migrateCommand: Command, rollbackCommand: Command, statusCommand: Command, compileCommand: Command, seedCommand: Command, workerCommand: Command, schedulerCommand: Command, scheduleListCommand: Command, outboxCommand: Command, outboxSchemaCommand: Command, outboxFailedCommand: Command, outboxRetryCommand: Command, serveCommand: Command, routesCommand: Command, testCommand: Command, buildCommand: Command): void {
+  if (command == "new") { fmt.Print(newCommand.help()); return; }
+  if (command == "make") { fmt.Print(makeCommand.help()); return; }
+  if (command == "controller") { fmt.Print(makeController.help()); return; }
+  if (command == "model") { fmt.Print(makeModel.help()); return; }
+  if (command == "entity") { fmt.Print(makeEntity.help()); return; }
+  if (command == "seeder") { fmt.Print(makeSeeder.help()); return; }
+  if (command == "job") { fmt.Print(makeJob.help()); return; }
+  if (command == "task") { fmt.Print(makeTask.help()); return; }
+  if (command == "request") { fmt.Print(makeRequest.help()); return; }
+  if (command == "migration") { fmt.Print(makeMigration.help()); return; }
+  if (command == "service") { fmt.Print(makeService.help()); return; }
+  if (command == "middleware") { fmt.Print(makeMiddleware.help()); return; }
+  if (command == "migrate") { fmt.Print(migrateCommand.help()); return; }
+  if (command == "migrate:rollback") { fmt.Print(rollbackCommand.help()); return; }
+  if (command == "migrate:status") { fmt.Print(statusCommand.help()); return; }
+  if (command == "migrate:compile") { fmt.Print(compileCommand.help()); return; }
+  if (command == "db:seed") { fmt.Print(seedCommand.help()); return; }
+  if (command == "queue:work") { fmt.Print(workerCommand.help()); return; }
+  if (command == "schedule:work") { fmt.Print(schedulerCommand.help()); return; }
+  if (command == "schedule:list") { fmt.Print(scheduleListCommand.help()); return; }
+  if (command == "outbox:work") { fmt.Print(outboxCommand.help()); return; }
+  if (command == "outbox:schema") { fmt.Print(outboxSchemaCommand.help()); return; }
+  if (command == "outbox:failed") { fmt.Print(outboxFailedCommand.help()); return; }
+  if (command == "outbox:retry") { fmt.Print(outboxRetryCommand.help()); return; }
+  if (command == "serve") { fmt.Print(serveCommand.help()); return; }
+  if (command == "routes") { fmt.Print(routesCommand.help()); return; }
+  if (command == "test") { fmt.Print(testCommand.help()); return; }
+  if (command == "build") { fmt.Print(buildCommand.help()); return; }
+  fmt.Print(root.help());
+}

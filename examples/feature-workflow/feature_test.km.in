@@ -1,0 +1,229 @@
+import { applySubmissionRetention } from "./submission_schema";
+import { createAuthenticationCallback, Context, Job, JobRetryOptions, MailMessage, SQLDatabase, SQLTestDatabase, Kernel, SQLTestMigration, TestResponse, createApplication, createKernel, createSQLiteTestDatabase, createTestAuthenticator, createFakeClock, createFakeEventDispatcher, createFakeJobQueue, createFakeMailTransport, createJobWorkerWithRetry, createMemoryFailedJobStore, createNotificationDispatcher, createTaskScheduler, enqueueJob, mailNotificationChannel, Notification, notificationDeliveryJob, registerNotificationJobHandler } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import { WorkflowUser, ReportCreated, workflowUserKey, reportCreatedKey, configureWorkflow } from "../app/workflow";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go json from "encoding/json";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+import go sqlite from "modernc.org/sqlite";
+
+struct Receipt { public ID: uint64; public Delivery: bstring; }
+function receipt(response: TestResponse, status: int, delivery: bstring): Result<Receipt> {
+  if (response.status() != status || strings.Contains(response.body(), "private-")) { return fail(errors.New("unexpected submission response")); }
+  let result = Receipt { ID: 0, Delivery: "" };
+  const err = json.NewDecoder(strings.NewReader(response.body())).Decode(&result);
+  if (err != nil) { return fail(err); }
+  if (result.ID == 0 || result.Delivery != delivery) { return fail(errors.New("submission lost ID or delivery state")); }
+  return ok(result);
+}
+
+function counts(database: SQLDatabase, expected: int): Result<void> {
+  const pool = database.native()?;
+  let reports = 0; let audits = 0;
+  const reportError = pool.QueryRow("SELECT COUNT(*) FROM workflow_reports").Scan(&reports);
+  const auditError = pool.QueryRow("SELECT COUNT(*) FROM workflow_report_audits").Scan(&audits);
+  if (reportError != nil || auditError != nil) { return fail(errors.Join(reportError, auditError)); }
+  if (reports != expected || audits != expected) { return fail(errors.New("transaction did not preserve report/audit atomicity")); }
+  return ok();
+}
+
+function submissionCounts(database: SQLDatabase, expected: int): Result<void> {
+  const pool = database.native()?;
+  let receipts = 0; let completed = 0;
+  const failure = pool.QueryRow("SELECT COUNT(*), COUNT(report_id) FROM workflow_report_submissions").Scan(&receipts, &completed);
+  if (failure != nil) { return fail(failure); }
+  if (receipts != expected || completed != expected) { return fail(errors.New("API receipt was not atomic with its Entity")); }
+  return ok();
+}
+
+function owner(database: SQLDatabase, id: uint64, subject: bstring, email: bstring, title: bstring): Result<void> {
+  let actualSubject = b""; let actualEmail = b""; let actualTitle = b"";
+  const pool = database.native()?;
+  const err = pool.QueryRow("SELECT owner_id, recipient, title FROM workflow_reports WHERE id = ?", id).Scan(&actualSubject, &actualEmail, &actualTitle);
+  if (err != nil) { return fail(err); }
+  if (actualSubject != subject || actualEmail != email || actualTitle != title) { return fail(errors.New("request identity or checked input was lost")); }
+  return ok();
+}
+
+function restoreDSN(value: bstring, exists: boolean): void {
+  if (exists) { const _ = os.Setenv("KRANBELK_DB_DSN", value); }
+  else { const _ = os.Unsetenv("KRANBELK_DB_DSN"); }
+}
+
+function closeFixture(fixture: SQLTestDatabase): void { const [_] = fixture.close(); }
+function closeKernel(kernel: Kernel): void { const [_] = kernel.shutdown(contextpkg.Background()); }
+
+function run(): Result<void> {
+  const background = contextpkg.Background();
+  const [oldDSN, hadDSN] = os.LookupEnv("KRANBELK_DB_DSN");
+  defer restoreDSN(oldDSN, hadDSN);
+  let driver = sqlite.Driver {};
+  sql.Register("workflow.fixture", &driver);
+  const fixture = createSQLiteTestDatabase(background, "workflow.fixture", [SQLTestMigration {
+    name: "reports",
+    up: (context: contextpkg.Context, transaction: *sql.Tx): Result<void> => {
+      const [_, reportError] = transaction.ExecContext(context, "CREATE TABLE workflow_reports (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, recipient TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)");
+      if (reportError != nil) { return fail(reportError); }
+      const [_, auditError] = transaction.ExecContext(context, "CREATE TABLE workflow_report_audits (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL REFERENCES workflow_reports(id), title TEXT NOT NULL UNIQUE, created_at DATETIME, updated_at DATETIME)");
+      if (auditError != nil) { return fail(auditError); }
+      const schema = os.ReadFile("resources/sql/report_submissions.sql")?;
+      const [_, submissionError] = transaction.ExecContext(context, bstring(schema));
+      if (submissionError != nil) { return fail(submissionError); }
+      return applySubmissionRetention((statement: bstring): Result<void> => {
+        const applied = transaction.ExecContext(context, statement)?;
+        return ok();
+      });
+    },
+  }])?;
+  defer closeFixture(fixture);
+  const database = fixture.database()?;
+  const setError = os.Setenv("KRANBELK_DB_DSN", fixture.source() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)");
+  if (setError != nil) { return fail(setError); }
+  const jobs = createFakeJobQueue(16)?; defer jobs.close();
+  const mail = createFakeMailTransport(); defer mail.close();
+  const events = createFakeEventDispatcher(); defer events.close();
+  events.watch<ReportCreated>(reportCreatedKey)?;
+  const clock = createFakeClock(time.Unix(1700000000, 0).UTC());
+  // A separate SQL pool can see the row only after the transaction has committed.
+  events.dispatcher().on<ReportCreated>(reportCreatedKey, (context: contextpkg.Context, event: ReportCreated): Result<void> => {
+    let found: uint64 = 0;
+    const pool = database.native()?;
+    const err = pool.QueryRowContext(context, "SELECT id FROM workflow_reports WHERE id = ?", event.reportID).Scan(&found);
+    if (err != nil) { return fail(err); }
+    if (found != event.reportID || !event.at.Equal(clock.now())) { return fail(errors.New("event preceded commit or lost the configured clock")); }
+    return ok();
+  })?;
+  const app = createApplication();
+  const kernel = createKernel(app);
+  defer closeKernel(kernel);
+  configureProviders(kernel)?;
+  const testVerify = createTestAuthenticator<WorkflowUser>(workflowUserKey)?;
+  const verify = createAuthenticationCallback<WorkflowUser>(testVerify);
+  configureWorkflow(kernel, verify, jobs.adapter(), events.dispatcher(), clock.now)?;
+  const started = kernel.start(background, time.Second)?;
+  const health = app.testClient().get("/health")?;
+  if (health.status() != 200) { return fail(errors.New("generated application lost health route")); }
+
+  const guest = app.testClient().postJSON("/api/reports", "{\"title\":\"private-guest\"}")?;
+  const reader = app.testClient().actingAs<WorkflowUser>(workflowUserKey, new WorkflowUser("reader", "private-reader@example.test", false))?;
+  const forbidden = reader.postJSON("/api/reports", "{\"title\":\"private-reader\"}")?;
+  if (guest.status() != 401 || forbidden.status() != 403) { return fail(errors.New("authentication or authorization was bypassed")); }
+  const alice = app.testClient().actingAs<WorkflowUser>(workflowUserKey, new WorkflowUser("alice", "private-alice@example.test", true))?;
+  const bob = app.testClient().actingAs<WorkflowUser>(workflowUserKey, new WorkflowUser("bob", "private-bob@example.test", true))?;
+  for (const body of ["{", "{\"title\":\"x\",\"recipient\":\"attacker@example.test\"}", "{\"title\":\"x\",\"owner_id\":\"bob\"}", "{\"title\":\"x\"} {}"] ) {
+    const response = alice.postJSON("/api/reports", body)?;
+    if (response.status() != 400) { return fail(errors.New("strict JSON accepted malformed or untrusted fields")); }
+  }
+  const invalidTitles: bstring[] = ["   ", strings.Repeat("a", 81), strings.Repeat("𠮷", 65)];
+  for (const title of invalidTitles) {
+    const response = alice.postJSON("/api/reports", "{\"title\":\"" + title + "\"}")?;
+    if (response.status() != 422) { return fail(errors.New("typed input bypassed validation")); }
+  }
+  const tooLarge = alice.postJSON("/api/reports", "{\"title\":\"" + strings.Repeat("a", 4096) + "\"}")?;
+  if (tooLarge.status() != 413) { return fail(errors.New("body limit was bypassed")); }
+  counts(database, 0)?;
+  jobs.assertNothingEnqueued()?;
+  const before = events.received<ReportCreated>(reportCreatedKey)?;
+  if (len(before) != 0) { return fail(errors.New("rejected request dispatched an event")); }
+
+  const created = alice.postJSON("/api/reports", "{\"title\":\"  private-title-A  \"}")?;
+  const first = receipt(created, 201, "queued")?;
+  owner(database, first.ID, "alice", "private-alice@example.test", "private-title-A")?;
+  counts(database, 1)?;
+  // The second insert fails after the report and hook have already been staged.
+  const duplicate = alice.postJSON("/api/reports", "{\"title\":\"private-title-A\"}")?;
+  if (duplicate.status() != 500 || strings.Contains(duplicate.body(), "private-")) { return fail(errors.New("failed SQL escaped the generic error response")); }
+  counts(database, 1)?;
+  const afterRollback = events.received<ReportCreated>(reportCreatedKey)?;
+  if (len(afterRollback) != 1 || len(jobs.enqueued()) != 1) { return fail(errors.New("rollback retained an event or job")); }
+  let keyed = makeMap[bstring, bstring](); keyed["Content-Type"] = "application/json";
+  const invalidKeys: bstring[] = ["", "short", strings.Repeat("x", 65), "private-shared-operation,another"];
+  for (const key of invalidKeys) {
+    keyed["Idempotency-Key"] = key;
+    const invalidKey = alice.request("POST", "/api/reports", "{\"title\":\"private-unused\"}", keyed)?;
+    if (invalidKey.status() != 400) { return fail(errors.New("invalid API key fell back to legacy creation")); }
+  }
+  keyed["Idempotency-Key"] = "private-shared-operation";
+  const keyedRollback = alice.request("POST", "/api/reports", "{\"title\":\"private-title-A\"}", keyed)?;
+  const absentClaim = alice.get("/api/report-submissions/private-shared-operation")?;
+  if (keyedRollback.status() != 500 || absentClaim.status() != 404) { return fail(errors.New("failed API transaction retained its claim")); }
+  submissionCounts(database, 0)?;
+  const secondResponse = bob.request("POST", "/api/reports", "{\"title\":\"private-title-B\"}", keyed)?;
+  const second = receipt(secondResponse, 201, "queued")?;
+  owner(database, second.ID, "bob", "private-bob@example.test", "private-title-B")?;
+  counts(database, 2)?;
+  submissionCounts(database, 1)?;
+  const replayB = bob.request("POST", "/api/reports", "{\"title\":\"  private-title-B  \"}", keyed)?;
+  const replayedB = receipt(replayB, 200, "unknown")?;
+  const lookupB = bob.get("/api/report-submissions/private-shared-operation")?;
+  const foundB = receipt(lookupB, 200, "unknown")?;
+  const otherKey = alice.get("/api/report-submissions/private-shared-operation")?;
+  const conflict = bob.request("POST", "/api/reports", "{\"title\":\"private-changed\"}", keyed)?;
+  const forbiddenLookup = reader.get("/api/report-submissions/private-shared-operation")?;
+  const guestLookup = app.testClient().get("/api/report-submissions/private-shared-operation")?;
+  if (replayedB.ID != second.ID || foundB.ID != second.ID || otherKey.status() != 404 || conflict.status() != 409 || strings.Contains(conflict.body(), "private-") || forbiddenLookup.status() != 403 || guestLookup.status() != 401 || replayB.header("Cache-Control") != "no-store") {
+    return fail(errors.New("API submission replay, conflict or authorization failed"));
+  }
+  mail.assertNothingSent()?;
+
+  jobs.failNext(errors.New("private-queue-failure"))?;
+  const pendingResponse = alice.request("POST", "/api/reports", "{\"title\":\"private-title-C\"}", keyed)?;
+  const pending = receipt(pendingResponse, 202, "pending")?;
+  owner(database, pending.ID, "alice", "private-alice@example.test", "private-title-C")?;
+  counts(database, 3)?;
+  const replayPending = alice.request("POST", "/api/reports", "{\"title\":\"private-title-C\"}", keyed)?;
+  const replayedPending = receipt(replayPending, 200, "unknown")?;
+  const lookupA = alice.get("/api/report-submissions/private-shared-operation")?;
+  const foundA = receipt(lookupA, 200, "unknown")?;
+  if (foundA.ID != pending.ID || replayedPending.ID != pending.ID || pending.ID == second.ID) { return fail(errors.New("API key scope mixed owners or lost committed delivery failure")); }
+  submissionCounts(database, 2)?;
+  const committed = events.received<ReportCreated>(reportCreatedKey)?;
+  if (len(committed) != 3 || committed[0].reportID != first.ID || committed[0].owner != "alice" || committed[1].owner != "bob" || len(jobs.enqueued()) != 2) { return fail(errors.New("committed delivery failure lost state or request isolation")); }
+
+  const notifications = createNotificationDispatcher(); defer notifications.close();
+  const channel = mailNotificationChannel(mail.adapter(), "reports@example.test")?;
+  notifications.register("mail", channel)?;
+  const failures = createMemoryFailedJobStore(4)?; defer failures.close();
+  const worker = createJobWorkerWithRetry(jobs.adapter(), JobRetryOptions { maxAttempts: 2, initialDelay: time.Millisecond, maxDelay: time.Millisecond }, failures.sink())?;
+  registerNotificationJobHandler(worker, notifications)?;
+  mail.failNext(errors.New("private-mail-temporary"))?;
+  worker.runOne(background)?;
+  worker.runOne(background)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.subject == "Report private-title-A" && message.to[0] == "private-alice@example.test"; }, 1)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.subject == "Report private-title-B" && message.to[0] == "private-bob@example.test"; }, 1)?;
+  mail.assertSent((message: MailMessage): boolean => { return true; }, 2)?;
+  if (len(failures.all()) != 0) { return fail(errors.New("recovered mail failure remained failed")); }
+
+  const scheduler = createTaskScheduler(); defer scheduler.close();
+  scheduler.useClock(clock.now)?;
+  scheduler.every("reports.hourly", time.Hour, (context: contextpkg.Context): Result<void> => {
+    const reminder = new Notification("private-alice@example.test", "Hourly report", "Your report is ready.");
+    const job = notificationDeliveryJob(["mail"], reminder)?;
+    return enqueueJob(jobs.adapter(), context, job);
+  })?;
+  const notDue = scheduler.runDue(background)?;
+  if (notDue != 0) { return fail(errors.New("scheduled task ran early")); }
+  clock.advance(time.Hour)?;
+  const due = scheduler.runDue(background)?;
+  if (due != 1) { return fail(errors.New("scheduled task did not become due")); }
+  mail.assertSent((message: MailMessage): boolean => { return true; }, 2)?;
+  worker.runOne(background)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.subject == "Hourly report" && message.to[0] == "private-alice@example.test"; }, 1)?;
+  const loggedOut = alice.asGuest().postJSON("/api/reports", "{\"title\":\"private-logout\"}")?;
+  if (loggedOut.status() != 401 || len(jobs.enqueued()) != 3) { return fail(errors.New("logged-out request retained principal or queued work")); }
+  counts(database, 3)?;
+  kernel.shutdown(background)?;
+  fixture.close()?;
+  fmt.Println("kranbelk generated api feature workflow ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

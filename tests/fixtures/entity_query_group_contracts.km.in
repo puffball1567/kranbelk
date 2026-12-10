@@ -1,0 +1,62 @@
+
+import { NullableRecordConditions } from "../app/repositories/nullable_record_repository";
+
+function verifyQueryGroups(records: NullableRecordRepository, database: Database, firstID: uint64, secondID: uint64): Result<void> {
+  const base = records.query().whereIn("id", [firstID, secondID]);
+  const normal = records.query().where("id", firstID).orWhere("id", secondID).where("quantity", 2).count()?;
+  const grouped = base.whereGroup((q) => q.where("id", firstID).orWhere("id", secondID)).where("quantity", 2);
+  const groupedRows = grouped.get()?;
+  if (normal != 2 || len(groupedRows) != 1 || groupedRows[0].id != secondID) { return fail(errors.New("OR precedence or group parentheses changed")); }
+  const guarded = records.query().where("id", firstID).orWhere("id", secondID).findByID(secondID)?;
+  if (guarded.id != secondID) { return fail(errors.New("root OR bypassed findByID guard")); }
+  const guardedCount = base.where("enabled", false).whereGroup((q) => q.whereCompare("quantity", ">=", 0).orWhere("title", "query' OR 1=1; --")).count()?;
+  const alternatives = base.whereGroup((q) => q.where("quantity", 0).orWhereGroup((nested) => nested.where("quantity", 2).where("enabled", true))).count()?;
+  const lists = base.whereGroup((q) => q.where("quantity", 0).orWhereIn("id", [secondID])).count()?;
+  const comparison = base.whereGroup((q) => q.where("quantity", 0).orWhereCompare("quantity", ">=", 2)).count()?;
+  const nullableCount = base.whereGroup((q) => q.whereNotNull("occurredAt").orWhereNull("occurredAt")).count()?;
+  const present = base.whereGroup((q) => q.whereNull("occurredAt").orWhereNotNull("occurredAt")).count()?;
+  if (guardedCount != 1 || alternatives != 2 || lists != 2 || comparison != 2 || nullableCount != 2 || present != 2) { return fail(errors.New("grouped OR variants lost predicates")); }
+  let calls = 0;
+  const once = base.whereGroup((q) => { calls++; return q.where("quantity", 0).orWhere("quantity", 2); });
+  const onceCount = once.count()?; const onceRows = once.page(1, 0)?;
+  const unchanged = base.count()?;
+  if (calls != 1 || onceCount != 2 || len(onceRows) != 1 || unchanged != 2) { return fail(errors.New("group callback was repeated or mutated parent")); }
+  const [_, nullCallback] = base.whereGroup(null).count();
+  const [_, nullResult] = base.orWhereGroup((q) => null).count();
+  const [_, empty] = base.whereGroup((q) => q).get();
+  const [_, invalidField] = base.whereGroup((q) => q.where("quantity", 0).orWhere("bad;DROP TABLE users", 1)).count();
+  const [_, invalidType] = base.whereGroup((q) => q.where("quantity", 0).orWhere("quantity", "2")).count();
+  if (nullCallback == nil || nullResult == nil || empty == nil || invalidField == nil || invalidType == nil) { return fail(errors.New("invalid group was ignored or executed")); }
+  let deep = new NullableRecordConditions().where("quantity", 0);
+  for (let index = 0; index < 7; index++) { const previous = deep; deep = new NullableRecordConditions().whereGroup((q) => previous); }
+  const boundary = base.whereGroup((q) => deep).count()?;
+  const beyond = new NullableRecordConditions().whereGroup((q) => deep);
+  const [_, tooDeep] = base.whereGroup((q) => beyond).count();
+  let wide = new NullableRecordConditions();
+  for (let index = 0; index < 63; index++) { wide = wide.where("quantity", 0); }
+  const widthBoundary = records.query().whereGroup((q) => wide).count()?;
+  const extra = wide.where("quantity", 0); const [_, tooWide] = records.query().whereGroup((q) => extra).count();
+  let ids: uint64[] = []; for (let index = 0; index < 100; index++) { ids = append(ids, firstID); }
+  const many = new NullableRecordConditions().whereIn("id", ids); let combined = base;
+  for (let index = 0; index < 5; index++) { combined = combined.whereGroup((q) => many); }
+  const count = combined.count()?; const [_, tooMany] = combined.orWhereGroup((q) => many).count();
+  if (boundary != 1 || tooDeep == nil || widthBoundary != 1 || tooWide == nil || count != 1 || tooMany == nil) { return fail(errors.New("group depth/node/parameter limits were bypassed")); }
+  const scoped = database.session(nil, database.context())?;
+  const restrictedORM = scoped.Where("id = ?", firstID).Or("id = ?", secondID);
+  const restricted = new NullableRecordRepository(restrictedORM); restricted.useDatabase(database)?;
+  const unrestrictedCount = restricted.query().count()?;
+  if (unrestrictedCount != 2) { return fail(errors.New("unfiltered read changed existing ORM conditions")); }
+  const restrictedRow = restricted.query().where("enabled", true).findByID(secondID)?;
+  const [_, blocked] = restricted.query().where("enabled", false).findByID(secondID);
+  if (restrictedRow.id != secondID || blocked == nil) { return fail(errors.New("existing ORM OR bypassed the read or ID restriction")); }
+  const rollback = errors.New("grouped query rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const inside = once.findByID(firstID)?; inside.quantity = nullable<int>(9); const saved = records.save(inside)?;
+    const current = base.whereGroup((q) => q.where("quantity", 9).orWhere("quantity", 2)).count()?;
+    if (current != 2) { return fail(errors.New("grouped query escaped current transaction")); }
+    return fail(rollback);
+  });
+  const after = once.whereGroup((q) => q.where("quantity", 0)).count()?;
+  if (!errors.Is(failure, rollback) || after != 1) { return fail(errors.New("grouped query rollback or live scope resolution failed")); }
+  return ok();
+}

@@ -1,0 +1,119 @@
+import { PasswordResetBroker, PasswordResetTicket, PasswordCredential, PasswordResetChallenge, PasswordResetStore, createMemoryPasswordBlocklist, createPasswordPolicy, defaultPasswordPolicyOptions, createPBKDF2PasswordHasher, createPasswordResetBrokerWithClock, defaultPasswordResetOptions, passwordHashVersion, passwordResetRejected } from "../../kranbelk";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+import { PasswordResetRecipient, PasswordResetMailOptions, createMemoryPasswordResetRecipients, createPasswordResetMailer, createFakeMailTransport } from "../../kranbelk";
+import { RecoveryAddressChallenge, RecoveryAddressStore, RecoveryAddressMailOptions, createRecoveryAddressBrokerWithClock, defaultRecoveryAddressOptions, createRecoveryAddressMailer } from "../../kranbelk";
+import go contextpkg from "context";
+import go regexp from "regexp";
+
+function checkedResetTicket(broker: PasswordResetBroker, subject: bstring): Result<PasswordResetTicket> {
+  const ticket = broker.issue(subject)?;
+  if (ticket == null) { return fail(errors.New("expected a reset ticket for the existing test account")); }
+  return ok(ticket);
+}
+
+// In-process demonstration; persistent adapters must use an atomic DB write.
+function run(): Result<void> {
+  const passwords = createPBKDF2PasswordHasher()?;
+  const blocked = createMemoryPasswordBlocklist([])?;
+  const policy = createPasswordPolicy(defaultPasswordPolicyOptions(), blocked)?;
+  const oldHash = passwords.hash("old-password-very-long")?;
+  let credential = new PasswordCredential("alice", oldHash, passwordHashVersion(oldHash));
+  let challenge: PasswordResetChallenge | null = null;
+  let now = time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC);
+  const store = PasswordResetStore {
+    load: (subject: bstring): Result<PasswordCredential | null> => {
+      if (subject != credential.subject()) { return ok(null); }
+      return ok(credential);
+    },
+    save: (expected: PasswordCredential, digest: bstring, expires: time.Time): Result<boolean> => {
+      if (expected.version() != credential.version() || expected.passwordHash() != credential.passwordHash() || !expires.After(now)) { return ok(false); }
+      challenge = new PasswordResetChallenge(expected.subject(), expected.version(), digest, expires);
+      return ok(true);
+    },
+    find: (subject: bstring): Result<PasswordResetChallenge | null> => {
+      if (subject != credential.subject()) { return ok(null); }
+      return ok(challenge);
+    },
+    replace: (expected: PasswordResetChallenge, replacement: bstring): Result<boolean> => {
+      const saved = challenge;
+      if (saved == null || expected.subject() != credential.subject() || expected.version() != credential.version()
+          || expected.digest() != saved.digest() || !expected.expires().Equal(saved.expires()) || !saved.expires().After(now)) { return ok(false); }
+      credential = new PasswordCredential(expected.subject(), replacement, passwordHashVersion(replacement));
+      challenge = null;
+      return ok(true);
+    },
+  };
+  const broker = createPasswordResetBrokerWithClock(passwords, store, policy.validate, defaultPasswordResetOptions(), (): time.Time => { return now; })?;
+  const missing = broker.issue("missing")?;
+  if (missing != null) { return fail(errors.New("missing account issued a reset ticket")); }
+  const first = checkedResetTicket(broker, "alice")?;
+  const second = checkedResetTicket(broker, "alice")?;
+  if (len(second.token()) != 43 || first.token() == second.token() || !second.expires().Equal(now.Add(15 * time.Minute))) {
+    return fail(errors.New("reset ticket generation changed"));
+  }
+  const [oldTicket] = broker.reset("alice", first.token(), "new-password-very-long");
+  if (!errors.Is(oldTicket, passwordResetRejected())) { return fail(errors.New("reissued ticket remained valid")); }
+  broker.reset("alice", second.token(), "new-password-very-long")?;
+  const verified = passwords.verify("new-password-very-long", credential.passwordHash())?;
+  const oldPassword = passwords.verify("old-password-very-long", credential.passwordHash())?;
+  const [replayed] = broker.reset("alice", second.token(), "another-password-very-long");
+  if (!verified || oldPassword || !errors.Is(replayed, passwordResetRejected()) || challenge != null) { return fail(errors.New("reset was not single-use")); }
+  const expiring = checkedResetTicket(broker, "alice")?;
+  now = expiring.expires();
+  const [expired] = broker.reset("alice", expiring.token(), "another-password-very-long");
+  if (!errors.Is(expired, passwordResetRejected())) { return fail(errors.New("exact reset expiry was accepted")); }
+  now = time.Now().UTC().Truncate(time.Millisecond);
+  const recipients = createMemoryPasswordResetRecipients([new PasswordResetRecipient("alice", "alice@example.test", credential.version())])?;
+  const mail = createFakeMailTransport(); defer mail.close();
+  const mailer = createPasswordResetMailer(broker, recipients, mail.adapter(), PasswordResetMailOptions {
+    sender: "security@example.test", resetURL: "https://example.test/web/password-reset",
+  })?;
+  defer mailer.close();
+  mailer.send(contextpkg.Background(), "missing")?;
+  mail.assertNothingSent()?;
+  mailer.send(contextpkg.Background(), "alice")?;
+  const messages = mail.messages();
+  if (len(messages) != 1 || len(messages[0].to) != 1 || messages[0].to[0] != "alice@example.test") { return fail(errors.New("reset mail used the wrong recipient")); }
+  const mailed = regexp.MustCompile("(?m)^[A-Za-z0-9_-]{43}$").FindString(messages[0].text);
+  if (mailed == "" || messages[0].htmlBody != "") { return fail(errors.New("reset mail lost its private text proof")); }
+  broker.reset("alice", mailed, "mail-delivered-reset-password")?;
+  let pending: RecoveryAddressChallenge | null = null; let address: bstring = "alice@example.test";
+  const resetBeforeConfirmation = checkedResetTicket(broker, "alice")?;
+  const addressStore = RecoveryAddressStore {
+    load: store.load,
+    save: (expected: PasswordCredential, candidate: bstring, digest: bstring, expires: time.Time): Result<boolean> => {
+      if (expected.version() != credential.version() || expected.passwordHash() != credential.passwordHash() || !expires.After(now)) { return ok(false); }
+      pending = new RecoveryAddressChallenge(expected.subject(), candidate, expected.version(), digest, expires); return ok(true);
+    },
+    find: (subject: bstring): Result<RecoveryAddressChallenge | null> => { if (subject != credential.subject()) { return ok(null); } return ok(pending); },
+    replace: (expected: RecoveryAddressChallenge): Result<boolean> => {
+      const saved = pending;
+      if (saved == null || expected.subject() != credential.subject() || expected.version() != credential.version()
+          || expected.digest() != saved.digest() || expected.address() != saved.address() || !expected.expires().Equal(saved.expires()) || !expected.expires().After(now)) { return ok(false); }
+      address = expected.address(); credential = new PasswordCredential(expected.subject(), credential.passwordHash(), "confirmed:" + expected.digest());
+      pending = null; challenge = null; return ok(true);
+    },
+  };
+  const verification = createRecoveryAddressBrokerWithClock(addressStore, defaultRecoveryAddressOptions(), (): time.Time => { return now; })?;
+  const verificationMail = createRecoveryAddressMailer(verification, mail.adapter(), RecoveryAddressMailOptions {
+    sender: "security@example.test", confirmationURL: "https://example.test/account/recovery-address",
+  })?; defer verificationMail.close();
+  // Application code must independently authorize this version at both steps.
+  const beforeAddress = credential;
+  verificationMail.send(contextpkg.Background(), "alice", "new-alice@example.test", credential.version())?;
+  const addressMessages = mail.messages();
+  if (len(addressMessages) != 2 || address != "alice@example.test" || challenge == null) { return fail(errors.New("address changed before ownership confirmation")); }
+  const addressToken = regexp.MustCompile("(?m)^[A-Za-z0-9_-]{43}$").FindString(addressMessages[1].text);
+  verification.confirm("alice", addressToken, credential.version())?;
+  const [revokedReset] = broker.reset("alice", resetBeforeConfirmation.token(), "old-address-reset-password");
+  if (address != "new-alice@example.test" || credential.passwordHash() != beforeAddress.passwordHash() || pending != null || challenge != null || !errors.Is(revokedReset, passwordResetRejected())) { return fail(errors.New("confirmed address did not rotate its binding and revoke proof")); }
+  fmt.Println("kranbelk password reset integration ok");
+  return ok();
+}
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure); os.Exit(1); }
+}

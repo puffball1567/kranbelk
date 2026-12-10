@@ -1,0 +1,173 @@
+import { Container, Kernel, SQLDatabase, ServiceKey, ServiceProvider, ServiceResolver, createApplication, createKernel, defaultSQLPoolOptions, installSQLDatabaseWithOptions } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysqldriver from "github.com/go-sql-driver/mysql";
+import go pgxstdlib from "github.com/jackc/pgx/v5/stdlib";
+import go adapter from "github.com/puffball1567/kranbelk/adapters/gorm";
+import go os from "os";
+import go time from "time";
+import go models from "example.com/kranbelk-gorm-model";
+import go gorm from "gorm.io/gorm";
+
+const databaseKey = ServiceKey<SQLDatabase> { name: "database" };
+const ormKey = ServiceKey<*gorm.DB> { name: "database.orm" };
+
+struct NativeAccount {
+  public ID: uint64;
+  public name: bstring;
+  public notes: NativeNote[];
+}
+
+struct NativeNote {
+  public ID: uint64;
+  public nativeAccountID: uint64;
+  public title: bstring;
+}
+
+function ormProvider(backend: bstring): ServiceProvider {
+  return ServiceProvider {
+    name: "gorm",
+    register: (container: Container): Result<void> => {
+      return container.singleton<*gorm.DB>(ormKey, [databaseKey.name], (services: ServiceResolver): Result<*gorm.DB> => {
+        const database = services.get(databaseKey)?;
+        const pool = database.native()?;
+        const [orm, err] = adapter.Open(pool, backend);
+        if (err != nil) { return fail(err); }
+        return ok(orm);
+      });
+    },
+    boot: null,
+    shutdown: null,
+  };
+}
+
+function registerBackend(backend: bstring): Result<bstring> {
+  if (backend == "postgres") {
+    sql.Register("kranbelk-orm-postgres", pgxstdlib.GetDefaultDriver());
+    return ok("kranbelk-orm-postgres");
+  }
+  if (backend == "mariadb" || backend == "mysql") {
+    sql.Register("kranbelk-orm-mysql", mysqldriver.MySQLDriver {});
+    return ok("kranbelk-orm-mysql");
+  }
+  return fail(errors.New("KRANBELK_SQL_BACKEND must be postgres, mariadb, or mysql"));
+}
+
+function exercise(orm: *gorm.DB, context: contextpkg.Context): Result<void> {
+  const account = models.Account { Name: "Alice" };
+  const created = orm.WithContext(context).Create(&account);
+  if (created.Error != nil) { return fail(created.Error); }
+  const first = models.Note { AccountID: account.ID, Title: "金木犀" };
+  const second = models.Note { AccountID: account.ID, Title: "second" };
+  const insertedFirst = orm.WithContext(context).Create(&first);
+  if (insertedFirst.Error != nil) { return fail(insertedFirst.Error); }
+  const insertedSecond = orm.WithContext(context).Create(&second);
+  if (insertedSecond.Error != nil) { return fail(insertedSecond.Error); }
+
+  let loaded: models.Account = models.Account {};
+  const related = orm.WithContext(context).Preload("Notes").First(&loaded, account.ID);
+  if (related.Error != nil) { return fail(related.Error); }
+  if (loaded.Name != "Alice" || len(loaded.Notes) != 2) { return fail(errors.New("ORM relation preload failed")); }
+
+  let count: int64 = 0;
+  let noteModel = models.Note {};
+  const counted = orm.WithContext(context).Model(&noteModel).Where("account_id = ?", account.ID).Count(&count);
+  if (counted.Error != nil || count != 2) { return fail(errors.New("ORM count failed")); }
+
+  let page: models.Note[] = [];
+  const paged = orm.WithContext(context).Where("account_id = ?", account.ID).Order("id ASC").Limit(1).Offset(1).Find(&page);
+  if (paged.Error != nil || len(page) != 1 || page[0].Title != "second") { return fail(errors.New("ORM second page failed")); }
+
+  const rollbackError = errors.New("rollback requested");
+  const failed = orm.WithContext(context).Transaction((transaction: *gorm.DB): error => {
+    const temporary = models.Note { AccountID: account.ID, Title: "temporary" };
+    const inserted = transaction.Create(&temporary);
+    if (inserted.Error != nil) { return inserted.Error; }
+    return rollbackError;
+  });
+  if (!errors.Is(failed, rollbackError)) { return fail(errors.New("ORM transaction failure was lost")); }
+  count = 0;
+  const afterRollback = orm.WithContext(context).Model(&noteModel).Where("account_id = ?", account.ID).Count(&count);
+  if (afterRollback.Error != nil || count != 2) { return fail(errors.New("ORM rollback persisted a note")); }
+
+  const changed = orm.WithContext(context).Model(&noteModel).Where("id = ?", first.ID).Update("title", "updated");
+  if (changed.Error != nil || changed.RowsAffected != 1) { return fail(errors.New("ORM update failed")); }
+  const removed = orm.WithContext(context).Where("id = ?", second.ID).Delete(&noteModel);
+  if (removed.Error != nil || removed.RowsAffected != 1) { return fail(errors.New("ORM delete failed")); }
+  const [canceled, stop] = contextpkg.WithCancel(context);
+  stop();
+  let ignored: models.Note[] = [];
+  const canceledQuery = orm.WithContext(canceled).Find(&ignored);
+  if (!errors.Is(canceledQuery.Error, contextpkg.Canceled)) { return fail(errors.New("ORM query lost request cancellation")); }
+  return ok();
+}
+
+function exerciseNativeModels(orm: *gorm.DB, context: contextpkg.Context): Result<void> {
+  let account = NativeAccount { ID: 0, name: "Kinmokusei", notes: [] };
+  adapter.CreateModel<NativeAccount>(orm.WithContext(context), &account)?;
+  let note = NativeNote { ID: 0, nativeAccountID: account.ID, title: "native model" };
+  adapter.CreateModel<NativeNote>(orm.WithContext(context), &note)?;
+  let loaded = NativeAccount { ID: 0, name: "", notes: [] };
+  adapter.FirstModel<NativeAccount>(orm.WithContext(context).Preload("Notes"), &loaded, account.ID)?;
+  if (loaded.name != "Kinmokusei" || len(loaded.notes) != 1 || loaded.notes[0].title != "native model") {
+    return fail(errors.New("Kinmokusei model relation preload failed"));
+  }
+  return ok();
+}
+
+function exerciseStarted(kernel: Kernel, context: contextpkg.Context): Result<void> {
+  const resolver = kernel.services().resolver()?;
+  const orm = resolver.get(ormKey)?;
+  let accountModel = models.Account {};
+  let noteModel = models.Note {};
+  const migrated = orm.WithContext(context).AutoMigrate(&accountModel, &noteModel);
+  if (migrated != nil) { return fail(migrated); }
+  const [workError] = exercise(orm, context);
+  let nativeAccountModel = NativeAccount { ID: 0, name: "", notes: [] };
+  let nativeNoteModel = NativeNote { ID: 0, nativeAccountID: 0, title: "" };
+  const nativeMigration = adapter.AutoMigrateModel<NativeAccount>(orm.WithContext(context), &nativeAccountModel);
+  let nativeError: error = nativeMigration;
+  if (nativeMigration == nil) {
+    const noteMigration = adapter.AutoMigrateModel<NativeNote>(orm.WithContext(context), &nativeNoteModel);
+    nativeError = noteMigration;
+    if (noteMigration == nil) { const [result] = exerciseNativeModels(orm, context); nativeError = result; }
+  }
+  const [cleanupContext, cleanupCancel] = contextpkg.WithTimeout(contextpkg.Background(), 5 * time.Second);
+  const dropNote = adapter.DropModelTable<NativeNote>(orm.WithContext(cleanupContext), &nativeNoteModel);
+  const dropAccount = adapter.DropModelTable<NativeAccount>(orm.WithContext(cleanupContext), &nativeAccountModel);
+  const dropped = orm.WithContext(cleanupContext).Migrator().DropTable(&noteModel, &accountModel);
+  cleanupCancel();
+  const combined = errors.Join(workError, nativeError, dropNote, dropAccount, dropped);
+  if (combined != nil) { return fail(combined); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const backend = os.Getenv("KRANBELK_SQL_BACKEND");
+  const source = os.Getenv("KRANBELK_SQL_DSN");
+  if (source == "") { return fail(errors.New("KRANBELK_SQL_DSN must name a disposable test database")); }
+  const driver = registerBackend(backend)?;
+  const [context, cancel] = contextpkg.WithTimeout(contextpkg.Background(), 30 * time.Second);
+  defer cancel();
+  let options = defaultSQLPoolOptions();
+  options.maxOpenConns = 4;
+  options.maxIdleConns = 2;
+  const kernel = createKernel(createApplication());
+  installSQLDatabaseWithOptions(kernel, "database", databaseKey, driver, source, options)?;
+  kernel.add(ormProvider(backend))?;
+  const started = kernel.start(context, 5 * time.Second)?;
+  if (started == nil) { return fail(errors.New("kernel returned no application")); }
+  const [workError] = exerciseStarted(kernel, context);
+  const [shutdownError] = kernel.shutdown(contextpkg.Background());
+  const combined = errors.Join(workError, shutdownError);
+  if (combined != nil) { return fail(combined); }
+  fmt.Println("kranbelk " + backend + " GORM integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

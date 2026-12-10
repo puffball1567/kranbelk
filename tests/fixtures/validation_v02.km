@@ -1,0 +1,81 @@
+import { Application, Context, createApplication } from "kranbelk";
+import { Validator, each, newValidator } from "km-validate";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+function buildApplication(): Application {
+  const app = createApplication();
+  app.getResult("/validate", (context: Context): Result<void> => {
+    const validator = newValidator();
+    const mode = context.query("mode");
+    if (mode == "conditional") {
+      validator.requiredIf("company", "", true)?;
+    } else if (mode == "collection") {
+      const emails: bstring[] = ["alice@example.com", "invalid"];
+      validator.arrayLength("contacts", len(emails), 1, 3)?;
+      each<bstring>(validator, "contacts", emails,
+        (items: Validator, field: bstring, value: bstring): Result<void> => {
+          return items.email(field, value);
+        })?;
+    } else if (mode == "file") {
+      const content: byte[] = [104, 101, 108, 108, 111];
+      validator.file("avatar", content, 1024, ["image/png"])?;
+    } else if (mode == "unique") {
+      validator.unique("email", (): Result<boolean> => { return ok(true); })?;
+    } else if (mode == "exists") {
+      validator.exists("team_id", (): Result<boolean> => { return ok(false); })?;
+    } else if (mode == "comparison") {
+      validator.same("confirmation", "wrong", "password", "secret")?;
+      validator.compareInteger("end", 5, ">=", "start", 10)?;
+    } else if (mode == "lookup-error") {
+      validator.unique("email", (): Result<boolean> => {
+        return fail(errors.New("private database detail"));
+      })?;
+    } else {
+      validator.requiredIf("company", "Example", true)?;
+      validator.unique("email", (): Result<boolean> => { return ok(false); })?;
+    }
+    context.validate(validator.all())?;
+    context.text(200, "accepted");
+    return ok();
+  });
+  return app;
+}
+
+function expectResponse(app: Application, mode: bstring, status: int,
+    expected: bstring): Result<void> {
+  const response = app.testClient().get("/validate?mode=" + mode)?;
+  if (response.status() != status || !strings.Contains(response.body(), expected)) {
+    return fail(errors.New("unexpected validation response for " + mode));
+  }
+  if (status == 422 && strings.Contains(response.body(), "accepted")) {
+    return fail(errors.New("invalid request reached the success response"));
+  }
+  return ok();
+}
+
+function run(): Result<void> {
+  const app = buildApplication();
+  expectResponse(app, "conditional", 422, "\"code\":\"required_if\"")?;
+  expectResponse(app, "collection", 422, "\"field\":\"contacts.1\"")?;
+  expectResponse(app, "file", 422, "\"code\":\"file_type\"")?;
+  expectResponse(app, "unique", 422, "\"code\":\"unique\"")?;
+  expectResponse(app, "exists", 422, "\"code\":\"exists\"")?;
+  expectResponse(app, "comparison", 422, "\"code\":\"compare_integer\"")?;
+  expectResponse(app, "valid", 200, "accepted")?;
+  const failedLookup = app.testClient().get("/validate?mode=lookup-error")?;
+  if (failedLookup.status() != 500 ||
+      !strings.Contains(failedLookup.body(), "internal_server_error") ||
+      strings.Contains(failedLookup.body(), "private database detail")) {
+    return fail(errors.New("lookup error was not handled as a private server failure"));
+  }
+  fmt.Println("km-validate v0.2.0 HTTP integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

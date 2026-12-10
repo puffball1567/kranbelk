@@ -1,0 +1,44 @@
+import go inputjson from "encoding/json";
+import { createMemoryCacheStore, getCachedJSON, putCachedJSON } from "../../kranbelk";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+struct CachedProfile {
+  public name: string;
+  public visits: int;
+}
+
+function run(): Result<void> {
+  const store = createMemoryCacheStore(100)?;
+  defer store.close();
+  const cache = store.adapter();
+  const context = contextpkg.Background();
+  const fallback = CachedProfile { name: "guest", visits: 0 };
+  const missing = getCachedJSON<CachedProfile>(cache, context, "profiles", "alice", fallback, decodeCachedProfile)?;
+  if (missing.name != "guest") { return fail(fmt.Errorf("cache miss did not return fallback")); }
+  putCachedJSON<CachedProfile>(cache, context, "profiles", "alice", CachedProfile { name: "Alice", visits: 3 }, time.Minute)?;
+  const cached = getCachedJSON<CachedProfile>(cache, context, "profiles", "alice", fallback, decodeCachedProfile)?;
+  if (cached.name != "Alice" || cached.visits != 3) { return fail(fmt.Errorf("cached profile did not roundtrip")); }
+  cache.remove(context, "profiles", "alice")?;
+  const removed = getCachedJSON<CachedProfile>(cache, context, "profiles", "alice", fallback, decodeCachedProfile)?;
+  if (removed.name != "guest") { return fail(fmt.Errorf("removed entry remained available")); }
+  fmt.Println("kranbelk cache integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}
+
+struct RawDecodedCachedProfile { public name: bstring; public visits: int; }
+
+function decodeCachedProfile(payload: byte[]): Result<CachedProfile> {
+  let raw = makeSlice[RawDecodedCachedProfile](1)[0];
+  const err = inputjson.Unmarshal(payload, &raw);
+  if (err != nil) { return fail(err); }
+  const checkedname = string(raw.name)?;
+    return ok(CachedProfile { name: checkedname, visits: raw.visits });
+}

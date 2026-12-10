@@ -1,0 +1,41 @@
+
+function verifyQueryBuilder(records: NullableRecordRepository, database: Database): Result<void> {
+  const first = new NullableRecord(); first.title = nullable<bstring>("金木犀"); first.enabled = nullable<boolean>(false); first.quantity = nullable<int>(0); first.balance = nullable<int64>(-3); first.total = nullable<uint64>(11); first.ratio = nullable<float64>(1.25);
+  first.occurredAt = nullable<time.Time>(time.Unix(1700000000, 0).UTC()); let payload: byte[] = [65, 0, 66]; first.payload = nullable<byte[]>(payload);
+  const stored = records.create(first)?;
+  const second = new NullableRecord(); second.title = nullable<bstring>("query' OR 1=1; --"); second.enabled = nullable<boolean>(true); second.quantity = nullable<int>(2); second.balance = nullable<int64>(5); second.total = nullable<uint64>(12); second.ratio = nullable<float64>(2.5); let emptyBytes: byte[] = []; second.payload = nullable<byte[]>(emptyBytes);
+  const storedOther = records.create(second)?;
+  let identifiers: uint64[] = [first.id, second.id]; const base = records.query().whereIn("id", identifiers); identifiers[0] = 0;
+  const unicode = base.where("title", "金木犀"); const exact = unicode.first()?;
+  const all = base.count()?; const one = unicode.count()?; const literal = base.where("title", "query' OR 1=1; --").first()?;
+  if (all != 2 || one != 1 || exact.id != first.id || literal.id != second.id) { return fail(errors.New("query filter, input snapshot or branch isolation failed")); }
+  const falseValues = base.where("enabled", false).count()?; const zeros = base.where("quantity", 0).count()?;
+  const signed = base.where("balance", int64(-3)).count()?; const unsigned = base.where("total", uint64(11)).count()?; const ratio = base.where("ratio", float64(1.25)).count()?;
+  const stamp = base.where("occurredAt", time.Unix(1700000000, 0).UTC()).count()?;
+  const bytesQuery = base.where("payload", payload); payload[0] = 90; const bytesCount = bytesQuery.count()?; const emptyCount = base.where("payload", emptyBytes).count()?;
+  if (falseValues != 1 || zeros != 1 || signed != 1 || unsigned != 1 || ratio != 1 || stamp != 1 || bytesCount != 1 || emptyCount != 1) { return fail(errors.New("query scalar/time/bytes contract lost zero or native values")); }
+  const greater = base.whereCompare("quantity", ">=", 1).count()?; const pattern = base.whereCompare("title", "like", "金%").count()?;
+  const nullableCount = base.whereNull("occurredAt").count()?; const present = base.whereNotNull("occurredAt").count()?;
+  const absent = base.where("title", "missing").exists()?; const exists = unicode.exists()?; let noIDs: uint64[] = []; const emptyIn = base.whereIn("id", noIDs).count()?;
+  if (greater != 1 || pattern != 1 || nullableCount != 1 || present != 1 || absent || !exists || emptyIn != 0) { return fail(errors.New("query comparison/null/existence/empty-IN semantics failed")); }
+  const ordered = base.orderBy("quantity", "DESC"); const top = ordered.page(1, 0)?; const bottom = ordered.page(1, 1)?; const bounded = base.get()?;
+  const metadata = base.whereCompare("createdAt", ">", time.Unix(0, 0)).orderBy("created_at", "asc").get()?;
+  if (len(top) != 1 || top[0].id != second.id || len(bottom) != 1 || bottom[0].id != first.id || len(bounded) != 2 || len(metadata) != 2) { return fail(errors.New("query ordering/page/metadata aliases failed")); }
+  const [_, missing] = base.where("title", "missing").first();
+  const [_, badField] = base.where("title; DROP TABLE users", "x").get(); const [_, badType] = base.where("quantity", "0").count();
+  const [_, badOperator] = base.whereCompare("quantity", "OR 1=1", 0).count(); const [_, badOrder] = base.orderBy("title", "desc; DROP TABLE users").first();
+  const [_, badRelation] = base.with("unknown").count(); const [_, complexValue] = base.where("title", first).count();
+  if (missing == nil || badField == nil || badType == nil || badOperator == nil || badOrder == nil || badRelation == nil || complexValue == nil) { return fail(errors.New("query accepted missing/invalid input")); }
+  verifyQueryGroups(records, database, first.id, second.id)?;
+  const prepared = unicode;
+  const rollback = errors.New("query transaction rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const inside = prepared.first()?; inside.quantity = nullable<int>(7); const updated = records.save(inside)?;
+    const count = prepared.where("quantity", 7).count()?; if (count != 1) { return fail(errors.New("prepared query escaped current transaction")); }
+    return fail(rollback);
+  });
+  const after = prepared.where("quantity", 0).count()?;
+  if (!errors.Is(failure, rollback) || after != 1) { return fail(errors.New("query transaction rollback or reuse failed")); }
+  records.deleteByID(first.id)?; records.deleteByID(second.id)?;
+  return ok();
+}

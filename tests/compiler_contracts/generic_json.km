@@ -1,0 +1,11 @@
+import go encoding from "encoding/json";
+
+// Negative control: this direct generic call remains rejected in v0.4.10.
+// safe_generic_json.km verifies the supported jsonSnapshot replacement.
+function encode<T>(value: T): Result<byte[]> {
+  const [payload, err] = encoding.Marshal(value);
+  if (err != nil) { return fail(err); }
+  return ok(payload);
+}
+
+function main(): void {}

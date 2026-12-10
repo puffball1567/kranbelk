@@ -1,0 +1,61 @@
+import { Application, AuthenticationOptions, Container, Context, PrincipalKey, ServiceKey, ServiceProvider, ServiceResolver, authenticationRequired, createApplication, createCSRFToken, createKernel, defaultCSRFOptions, principalFromContext } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+const sessionKey = PrincipalKey<bstring> { name: "session" };
+const tokenKey = ServiceKey<bstring> { name: "session.csrf" };
+
+function check(): Result<void> {
+  const tokens = makeMap[bstring, bstring]();
+  tokens["demo-one"] = createCSRFToken();
+  tokens["demo-two"] = createCSRFToken();
+  const kernel = createKernel(createApplication());
+  configureProviders(kernel)?;
+  kernel.add(ServiceProvider {
+    name: "cookie-api",
+    register: (container: Container): Result<void> => {
+      return container.scoped<bstring>(tokenKey, nil, (services: ServiceResolver): Result<bstring> => {
+        const session = principalFromContext<bstring>(services.context(), sessionKey)?;
+        return ok(tokens[session]);
+      });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      const api = app.group("/cookie");
+      api.authenticate<bstring>(sessionKey, AuthenticationOptions { challenge: "Session" }, (context: Context): Result<bstring> => {
+        const [id, err] = context.cookie("demo-session");
+        if (err != nil || tokens[id] == "") { return fail(authenticationRequired()); }
+        return ok(id);
+      })?;
+      api.csrf(defaultCSRFOptions(), (context: Context): Result<bstring> => {
+        const request = context.services()?;
+        return request.get(tokenKey);
+      })?;
+      api.post("/update", (context: Context): void => { context.status(204); });
+      return ok();
+    },
+    shutdown: null,
+  })?;
+  const app = kernel.start(contextpkg.Background(), time.Second)?;
+  const publicResponse = app.testClient().get("/health")?;
+  if (publicResponse.status() != 200) { return fail(fmt.Errorf("CSRF affected generated public routes")); }
+  const headers = makeMap[bstring, bstring]();
+  headers["Cookie"] = "demo-session=demo-one";
+  const missing = app.testClient().request("POST", "/cookie/update", "", headers)?;
+  if (missing.status() != 403 || missing.header("X-Content-Type-Options") != "nosniff") { return fail(fmt.Errorf("generated CSRF did not reject missing token")); }
+  headers["X-CSRF-Token"] = tokens["demo-one"];
+  const allowed = app.testClient().request("POST", "/cookie/update", "", headers)?;
+  if (allowed.status() != 204) { return fail(fmt.Errorf("generated request scope did not supply expected CSRF token")); }
+  headers["Cookie"] = "demo-session=demo-two";
+  const other = app.testClient().request("POST", "/cookie/update", "", headers)?;
+  if (other.status() != 403) { return fail(fmt.Errorf("generated CSRF accepted another session token")); }
+  return kernel.shutdown(contextpkg.Background());
+}
+
+function main(): void {
+  const [err] = check();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+  fmt.Println("generated cookie CSRF integration ok");
+}

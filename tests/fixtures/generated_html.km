@@ -1,0 +1,69 @@
+import { createApplication, createKernel } from "kranbelk";
+import { registerRoutes } from "../app/routes";
+import { configureProviders } from "../app/providers";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function write(path: bstring, content: bstring): Result<void> {
+  const err = os.WriteFile(path, bytes.NewBufferString(content).Bytes(), 0o600);
+  if (err != nil) { return fail(err); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const app = createApplication();
+  const kernel = createKernel(app);
+  configureProviders(kernel)?;
+  const started = kernel.start(contextpkg.Background(), time.Second)?;
+  const home = app.testClient().get("/")?;
+  if (home.status() != 200 || !strings.Contains(home.body(), "<h1>Hello, world!</h1>") || !strings.Contains(home.body(), "<header>") || !strings.HasPrefix(home.header("Content-Type"), "text/html")) {
+    return fail(errors.New("HTML preset did not render its layout and page"));
+  }
+  let parameters = makeMap[bstring, bstring]();
+  parameters["name"] = "<img src=x onerror=alert(1)>";
+  const path = app.urlFor("greeting", parameters)?;
+  const greeting = app.testClient().get(path)?;
+  if (greeting.status() != 200 || strings.Contains(greeting.body(), "<img") || !strings.Contains(greeting.body(), "&lt;img src=x onerror=alert(1)&gt;")) {
+    return fail(errors.New("HTML preset failed to escape route data"));
+  }
+  for (const response of [home, greeting]) {
+    const policy = response.header("Content-Security-Policy");
+    if (!strings.Contains(policy, "default-src 'none'") || !strings.Contains(policy, "script-src 'none'") || !strings.Contains(policy, "frame-ancestors 'none'") || response.header("Cache-Control") != "no-store" || response.header("X-Content-Type-Options") != "nosniff") {
+      return fail(errors.New("HTML preset lost response policies"));
+    }
+  }
+  const health = app.testClient().get("/health")?;
+  if (health.status() != 200 || !strings.HasPrefix(health.header("Content-Type"), "application/json") || !strings.Contains(health.body(), "\"status\":\"ok\"")) {
+    return fail(errors.New("HTML preset lost JSON health"));
+  }
+  const original = os.ReadFile("resources/views/pages/home.html")?;
+  write("resources/views/pages/home.html", "{{define \"body\"}}{{end")?;
+  const untouched = app.testClient().get("/")?;
+  const fresh = createApplication();
+  const [broken] = registerRoutes(fresh);
+  const restoreError = os.WriteFile("resources/views/pages/home.html", original, 0o600);
+  if (restoreError != nil) { return fail(restoreError); }
+  if (untouched.status() != 200 || untouched.body() != home.body() || broken == nil || len(fresh.routes()) != 0) {
+    return fail(errors.New("template snapshot or atomic route registration was lost"));
+  }
+  const missingLayout = os.Rename("resources/views/layouts/base.html", "resources/views/layouts/base.saved");
+  if (missingLayout != nil) { return fail(missingLayout); }
+  const withoutLayout = createApplication();
+  const [missing] = registerRoutes(withoutLayout);
+  const restoredLayout = os.Rename("resources/views/layouts/base.saved", "resources/views/layouts/base.html");
+  if (restoredLayout != nil) { return fail(restoredLayout); }
+  if (missing == nil || len(withoutLayout.routes()) != 0) { return fail(errors.New("missing layout was accepted")); }
+  kernel.shutdown(contextpkg.Background())?;
+  fmt.Println("kranbelk generated HTML integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

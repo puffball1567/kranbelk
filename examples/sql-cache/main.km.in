@@ -1,0 +1,199 @@
+import { Context, SQLDatabase, CacheStore, createApplication, openSQLDatabase, putCachedJSON, getCachedJSON } from "kranbelk";
+import { SQLCacheStore, createSQLCacheStore, createSQLCacheStoreWithClock, sqlCacheSchema } from "github.com/puffball1567/kranbelk/adapters/sql-cache";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysql from "github.com/go-sql-driver/mysql";
+import go postgres from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go strings from "strings";
+import go sqlite from "modernc.org/sqlite";
+import go atomic from "sync/atomic";
+import go time from "time";
+
+function require(value: boolean, message: bstring): Result<void> { if (!value) { return fail(errors.New(message)); } return ok(); }
+function closeDatabase(database: SQLDatabase): void { const [_] = database.close(); }
+function countEntries(database: SQLDatabase): Result<int> { const pool = database.native()?; let count = 0; pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_cache_entries").Scan(&count)?; return ok(count); }
+function dropFixture(database: SQLDatabase): void {
+  const [pool, failure] = database.native(); if (failure != nil) { return; }
+  const [_, entries] = pool.Exec("DROP TABLE kranbelk_sql_cache_entries"); const [_, settings] = pool.Exec("DROP TABLE kranbelk_sql_cache_settings");
+}
+function install(database: SQLDatabase, backend: bstring): Result<void> {
+  const pool = database.native()?; const schema = sqlCacheSchema(backend)?; let created = 0;
+  for (const statement of schema) {
+    const [_, failure] = pool.Exec(statement);
+    if (failure != nil) {
+      if (created >= 2) { const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_cache_entries"); }
+      if (created >= 1) { const [_, ignored] = pool.Exec("DROP TABLE kranbelk_sql_cache_settings"); }
+      return fail(failure);
+    }
+    created++;
+  }
+  return ok();
+}
+function decodeName(payload: byte[]): Result<bstring> { let raw: bstring = ""; const failure = encoding.Unmarshal(payload, &raw); if (failure != nil) { return fail(failure); } return ok(raw); }
+function verifyHTTP(cache: CacheStore): Result<void> {
+  const app = createApplication();
+  app.getResult("/cached", (context: Context): Result<void> => { const value = getCachedJSON<bstring>(cache, context.requestContext(), "profiles", "cached", "guest", decodeName)?; context.text(200, value); return ok(); });
+  putCachedJSON<bstring>(cache, contextpkg.Background(), "profiles", "cached", "Alice", time.Hour)?;
+  const response = app.testClient().get("/cached")?; require(response.status() == 200 && response.body() == "Alice", "HTTP cache adapter/JSON integration failed")?;
+  return ok();
+}
+function verifyLockedClock(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  const peerPool = peer.native()?; const locker = peerPool.BeginTx(context, nil)?;
+  defer locker.Rollback();
+  const locked = locker.ExecContext(context, "UPDATE kranbelk_sql_cache_settings SET capacity=capacity WHERE id=1")?;
+  let at = atomic.Int64 {}; at.Store(2000000000000000000);
+  let calls = atomic.Int64 {};
+  const store = createSQLCacheStoreWithClock(database, backend, 64, (): time.Time => { calls.Add(1); return time.Unix(0, at.Load()); })?;
+  const finished = goChannel[error](1);
+  const put = (): void => { const [failure] = store.put(context, "clock", "locked", "value", time.Second); finished <- failure; };
+  go put();
+  time.Sleep(30 * time.Millisecond);
+  const before = calls.Load();
+  at.Store(2000000060000000000);
+  const committed = locker.Commit();
+  if (committed != nil) { return fail(committed); }
+  const [failure, received] = <-finished; if (!received) { return fail(errors.New("cache result channel closed")); } if (failure != nil) { return fail(failure); }
+  require(before == 0, "cache sampled its clock before acquiring the shared writer lock")?;
+  const pool = database.native()?; let expiry: int64 = 0; 
+  pool.QueryRow("SELECT expires_ns FROM kranbelk_sql_cache_entries WHERE namespace=" + marker(backend, 1) + " AND cache_key=" + marker(backend, 2), bytes.NewBufferString("clock").Bytes(), bytes.NewBufferString("locked").Bytes()).Scan(&expiry)?;
+  require(expiry == 2000000061000000000, "cache TTL was measured before waiting for the writer")?;
+  return ok();
+}
+function marker(backend: bstring, index: int): bstring { if (backend == "postgres") { return fmt.Sprintf("$%d", index); } return "?"; }
+function exercise(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring, driver: bstring, dsn: bstring): Result<void> {
+  let sampled = 0;
+  const [_, absent] = createSQLCacheStore(null, backend, 64);
+  const [_, missingClock] = createSQLCacheStoreWithClock(database, backend, 64, null);
+  for (const capacity of [0, -1, 1000001]) { const [_, invalid] = createSQLCacheStore(database, backend, capacity); require(invalid != nil, "invalid cache capacity accepted")?; }
+  const [_, wrongBackend] = createSQLCacheStore(database, "unknown", 64);
+  require(absent != nil && missingClock != nil && wrongBackend != nil, "cache factory accepted missing dependencies")?;
+  let now = time.Unix(2000000000, 0);
+  const clock = (): time.Time => { sampled++; return now; };
+  const store = createSQLCacheStoreWithClock(database, backend, 64, clock)?;
+  const [schemaFailure] = store.configure(context); const [_, readFailure] = store.get(context, "data", "key");
+  require(schemaFailure != nil && readFailure != nil && sampled == 0, "cache created its own schema or sampled invalid storage")?;
+  install(database, backend)?; defer dropFixture(database);
+  const pool = database.native()?;
+  const other = createSQLCacheStoreWithClock(peer, backend, 64, clock)?;
+  const [_, unconfigured] = store.get(context, "data", "key"); require(unconfigured != nil, "unconfigured cache became a miss")?;
+  store.configure(context)?; other.configure(context)?; require(sampled == 0, "configuration sampled the cache clock")?;
+  const miss = store.get(context, "data", "key")?; require(!miss.found(), "new cache unexpectedly hit")?;
+  store.put(context, "data", "key", "", time.Second)?;
+  const empty = other.get(context, "data", "key")?; require(empty.found() && empty.value() == "", "empty value lost across pools")?;
+  store.put(context, "data", "key", "", time.Second)?; // MySQL may report zero changed rows.
+  now = now.Add(time.Second - time.Nanosecond); const live = store.get(context, "data", "key")?; require(live.found(), "cache rounded away the last nanosecond")?;
+  now = now.Add(time.Nanosecond); const expired = other.get(context, "data", "key")?; require(!expired.found(), "cache did not expire at equality")?;
+  let raw: byte[] = [0, 255, 65]; const binary = bstring(raw);
+  store.put(context, "data", "binary", binary, time.Hour)?;
+  const binaryRead = other.get(context, "data", "binary")?; require(binaryRead.found() && binaryRead.value() == binary, "cache transformed arbitrary binary value bytes")?;
+  store.put(context, "data", "maximum", strings.Repeat("x", 65536), time.Hour)?;
+  const maximum = other.get(context, "data", "maximum")?; require(maximum.found() && len(maximum.value()) == 65536, "64 KiB value was truncated")?;
+  const keys: bstring[] = ["Alice", "alice", "Café", "Cafe", "é", "é", "quote' OR 1=1 --", strings.Repeat("k", 512)];
+  for (const key of keys) { store.put(context, "identity", key, key, time.Hour)?; }
+  for (const key of keys) { const found = other.get(context, "identity", key)?; require(found.found() && found.value() == key, "cache key case/accent/normalization or bound parameters changed")?; }
+  store.put(context, "Identity", "Alice", "another namespace", time.Hour)?;
+  const original = other.get(context, "identity", "Alice")?; require(original.value() == "Alice", "namespace case was folded")?;
+  store.put(context, "a.b", "c", "first tuple", time.Hour)?; store.put(context, "a", "b.c", "second tuple", time.Hour)?;
+  const tuple = other.get(context, "a.b", "c")?; require(tuple.value() == "first tuple", "namespace/key tuple identity collided")?;
+  const sampledBefore = sampled;
+  const invalidNamespaces: bstring[] = ["", "9invalid", "invalid/namespace", strings.Repeat("n", 129)];
+  for (const namespace of invalidNamespaces) { const [_, invalid] = store.get(context, namespace, "key"); require(invalid != nil, "invalid namespace accepted")?; }
+  const invalidKeys: bstring[] = ["", " leading", "trailing ", "control\nkey", strings.Repeat("k", 513)];
+  for (const key of invalidKeys) { const [invalid] = store.put(context, "data", key, "value", time.Second); require(invalid != nil, "invalid key accepted")?; }
+  const [tooLarge] = store.put(context, "data", "key", strings.Repeat("x", 65537), time.Second);
+  const [badTTL] = store.put(context, "data", "key", "value", 0);
+  const [_, nilContext] = store.get(nil, "data", "key");
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [cancelFailure] = store.remove(canceled, "data", "key");
+  require(tooLarge != nil && badTTL != nil && nilContext != nil && errors.Is(cancelFailure, contextpkg.Canceled) && sampled == sampledBefore, "invalid cache operations reached the clock or ignored cancellation")?;
+  const mismatch = createSQLCacheStoreWithClock(database, backend, 65, clock)?;
+  const [mismatchConfig] = mismatch.configure(context); const [_, mismatchRead] = mismatch.get(context, "data", "key"); const [mismatchWrite] = mismatch.put(context, "data", "key", "changed", time.Second); const [mismatchRemove] = mismatch.remove(context, "data", "binary");
+  require(mismatchConfig != nil && mismatchRead != nil && mismatchWrite != nil && mismatchRemove != nil && sampled == sampledBefore, "cache capacity configuration changed or sampled the clock")?;
+  const preserved = store.get(context, "data", "binary")?; require(preserved.value() == binary, "configuration failure mutated a stored value")?;
+  const [readContext, stopRead] = contextpkg.WithCancel(context);
+  const canceling = createSQLCacheStoreWithClock(database, backend, 64, (): time.Time => { stopRead(); return now; })?;
+  const [_, canceledAfterQuery] = canceling.get(readContext, "data", "binary");
+  require(errors.Is(canceledAfterQuery, contextpkg.Canceled), "cache returned data after observing cancellation during its read")?;
+  const beforeClockErrors = countEntries(database)?;
+  now = time.Unix(-1, 0); const [_, beforeEpoch] = store.get(context, "data", "key");
+  now = time.Unix(0, 9223372036854775807); const [overflow] = store.put(context, "data", "overflow", "value", time.Nanosecond);
+  now = time.Unix(0, 9223372036854775807).Add(time.Nanosecond); const [_, beyondRange] = store.get(context, "data", "key");
+  const afterClockErrors = countEntries(database)?;
+  require(beforeEpoch != nil && overflow != nil && beyondRange != nil && beforeClockErrors == afterClockErrors, "invalid clock/overflow changed storage")?;
+  now = time.Unix(2000000000, 0);
+  other.remove(context, "data", "maximum")?; other.remove(context, "data", "maximum")?; const removed = store.get(context, "data", "maximum")?; require(!removed.found(), "cache removal was not idempotent or shared")?;
+  verifyHTTP(store.adapter())?;
+  if (backend == "sqlite") {
+    const readOnly = openSQLDatabase(context, driver, dsn + "&mode=ro")?; const readStore = createSQLCacheStoreWithClock(readOnly, backend, 64, clock)?;
+    const read = readStore.get(context, "profiles", "cached")?; const [writeDenied] = readStore.configure(context); readOnly.close()?;
+    require(read.found() && writeDenied != nil, "cache read unexpectedly required a writer")?;
+    const ignoreChecks = pool.Exec("PRAGMA ignore_check_constraints=ON")?;
+    const invalidExpiry = pool.Exec("UPDATE kranbelk_sql_cache_entries SET expires_ns=0 WHERE namespace=? AND cache_key=?", bytes.NewBufferString("data").Bytes(), bytes.NewBufferString("binary").Bytes())?;
+    const [_, corruptExpiry] = store.get(context, "data", "binary");
+    const invalidValue = pool.Exec("UPDATE kranbelk_sql_cache_entries SET expires_ns=?,cache_value=? WHERE namespace=? AND cache_key=?", now.Add(time.Hour).UnixNano(), bytes.NewBufferString(strings.Repeat("x", 65537)).Bytes(), bytes.NewBufferString("data").Bytes(), bytes.NewBufferString("binary").Bytes())?;
+    const [_, corruptValue] = store.get(context, "data", "binary");
+    const restoredValue = pool.Exec("UPDATE kranbelk_sql_cache_entries SET cache_value=? WHERE namespace=? AND cache_key=?", raw, bytes.NewBufferString("data").Bytes(), bytes.NewBufferString("binary").Bytes())?;
+    const enforceChecks = pool.Exec("PRAGMA ignore_check_constraints=OFF")?;
+    require(corruptExpiry != nil && corruptValue != nil, "corrupt cache entry was treated as a miss or valid value")?;
+    const before = countEntries(database)?;
+    const trigger = pool.Exec("CREATE TRIGGER cache_block_insert BEFORE INSERT ON kranbelk_sql_cache_entries WHEN NEW.cache_key=X'626c6f636b6564' BEGIN SELECT RAISE(IGNORE); END")?;
+    now = now.Add(2 * time.Hour); const [suppressed] = store.put(context, "data", "blocked", "value", time.Hour); const after = countEntries(database)?;
+    const dropped = pool.Exec("DROP TRIGGER cache_block_insert")?; now = time.Unix(2000000000, 0);
+    require(suppressed != nil && before == after, "suppressed write committed expired-row cleanup")?;
+    const deleteTrigger = pool.Exec("CREATE TRIGGER cache_block_delete BEFORE DELETE ON kranbelk_sql_cache_entries BEGIN SELECT RAISE(IGNORE); END")?;
+    const [suppressedDelete] = store.remove(context, "data", "binary"); const deleteDropped = pool.Exec("DROP TRIGGER cache_block_delete")?;
+    require(suppressedDelete != nil, "suppressed deletion was accepted")?;
+  }
+  if (backend == "mysql" || backend == "mariadb") {
+    const changed = pool.Exec("ALTER TABLE kranbelk_sql_cache_entries ENGINE=MyISAM")?;
+    const [engineConfig] = store.configure(context); const [_, engineRead] = store.get(context, "data", "binary"); const [enginePut] = store.put(context, "data", "new", "value", time.Second); const [engineRemove] = store.remove(context, "data", "binary");
+    const restored = pool.Exec("ALTER TABLE kranbelk_sql_cache_entries ENGINE=InnoDB")?;
+    require(engineConfig != nil && engineRead != nil && enginePut != nil && engineRemove != nil, "nontransactional cache table was accepted")?;
+  }
+  verifyLockedClock(database, peer, context, backend)?;
+  store.close(); store.close(); const [_, closedGet] = store.get(context, "data", "binary"); const [closedPut] = store.put(context, "data", "new", "value", time.Second); const [closedRemove] = store.remove(context, "data", "binary"); const [closedConfig] = store.configure(context);
+  const peerValue = other.get(context, "data", "binary")?; pool.PingContext(context)?;
+  require(closedGet != nil && closedPut != nil && closedRemove != nil && closedConfig != nil && peerValue.value() == binary, "cache close changed shared data or closed its borrowed pool")?;
+  const failedDB = openSQLDatabase(context, driver, dsn)?; const failedStore = createSQLCacheStore(failedDB, backend, 64)?; failedDB.close()?;
+  const [_, backendFailure] = failedStore.get(context, "data", "binary"); require(backendFailure != nil, "closed database was treated as a cache miss")?;
+  fmt.Println("kranbelk SQL cache contracts ok: " + backend); return ok();
+}
+function run(): Result<void> {
+  if (len(os.Args) < 2 || len(os.Args) > 3) { return fail(errors.New("expected exercise, init, put, verify, remove or cleanup")); }
+  const backend = os.Getenv("KRANBELK_SQL_BACKEND"); let dsn = os.Getenv("KRANBELK_SQL_DSN"); let driver: bstring = "sql-cache-sqlite";
+  if (backend == "sqlite") { let native = sqlite.Driver {}; sql.Register(driver, &native); dsn = "file:" + os.Getenv("KRANBELK_CACHE_DB") + "?_pragma=busy_timeout(5000)"; }
+  else if (backend == "postgres") { driver = "sql-cache-postgres"; sql.Register(driver, postgres.GetDefaultDriver()); }
+  else if (backend == "mysql" || backend == "mariadb") { driver = "sql-cache-mysql"; sql.Register(driver, mysql.MySQLDriver {}); }
+  else { return fail(errors.New("unsupported SQL cache test backend")); }
+  if (backend != "sqlite" && !strings.Contains(dsn, "/kranbelk_test")) { return fail(errors.New("SQL cache fixture requires an explicitly disposable kranbelk_test database")); }
+  const context = contextpkg.Background(); const database = openSQLDatabase(context, driver, dsn)?; defer closeDatabase(database);
+  const pool = database.native()?; pool.SetMaxOpenConns(1);
+  const action = os.Args[1];
+  if (action == "exercise") { const peer = openSQLDatabase(context, driver, dsn)?; defer closeDatabase(peer); return exercise(database, peer, context, backend, driver, dsn); }
+  if (action == "cleanup") { dropFixture(database); return ok(); }
+  if (action == "init") { install(database, backend)?; }
+  const store = createSQLCacheStore(database, backend, 5)?;
+  if (action == "init") { return store.configure(context); }
+  if (action == "put") {
+    if (len(os.Args) != 3) { return fail(errors.New("expected one process key")); }
+    const [failure] = store.put(context, "process", os.Args[2], os.Args[2], time.Hour);
+    if (failure == nil) { fmt.Println("stored"); } else if (failure.Error() == "SQL cache capacity exhausted") { fmt.Println("full"); } else { return fail(failure); }
+    return ok();
+  }
+  if (action == "remove") { for (let index = 0; index < 16; index++) { const key = fmt.Sprintf("slot-%d", index); const read = store.get(context, "process", key)?; if (read.found()) { store.remove(context, "process", key)?; return ok(); } } return fail(errors.New("no shared cache entry to remove")); }
+  if (action == "verify") {
+    const count = countEntries(database)?; require(count == 5, "independent writers exceeded shared cache capacity")?;
+    let found = 0; let keys: bstring[] = ["replacement"];
+    for (let index = 0; index < 16; index++) { keys = append(keys, fmt.Sprintf("slot-%d", index)); }
+    for (const key of keys) { const read = store.get(context, "process", key)?; if (read.found()) { require(read.value() == key, "shared value was lost after restart")?; store.put(context, "process", key, key, time.Hour)?; found++; } }
+    require(found == 5, "restarted process did not see all shared cache entries")?;
+    fmt.Println("kranbelk SQL cache process/restart ok: " + backend); return ok();
+  }
+  return fail(errors.New("unknown SQL cache fixture action"));
+}
+function main(): void { const [failure] = run(); if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); } }

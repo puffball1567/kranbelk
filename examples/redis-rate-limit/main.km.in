@@ -1,0 +1,155 @@
+import { Context, RateLimitOptions, createApplication } from "kranbelk";
+import { RedisRateLimitOptions, RedisRateLimitStore, defaultRedisRateLimitOptions, createRedisRateLimitStore } from "github.com/puffball1567/kranbelk/adapters/redis-rate-limit";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go urlpkg from "net/url";
+import go redis from "github.com/redis/go-redis/v9";
+import go strconv from "strconv";
+import go strings from "strings";
+import go time from "time";
+
+// Test-only secret. Production processes load the same protected random secret.
+const secret = "test-only-redis-quota-key-at-least-32-bytes";
+const policy = RateLimitOptions { namespace: "accounts/login", limit: 3, window: time.Hour };
+function require(value: boolean, message: bstring): Result<void> { if (!value) { return fail(errors.New(message)); } return ok(); }
+function checked(failure: error): Result<void> { if (failure != nil) { return fail(failure); } return ok(); }
+function closeStore(store: RedisRateLimitStore): void { const [_] = store.close(); }
+function fixtureOptions(suffix: bstring, capacity: int): RedisRateLimitOptions {
+  let options = defaultRedisRateLimitOptions(os.Getenv("KRANBELK_REDIS_URL"), os.Getenv("KRANBELK_QUOTA_PREFIX") + suffix, capacity, secret);
+  options.allowInsecureTransport = os.Getenv("KRANBELK_REDIS_ALLOW_INSECURE") == "1"; return options;
+}
+function stateKey(options: RedisRateLimitOptions): bstring { return "kranbelk.rate-limit.v1:" + strconv.Itoa(len(options.prefix)) + ":" + options.prefix; }
+function adminClient(): Result<*redis.Client> {
+  const [options, failure] = redis.ParseURL(os.Getenv("KRANBELK_REDIS_URL")); if (failure != nil || options == nil) { return fail(errors.New("invalid fixture URL")); }
+  return ok(redis.NewClient(options));
+}
+function verifyHTTP(store: RedisRateLimitStore): Result<void> {
+  const app = createApplication();
+  app.rateLimit(policy, (context: Context): Result<bstring> => { return ok("private-account@example.test"); }, store.adapter())?;
+  app.get("/protected", (context: Context): void => { context.text(200, "unexpected admission"); });
+  const response = app.testClient().get("/protected")?;
+  require(response.status() == 429 && response.body() == "{\"error\":\"rate_limit_exceeded\"}" && response.header("Cache-Control") == "no-store" && response.header("Retry-After") != "", "Redis HTTP denial did not stop protected work")?;
+  return ok();
+}
+function exercise(): Result<void> {
+  const context = contextpkg.Background(); const options = fixtureOptions("-exercise", 64);
+  const store = createRedisRateLimitStore(options)?; defer closeStore(store);
+  const [_, missing] = store.consume(context, policy, "missing"); require(missing != nil, "consume initialized missing state")?;
+  store.configure(context)?; store.configure(context)?;
+  const other = createRedisRateLimitStore(options)?; defer closeStore(other); other.configure(context)?;
+  for (let index = 0; index < 3; index++) { const admitted = store.consume(context, policy, "private-account@example.test")?; require(admitted.allowed() && admitted.retryAfter() == 0, "Redis lost available budget")?; }
+  const denied = other.consume(context, policy, "private-account@example.test")?; require(!denied.allowed() && denied.retryAfter() > 0 && denied.retryAfter() <= time.Hour, "Redis exceeded its shared budget")?;
+  store.configure(context)?; const unchanged = other.consume(context, policy, "private-account@example.test")?; require(!unchanged.allowed() && unchanged.retryAfter() <= denied.retryAfter(), "configure or denial renewed a budget")?;
+  verifyHTTP(other)?;
+  let changed = policy; changed.limit++;
+  const [_, changedLimit] = store.consume(context, changed, "private-account@example.test"); changed = policy; changed.window++;
+  const [_, changedWindow] = store.consume(context, changed, "private-account@example.test"); require(changedLimit != nil && changedWindow != nil, "active policy changes reset Redis quota")?;
+  const keys: bstring[] = ["Alice", "alice", "Café", "Cafe", "é", "é", "with space", strings.Repeat("k", 512)];
+  const one = RateLimitOptions { namespace: "identity", limit: 1, window: time.Hour };
+  for (const name of keys) { const first = store.consume(context, one, name)?; require(first.allowed(), "Redis folded key identity")?; }
+  for (const name of keys) { const last = other.consume(context, one, name)?; require(!last.allowed(), "Redis lost identity budget")?; }
+  const tupleA = RateLimitOptions { namespace: "a.b", limit: 1, window: time.Hour }; const tupleB = RateLimitOptions { namespace: "a", limit: 1, window: time.Hour };
+  const firstTuple = store.consume(context, tupleA, "c")?; const secondTuple = store.consume(context, tupleB, "b.c")?; require(firstTuple.allowed() && secondTuple.allowed(), "Redis namespace/key tuples collided")?;
+  const admin = adminClient()?; defer admin.Close();
+  const [fields, fieldsError] = admin.HGetAll(context, stateKey(options)).Result(); if (fieldsError != nil) { return fail(fieldsError); }
+  for (const field of fields) { require(!strings.Contains(field, "Alice") && !strings.Contains(field, "private-account"), "Redis persisted a raw identity")?; }
+  const invalidKeys: bstring[] = ["", " padded", "padded ", "control\nkey", strings.Repeat("x", 513)];
+  for (const name of invalidKeys) { const [_, failure] = store.consume(context, policy, name); require(failure != nil, "invalid quota key accepted")?; }
+  let invalidPolicy = policy; invalidPolicy.limit = 1000000001; const [_, invalidLimit] = store.consume(context, invalidPolicy, "invalid");
+  invalidPolicy = policy; invalidPolicy.window = 0; const [_, invalidWindow] = store.consume(context, invalidPolicy, "invalid"); invalidPolicy = policy; invalidPolicy.namespace = "bad space"; const [_, invalidNamespace] = store.consume(context, invalidPolicy, "invalid");
+  const [_, nilContext] = store.consume(nil, policy, "invalid"); const [canceled, cancel] = contextpkg.WithCancel(context); cancel(); const [_, canceledConsume] = store.consume(canceled, policy, "invalid"); const [canceledConfigure] = store.configure(canceled);
+  require(invalidLimit != nil && invalidWindow != nil && invalidNamespace != nil && nilContext != nil && errors.Is(canceledConsume, contextpkg.Canceled) && errors.Is(canceledConfigure, contextpkg.Canceled), "invalid policy or canceled context accepted")?;
+  const capacities: int[] = [0, 10001]; for (const capacity of capacities) { let invalid = options; invalid.capacity = capacity; const [_, failure] = createRedisRateLimitStore(invalid); require(failure != nil, "invalid capacity accepted")?; }
+  let invalid = options; invalid.keySecret = "short"; const [_, shortKey] = createRedisRateLimitStore(invalid); invalid.keySecret = strings.Repeat("x", 1025); const [_, longKey] = createRedisRateLimitStore(invalid); invalid = options; invalid.prefix = "bad*"; const [_, badPrefix] = createRedisRateLimitStore(invalid);
+  require(shortKey != nil && longKey != nil && badPrefix != nil, "invalid Redis quota configuration accepted")?;
+  let conflict = options; conflict.capacity++; const incompatible = createRedisRateLimitStore(conflict)?; defer closeStore(incompatible); const [capacityConflict] = incompatible.configure(context); const [_, consumeConflict] = incompatible.consume(context, policy, "new");
+  conflict = options; conflict.keySecret += "changed"; const rekeyed = createRedisRateLimitStore(conflict)?; defer closeStore(rekeyed); const [keyConflict] = rekeyed.configure(context);
+  require(capacityConflict != nil && consumeConflict != nil && keyConflict != nil, "Redis quota ignored persisted settings")?;
+  let separateOptions = options; separateOptions.prefix += ":v1:1:a"; const separate = createRedisRateLimitStore(separateOptions)?; defer closeStore(separate); separate.configure(context)?;
+  const separated = separate.consume(context, policy, "private-account@example.test")?; require(separated.allowed(), "Redis application prefixes overlapped")?;
+  // Exact decimal arithmetic above 2^53; deadlines come from Redis TIME.
+  const precise = RateLimitOptions { namespace: "precision", limit: 1, window: time.Duration(9007199254740993) };
+  const beforePrecision = admin.Time(context).Result()?;
+  const precisionAllowed = store.consume(context, precise, "long-window")?; const beforeDenial = admin.Time(context).Result()?; const precisionDenied = store.consume(context, precise, "long-window")?; const afterDenial = admin.Time(context).Result()?;
+  require(precisionAllowed.allowed() && !precisionDenied.allowed() && precisionDenied.retryAfter() > 9000000000000000 && precisionDenied.retryAfter() <= precise.window, "Redis rounded a long window")?;
+  const [records, recordsError] = admin.HVals(context, stateKey(options)).Result(); if (recordsError != nil) { return fail(recordsError); }
+  let exactWindow = false; for (const record of records) { if (strings.Contains(record, ":0009007199254740993:")) { exactWindow = true;
+    const pieces = strings.Split(record, ":"); const deadline = strconv.ParseInt(pieces[3], 10, 64)?;
+    require(deadline >= beforePrecision.UnixNano() + int64(precise.window) && deadline <= beforeDenial.UnixNano() + int64(precise.window), "Redis deadline addition lost precision")?;
+    require(int64(precisionDenied.retryAfter()) >= deadline - afterDenial.UnixNano() && int64(precisionDenied.retryAfter()) <= deadline - beforeDenial.UnixNano(), "Redis retry subtraction lost precision")?;
+  } } require(exactWindow, "Redis changed low bits of the window")?;
+  const maximum = RateLimitOptions { namespace: "overflow", limit: 1, window: time.Duration(9223372036854775807) }; const [_, overflow] = store.consume(context, maximum, "key"); require(overflow != nil, "Redis accepted an overflowing expiry")?;
+  const short = RateLimitOptions { namespace: "short", limit: 1, window: 30 * time.Millisecond }; const initial = store.consume(context, short, "key")?; time.Sleep(50 * time.Millisecond); const renewed = store.consume(context, short, "key")?; require(initial.allowed() && renewed.allowed(), "Redis did not renew an expired short window")?;
+  // Caller deadlines include the CONFIG check and script execution.
+  checked(admin.Do(context, "CLIENT", "PAUSE", 1000, "ALL").Err())?;
+  const [deadlineContext, stopDeadline] = contextpkg.WithTimeout(context, 50 * time.Millisecond); defer stopDeadline(); const started = time.Now(); const [_, timedOut] = store.consume(deadlineContext, policy, "timeout");
+  require(timedOut != nil && time.Since(started) < 500 * time.Millisecond, "Redis quota ignored caller deadline")?;
+  store.close()?; store.close()?; const [_, closedConsume] = store.consume(context, policy, "closed"); const [closedConfigure] = store.configure(context); const retained = other.consume(context, policy, "private-account@example.test")?;
+  require(closedConsume != nil && closedConfigure != nil && !retained.allowed(), "Redis close removed budgets or allowed later work")?;
+  fmt.Println("kranbelk Redis rate limit contracts ok"); return ok();
+}
+function corruptState(): Result<void> {
+  const context = contextpkg.Background(); const options = fixtureOptions("-corrupt", 1); const key = stateKey(options);
+  const store = createRedisRateLimitStore(options)?; defer closeStore(store); store.configure(context)?;
+  const first = store.consume(context, policy, "fixture")?; require(first.allowed(), "failed to seed corrupt-state fixture")?;
+  const admin = adminClient()?; defer admin.Close();
+  const [names, namesError] = admin.HKeys(context, key).Result(); if (namesError != nil) { return fail(namesError); }
+  let bucket: bstring = ""; for (const name of names) { if (strings.HasPrefix(name, "b:")) { bucket = name; } } require(bucket != "", "fixture bucket missing")?;
+  const original = admin.HGet(context, key, bucket).Result()?;
+  const malformed: bstring[] = ["bad", "0:3:0000000000000000001:0000000000000000001", "4:3:0000000000000000001:0000000000000000001", "1:3:9223372036854775808:9223372036854775808", "1:3:0000000000000000002:0000000000000000001", strings.Repeat("x", 1000)];
+  for (const record of malformed) { checked(admin.HSet(context, key, bucket, record).Err())?; const [_, failure] = store.consume(context, policy, "fixture"); const [configureFailure] = store.configure(context); const unchanged = admin.HGet(context, key, bucket).Result()?; require(failure != nil && configureFailure != nil && unchanged == record, "corrupt Redis bucket was reset or admitted")?; }
+  checked(admin.HSet(context, key, bucket, original).Err())?;
+  // Full capacity rejects new keys while preserving existing budget.
+  const [_, full] = store.consume(context, policy, "new-key"); const existing = store.consume(context, policy, "fixture")?; require(full != nil && existing.allowed(), "Redis capacity blocked existing budget or admitted a new key")?;
+  checked(admin.HSet(context, key, "unknown", "field").Err())?; const [_, extra] = store.consume(context, policy, "fixture"); require(extra != nil, "unknown or excess Redis fields accepted")?; checked(admin.HDel(context, key, "unknown").Err())?;
+  checked(admin.Expire(context, key, time.Hour).Err())?; const [_, expiring] = store.consume(context, policy, "fixture"); require(expiring != nil, "expiring shared state accepted")?; checked(admin.Persist(context, key).Err())?;
+  // A valid expired bucket frees capacity and permits a new policy.
+  checked(admin.HSet(context, key, bucket, "1:3:0000000000000000001:0000000000000000001").Err())?;
+  const replacement = RateLimitOptions { namespace: "replacement", limit: 1, window: time.Hour }; const replaced = store.consume(context, replacement, "new-key")?; const [length, lengthError] = admin.HLen(context, key).Result(); if (lengthError != nil) { return fail(lengthError); } require(replaced.allowed() && length == 4, "expired Redis bucket did not free bounded capacity")?;
+  // Exact subtraction against a seeded far-future deadline.
+  const [currentNames, currentError] = admin.HKeys(context, key).Result(); if (currentError != nil) { return fail(currentError); } for (const name of currentNames) { if (strings.HasPrefix(name, "b:")) { bucket = name; } }
+  checked(admin.HSet(context, key, bucket, "1:1:0000003600000000000:8000000000000000001").Err())?;
+  const [_, excessiveRetry] = store.consume(context, replacement, "new-key"); require(excessiveRetry != nil, "corrupt deadline exceeded the configured window")?;
+  checked(admin.HDel(context, key, "_keyid").Err())?; const [_, missingSetting] = store.consume(context, replacement, "new-key"); const [missingConfigure] = store.configure(context); require(missingSetting != nil && missingConfigure != nil, "missing Redis settings silently recreated")?;
+  checked(admin.Del(context, key).Err())?; const [_, removed] = store.consume(context, policy, "fixture"); require(removed != nil, "deleted Redis state replenished budget")?;
+  checked(admin.Set(context, key, "wrong-type", 0).Err())?; const [wrongType] = store.configure(context); const [_, wrongConsume] = store.consume(context, policy, "fixture"); require(wrongType != nil && wrongConsume != nil, "wrong Redis state type accepted")?; checked(admin.Del(context, key).Err())?;
+  fmt.Println("kranbelk Redis rate limit corruption/capacity ok"); return ok();
+}
+function checkServerPolicy(): Result<void> {
+  const context = contextpkg.Background(); const options = fixtureOptions("-policy", 1); const store = createRedisRateLimitStore(options)?; defer closeStore(store); store.configure(context)?;
+  const admin = adminClient()?; defer admin.Close();
+  // Only the disposable test server may have its eviction policy changed.
+  checked(admin.ConfigSet(context, "maxmemory-policy", "allkeys-lru").Err())?;
+  const [configureFailure] = store.configure(context); const [_, consumeFailure] = store.consume(context, policy, "fixture");
+  checked(admin.ConfigSet(context, "maxmemory-policy", "noeviction").Err())?;
+  require(configureFailure != nil && consumeFailure != nil, "Redis quota accepted an evicting server")?;
+  checked(admin.ConfigSet(context, "maxmemory", "1").Err())?;
+  const [_, memoryFailure] = store.consume(context, policy, "memory-pressure");
+  checked(admin.ConfigSet(context, "maxmemory", "0").Err())?;
+  require(memoryFailure != nil && strings.Contains(memoryFailure.Error(), "OOM"), "Redis memory exhaustion admitted work")?;
+  const user = options.prefix + "-restricted";
+  checked(admin.Do(context, "ACL", "SETUSER", user, "reset", "on", ">fixture-restricted-password", "~" + stateKey(options), "+@all", "-config").Err())?;
+  const [uri, uriError] = urlpkg.Parse(options.url); if (uriError != nil || uri == nil) { return fail(errors.New("invalid fixture URL")); } uri.User = urlpkg.UserPassword(user, "fixture-restricted-password"); let restrictedOptions = options; restrictedOptions.url = uri.String();
+  const restricted = createRedisRateLimitStore(restrictedOptions)?; defer closeStore(restricted); const [deniedConfigure] = restricted.configure(context); const [_, deniedConsume] = restricted.consume(context, policy, "fixture"); require(deniedConfigure != nil && deniedConsume != nil, "Redis CONFIG permission failure allowed work")?;
+  // Grant only the adapter's commands; EVAL also needs its internal commands.
+  checked(admin.Do(context, "ACL", "SETUSER", user, "-@all", "+auth", "+hello", "+ping", "+config|get", "+eval", "+type", "+pttl", "+hget", "+hlen", "+hgetall", "+hset", "+hdel", "+time").Err())?;
+  restricted.configure(context)?; const allowed = restricted.consume(context, policy, "fixture")?; require(allowed.allowed(), "least-privilege Redis quota ACL failed")?;
+  checked(admin.Do(context, "ACL", "SETUSER", user, "-hset").Err())?; const [_, writeDenied] = restricted.consume(context, policy, "fixture"); require(writeDenied != nil, "Redis script write ACL failure admitted work")?;
+  fmt.Println("kranbelk Redis rate limit eviction/ACL ok"); return ok();
+}
+function run(): Result<void> {
+  if (os.Getenv("KRANBELK_REDIS_URL") == "" || os.Getenv("KRANBELK_QUOTA_PREFIX") == "" || len(os.Args) < 2) { return fail(errors.New("Redis quota fixture requires isolated server, prefix and action")); }
+  const action = os.Args[1];
+  if (action == "exercise") { exercise()?; corruptState()?; checkServerPolicy()?; return ok(); }
+  const context = contextpkg.Background(); let options = fixtureOptions("-process", 1); if (action == "capacity-init" || action == "capacity" || action == "capacity-verify") { options = fixtureOptions("-capacity", 5); }
+  const store = createRedisRateLimitStore(options)?; defer closeStore(store);
+  if (action == "refuse") { const [configuration] = store.configure(context); const [_, consumption] = store.consume(context, policy, "key"); require(configuration != nil && consumption != nil, "untrusted Redis transport admitted work")?; if (os.Getenv("KRANBELK_REDIS_EXPECT_ERROR") == "certificate") { require(strings.Contains(configuration.Error(), "certificate") && strings.Contains(consumption.Error(), "certificate"), "quota refusal did not verify the certificate")?; } fmt.Println("Redis quota transport failure rejected"); return ok(); }
+  if (action == "init" || action == "capacity-init") { return store.configure(context); }
+  if (action == "consume") { const decision = store.consume(context, policy, "private-account@example.test")?; if (decision.allowed()) { fmt.Println("allowed"); } else { fmt.Println("denied"); } return ok(); }
+  if (action == "capacity" && len(os.Args) == 3) { const [decision, failure] = store.consume(context, policy, os.Args[2]); if (failure != nil) { if (!strings.Contains(failure.Error(), "capacity exhausted")) { return fail(failure); } fmt.Println("full"); return ok(); } require(decision.allowed(), "new capacity key was denied")?; fmt.Println("allowed"); return ok(); }
+  if (action == "verify" || action == "capacity-verify") { const admin = adminClient()?; defer admin.Close(); const [length, failure] = admin.HLen(context, stateKey(options)).Result(); if (failure != nil) { return fail(failure); } require(length == int64(options.capacity + 3), "Redis process capacity was exceeded or lost")?; if (action == "verify") { store.configure(context)?; const decision = store.consume(context, policy, "private-account@example.test")?; require(!decision.allowed(), "Redis process restart reset budget")?; verifyHTTP(store)?; } fmt.Println("kranbelk Redis rate limit process/restart ok"); return ok(); }
+  return fail(errors.New("unknown Redis quota fixture action"));
+}
+function main(): void { const [failure] = run(); if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); } }

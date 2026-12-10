@@ -1,0 +1,46 @@
+import go json from "encoding/json";
+import go errors from "errors";
+import go io from "io";
+import go os from "os";
+import go exec from "os/exec";
+import go filepath from "path/filepath";
+import go strings from "strings";
+
+export function frontendBuildCommand(): Result<*exec.Cmd> {
+  return frontendScriptCommand("build", "assets:build");
+}
+
+export function frontendDevelopmentCommand(): Result<*exec.Cmd> {
+  return frontendScriptCommand("dev", "serve --frontend");
+}
+
+function frontendScriptCommand(script: bstring, operation: bstring): Result<*exec.Cmd> {
+  const [directory, directoryError] = os.Lstat("frontend");
+  if (directoryError != nil || !directory.IsDir()) { return fail(errors.New(operation + " requires a regular frontend directory")); }
+  const [metadata, metadataError] = os.Lstat("frontend/package.json");
+  if (metadataError != nil || !metadata.Mode().IsRegular()) { return fail(errors.New(operation + " requires a regular frontend/package.json")); }
+  const [file, openError] = os.Open("frontend/package.json");
+  if (openError != nil) { return fail(errors.New("cannot read frontend/package.json")); }
+  const [contents, readError] = io.ReadAll(io.LimitReader(file, 1048577));
+  const closeError = file.Close();
+  if (readError != nil || closeError != nil || len(contents) > 1048576) { return fail(errors.New("frontend/package.json must be readable and at most 1 MiB")); }
+  let metadataValues = makeMap[bstring, json.RawMessage]();
+  const decodeError = json.Unmarshal(contents, &metadataValues);
+  if (decodeError != nil) { return fail(errors.New("frontend/package.json must contain a JSON object")); }
+  let scripts = makeMap[bstring, json.RawMessage]();
+  const scriptsError = json.Unmarshal(metadataValues["scripts"], &scripts);
+  if (scriptsError != nil) { return fail(errors.New("frontend/package.json must define scripts." + script)); }
+  let build = b"";
+  const buildError = json.Unmarshal(scripts[script], &build);
+  if (buildError != nil || strings.TrimSpace(build) == "") { return fail(errors.New("frontend/package.json must define a nonempty scripts." + script + " command")); }
+  let executable = os.Getenv("KRANBELK_NPM_BINARY");
+  if (executable == "") { executable = "npm"; }
+  const [resolved, resolveError] = exec.LookPath(executable);
+  if (resolveError != nil) { return fail(resolveError); }
+  const [absolute, absoluteError] = filepath.Abs(resolved);
+  if (absoluteError != nil) { return fail(absoluteError); }
+  const command = exec.Command(absolute, "run", script);
+  command.Dir = "frontend";
+  command.Env = os.Environ();
+  return ok(command);
+}

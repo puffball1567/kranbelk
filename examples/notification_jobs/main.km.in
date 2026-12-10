@@ -1,0 +1,92 @@
+import { SQLAfterCommitEvents, SQLDatabase, createFakeJobQueue, createFakeMailTransport, createFakeNotificationChannel, createJobWorker, createNotificationDispatcher, createNotificationTemplate, htmlMailNotificationChannel, createHTMLMailTemplate, notificationDeliveryJob, openSQLDatabase, registerNotificationJobHandler } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go sync from "sync";
+import go sqliteDriver from "modernc.org/sqlite";
+
+let driverOnce = sync.Once {};
+
+function driverName(): bstring {
+  driverOnce.Do((): void => {
+    let driver = sqliteDriver.Driver {};
+    sql.Register("kranbelk-notification-jobs-sqlite", &driver);
+  });
+  return "kranbelk-notification-jobs-sqlite";
+}
+
+function closeDatabase(database: SQLDatabase): void { const [_] = database.close(); }
+
+function run(): Result<void> {
+  const source = os.Getenv("KRANBELK_NOTIFICATION_JOBS_DB");
+  if (source == "") { return fail(errors.New("KRANBELK_NOTIFICATION_JOBS_DB is required")); }
+  const database = openSQLDatabase(contextpkg.Background(), driverName(), source)?;
+  defer closeDatabase(database);
+  const pool = database.native()?;
+  const [_, schemaError] = pool.Exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL)");
+  if (schemaError != nil) { return fail(schemaError); }
+
+  const queue = createFakeJobQueue(4)?;
+  defer queue.close();
+  const mail = createFakeMailTransport();
+  defer mail.close();
+  const audit = createFakeNotificationChannel();
+  defer audit.close();
+  const dispatcher = createNotificationDispatcher();
+  defer dispatcher.close();
+  const mailTemplate = createHTMLMailTemplate("{{title}}", "{{body}}", "<article><h1>{{title}}</h1><p>{{body}}</p></article>")?;
+  const mailChannel = htmlMailNotificationChannel(mail.adapter(), "sender@example.test", mailTemplate)?;
+  dispatcher.register("mail", mailChannel)?;
+  dispatcher.register("audit", audit.adapter())?;
+  const worker = createJobWorker(queue.adapter())?;
+  registerNotificationJobHandler(worker, dispatcher)?;
+  const template = createNotificationTemplate("Note {{id}} saved", "Note {{id}} <draft> is ready to read.")?;
+  let values = makeMap[bstring, bstring]();
+  values["id"] = "42";
+  const notification = template.render("alice@example.test", values)?;
+  const job = notificationDeliveryJob(["audit", "mail"], notification)?;
+
+  const [requestContext, cancelRequest] = contextpkg.WithCancel(contextpkg.Background());
+  defer cancelRequest();
+  database.withTransactionEvents(requestContext, nil,
+    (transaction: *sql.Tx, afterCommit: SQLAfterCommitEvents): Result<void> => {
+      const [_, insertError] = transaction.ExecContext(requestContext,
+        "INSERT INTO notes (id, title) VALUES (?, ?)", 42, "example");
+      if (insertError != nil) { return fail(insertError); }
+      afterCommit.enqueueJob(queue.adapter(), job)?;
+      if (len(queue.enqueued()) != 0) { return fail(errors.New("job was queued before commit")); }
+      return ok();
+    })?;
+  cancelRequest();
+  worker.runOne(contextpkg.Background())?;
+  const messages = mail.messages();
+  if (len(messages) != 1 || messages[0].text != "Note 42 <draft> is ready to read." || messages[0].htmlBody != "<article><h1>Note 42 saved</h1><p>Note 42 &lt;draft&gt; is ready to read.</p></article>") { return fail(errors.New("queued notification did not render escaped HTML and plain text")); }
+  if (len(messages) != 1 || messages[0].subject != "Note 42 saved" || len(audit.notifications()) != 1) {
+    return fail(errors.New("committed notification was not delivered"));
+  }
+
+  const rollback = errors.New("save failed");
+  const [rollbackError] = database.withTransactionEvents(contextpkg.Background(), nil,
+    (transaction: *sql.Tx, afterCommit: SQLAfterCommitEvents): Result<void> => {
+      const [_, insertError] = transaction.ExecContext(contextpkg.Background(),
+        "INSERT INTO notes (id, title) VALUES (?, ?)", 43, "rollback");
+      if (insertError != nil) { return fail(insertError); }
+      afterCommit.enqueueJob(queue.adapter(), job)?;
+      return fail(rollback);
+    });
+  if (!errors.Is(rollbackError, rollback) || len(queue.enqueued()) != 1 || len(mail.messages()) != 1) {
+    return fail(errors.New("rollback unexpectedly queued a notification"));
+  }
+  let count = 0;
+  const countError = pool.QueryRow("SELECT COUNT(*) FROM notes").Scan(&count);
+  if (countError != nil || count != 1) { return fail(errors.New("rollback unexpectedly changed the database")); }
+  fmt.Println("kranbelk notification job integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

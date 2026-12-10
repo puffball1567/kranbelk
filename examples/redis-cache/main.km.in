@@ -1,0 +1,121 @@
+import { Context, CacheStore, createApplication, putCachedJSON, getCachedJSON } from "kranbelk";
+import { RedisCacheStore, RedisCacheOptions, defaultRedisCacheOptions, createRedisCacheStore, createRedisCacheStoreWithClock } from "github.com/puffball1567/kranbelk/adapters/redis-cache";
+import go contextpkg from "context";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go urlpkg from "net/url";
+import go redis from "github.com/redis/go-redis/v9";
+import go strconv from "strconv";
+import go strings from "strings";
+import go time from "time";
+
+function require(value: boolean, message: bstring): Result<void> { if (!value) { return fail(errors.New(message)); } return ok(); }
+function closeStore(store: RedisCacheStore): void { const [_] = store.close(); }
+function decodeName(payload: byte[]): Result<bstring> { let raw: bstring = ""; const failure = encoding.Unmarshal(payload, &raw); if (failure != nil) { return fail(failure); } return ok(raw); }
+function key(prefix: bstring, namespace: bstring, name: bstring): bstring { return "kranbelk.cache.v1:" + strconv.Itoa(len(prefix)) + ":" + prefix + ":" + strconv.Itoa(len(namespace)) + ":" + namespace + name; }
+function fixtureOptions(): RedisCacheOptions { let options = defaultRedisCacheOptions(os.Getenv("KRANBELK_REDIS_URL"), os.Getenv("KRANBELK_CACHE_PREFIX")); options.allowInsecureTransport = os.Getenv("KRANBELK_REDIS_ALLOW_INSECURE") == "1"; return options; }
+function verifyHTTP(cache: CacheStore): Result<void> {
+  const app = createApplication();
+  putCachedJSON<bstring>(cache, contextpkg.Background(), "profiles", "name", "Alice", time.Hour)?;
+  app.getResult("/cached", (context: Context): Result<void> => { const name = getCachedJSON<bstring>(cache, context.requestContext(), "profiles", "name", "guest", decodeName)?; context.text(200, name); return ok(); });
+  const response = app.testClient().get("/cached")?; require(response.status() == 200 && response.body() == "Alice", "Redis cache JSON/HTTP integration failed")?; return ok();
+}
+function exercise(): Result<void> {
+  const context = contextpkg.Background(); let options = fixtureOptions();
+  const [_, nullClock] = createRedisCacheStoreWithClock(options, null); require(nullClock != nil, "missing Redis clock accepted")?;
+  const invalidURLs: bstring[] = ["", "unix:///tmp/redis.sock", "http://localhost:6379", "redis://", "redis://localhost/-1", "rediss://localhost/0?skip_verify=true", "rediss://localhost/0#secret", "rediss://user:secret@localhost/invalid"];
+  for (const url of invalidURLs) { let invalid = defaultRedisCacheOptions(url, options.prefix); invalid.allowInsecureTransport = true; const [_, failure] = createRedisCacheStore(invalid); require(failure != nil && !strings.Contains(failure.Error(), "secret"), "invalid Redis URL accepted or exposed credentials")?; }
+  const [_, insecure] = createRedisCacheStore(defaultRedisCacheOptions("redis://localhost:6379", options.prefix)); require(insecure != nil, "plaintext Redis transport enabled by default")?;
+  const invalidPrefixes: bstring[] = ["", "invalid*", "bad\nprefix", strings.Repeat("x", 129)];
+  for (const prefix of invalidPrefixes) { let invalid = options; invalid.prefix = prefix; const [_, failure] = createRedisCacheStore(invalid); require(failure != nil, "invalid Redis key prefix accepted")?; }
+  let now = time.Unix(2000000000, 0); let sampled = 0;
+  const clock = (): time.Time => { sampled++; return now; };
+  const store = createRedisCacheStoreWithClock(options, clock)?; defer closeStore(store);
+  const other = createRedisCacheStoreWithClock(options, clock)?; defer closeStore(other);
+  store.configure(context)?; other.configure(context)?; require(sampled == 0, "Redis construction/configuration sampled the clock")?;
+  const miss = store.get(context, "data", "absent")?; require(!miss.found(), "Redis missing key became a hit")?;
+  store.put(context, "data", "empty", "", time.Hour)?; const empty = other.get(context, "data", "empty")?; require(empty.found() && empty.value() == "", "Redis empty value was a miss")?;
+  let raw: byte[] = [0, 255, 65, 10]; const binary = bstring(raw);
+  store.put(context, "data", "binary", binary, time.Hour)?; const bytes = other.get(context, "data", "binary")?; require(bytes.found() && bytes.value() == binary, "Redis transformed arbitrary value bytes")?;
+  store.put(context, "data", "maximum", strings.Repeat("x", 65536), time.Hour)?; const maximum = other.get(context, "data", "maximum")?; require(maximum.found() && len(maximum.value()) == 65536, "Redis truncated a 64 KiB value")?;
+  const keys: bstring[] = ["Alice", "alice", "Café", "Cafe", "é", "é", "with space", strings.Repeat("k", 512)];
+  for (const name of keys) { store.put(context, "identity", name, name, time.Hour)?; }
+  for (const name of keys) { const read = other.get(context, "identity", name)?; require(read.found() && read.value() == name, "Redis key identity was folded")?; }
+  store.put(context, "a.b", "c", "first", time.Hour)?; store.put(context, "a", "b.c", "second", time.Hour)?; const tuple = other.get(context, "a.b", "c")?; require(tuple.value() == "first", "Redis namespace/key tuples collided")?;
+  let different = options; different.prefix += ":v1:1:a";
+  const isolated = createRedisCacheStoreWithClock(different, clock)?; defer closeStore(isolated);
+  isolated.put(context, "a", "key", "separate", time.Hour)?; const unrelated = store.get(context, "a", "key")?; require(!unrelated.found(), "Redis application prefixes overlapped")?;
+  const before = sampled;
+  const invalidKeys: bstring[] = ["", " leading", "trailing ", "control\nkey", strings.Repeat("x", 513)];
+  for (const name of invalidKeys) { const [failure] = store.put(context, "data", name, "value", time.Second); require(failure != nil, "invalid Redis key accepted")?; }
+  const [oversized] = store.put(context, "data", "large", strings.Repeat("x", 65537), time.Second); const [invalidTTL] = store.put(context, "data", "ttl", "value", 0);
+  const [_, nilContext] = store.get(nil, "data", "key"); const [canceled, cancel] = contextpkg.WithCancel(context); cancel(); const [canceledWrite] = store.put(canceled, "data", "key", "value", time.Second);
+  require(oversized != nil && invalidTTL != nil && nilContext != nil && errors.Is(canceledWrite, contextpkg.Canceled) && sampled == before, "Redis invalid operations reached their clock or ignored cancellation")?;
+  const [readContext, stopRead] = contextpkg.WithCancel(context);
+  const canceling = createRedisCacheStoreWithClock(options, (): time.Time => { stopRead(); return now; })?; defer closeStore(canceling);
+  const [_, canceledRead] = canceling.get(readContext, "data", "binary"); require(errors.Is(canceledRead, contextpkg.Canceled), "Redis returned data after observed read cancellation")?;
+  const [writeContext, stopWrite] = contextpkg.WithCancel(context);
+  const cancelWriter = createRedisCacheStoreWithClock(options, (): time.Time => { stopWrite(); return now; })?; defer closeStore(cancelWriter);
+  const [canceledByClock] = cancelWriter.put(writeContext, "data", "not-written", "value", time.Hour); const notWritten = store.get(context, "data", "not-written")?;
+  require(errors.Is(canceledByClock, contextpkg.Canceled) && !notWritten.found(), "Redis wrote after observed clock cancellation")?;
+  now = time.Unix(-1, 0); const [beforeEpoch] = store.put(context, "data", "clock", "value", time.Second);
+  now = time.Unix(0, 9223372036854775807); const [overflow] = store.put(context, "data", "clock", "value", time.Nanosecond);
+  require(beforeEpoch != nil && overflow != nil, "Redis accepted an invalid clock or overflowing expiry")?; now = time.Unix(2000000000, 0);
+  const [adminOptions, invalid] = redis.ParseURL(options.url); if (invalid != nil) { return fail(invalid); }
+  const admin = redis.NewClient(adminOptions); defer admin.Close();
+  const recordKey = key(options.prefix, "data", "fixture");
+  const records: bstring[] = [strings.Repeat("x", 70000), "not-a-cache-record", "kranbelk.cache.v1:01\nvalue", "kranbelk.cache.v1:0\nvalue", "kranbelk.cache.v1:9223372036854775808\nvalue", "kranbelk.cache.v1:1\n" + strings.Repeat("x", 65537)];
+  for (const record of records) { const written = admin.Set(context, recordKey, record, time.Hour).Err(); if (written != nil) { return fail(written); } const [_, rejected] = store.get(context, "data", "fixture"); require(rejected != nil, "malformed Redis record became a hit or miss")?; }
+  const deadline: int64 = now.UnixNano() + int64(time.Second);
+  const seeded = admin.Set(context, recordKey, "kranbelk.cache.v1:" + strconv.FormatInt(deadline, 10) + "\nvalue", time.Hour).Err(); if (seeded != nil) { return fail(seeded); }
+  now = now.Add(time.Second - time.Nanosecond); const live = store.get(context, "data", "fixture")?; require(live.found(), "Redis rounded away the last nanosecond")?;
+  now = now.Add(time.Nanosecond); const expired = store.get(context, "data", "fixture")?; require(!expired.found(), "Redis accepted a record at its exact expiry")?;
+  const [physical, existsError] = admin.Exists(context, recordKey).Result(); if (existsError != nil) { return fail(existsError); } require(physical == 1, "Redis fixture physically expired before checking the nanosecond boundary")?;
+  now = time.Unix(2000000000, 0);
+  const wrongTypeKey = key(options.prefix, "data", "wrong-type"); const typed = admin.LPush(context, wrongTypeKey, "value").Err(); if (typed != nil) { return fail(typed); }
+  const [_, wrongType] = store.get(context, "data", "wrong-type"); require(wrongType != nil, "Redis backend type error became a miss")?;
+  const [ttlError] = store.put(context, "data", "millis", "value", time.Second + time.Nanosecond); const [ttl, ttlFailure] = admin.PTTL(context, key(options.prefix, "data", "millis")).Result();
+  require(ttlError == nil && ttlFailure == nil && ttl > 0 && ttl <= 1001 * time.Millisecond, "Redis did not attach a bounded physical TTL")?;
+  now = time.Unix(0, 0); store.put(context, "data", "longest-ttl", "value", time.Duration(9223372036854775807))?;
+  const longest = store.get(context, "data", "longest-ttl")?; require(longest.found(), "Redis millisecond rounding overflowed a valid maximum TTL")?; now = time.Unix(2000000000, 0);
+  const paused = admin.Do(context, "CLIENT", "PAUSE", 1000, "ALL").Err(); if (paused != nil) { return fail(paused); }
+  const [deadlineContext, stopDeadline] = contextpkg.WithTimeout(context, 50 * time.Millisecond); defer stopDeadline();
+  const started = time.Now(); const [_, timedOut] = store.get(deadlineContext, "data", "empty");
+  require(timedOut != nil && time.Since(started) < 500 * time.Millisecond, "Redis read did not honor its caller deadline")?;
+  store.remove(context, "data", "binary")?; store.remove(context, "data", "binary")?; const removed = other.get(context, "data", "binary")?; require(!removed.found(), "Redis removal was not shared or idempotent")?;
+  verifyHTTP(store.adapter())?;
+  const readerName = options.prefix + "-reader";
+  const acl = admin.Do(context, "ACL", "SETUSER", readerName, "reset", "on", ">fixture-reader-password", "~kranbelk.cache.v1:" + strconv.Itoa(len(options.prefix)) + ":" + options.prefix + ":*", "+@read", "+@connection", "+eval_ro").Err(); if (acl != nil) { return fail(acl); }
+  const [parsedURL, parseError] = urlpkg.Parse(options.url); if (parseError != nil || parsedURL == nil) { return fail(errors.New("invalid fixture URL")); }
+  parsedURL.User = urlpkg.UserPassword(readerName, "fixture-reader-password");
+  let readOptions = options; readOptions.url = parsedURL.String();
+  const reader = createRedisCacheStoreWithClock(readOptions, clock)?; defer closeStore(reader);
+  reader.configure(context)?; const allowedRead = reader.get(context, "data", "empty")?;
+  const [deniedPut] = reader.put(context, "data", "empty", "changed", time.Hour); const [deniedRemove] = reader.remove(context, "data", "empty");
+  require(allowedRead.found() && deniedPut != nil && deniedRemove != nil, "Redis ACL failures were ignored or read-only access failed")?;
+  parsedURL.User = urlpkg.UserPassword(readerName, "wrong-fixture-password"); readOptions.url = parsedURL.String();
+  const unauthorized = createRedisCacheStore(readOptions)?; defer closeStore(unauthorized);
+  const [deniedConfigure] = unauthorized.configure(context); const [_, deniedGet] = unauthorized.get(context, "data", "empty"); require(deniedConfigure != nil && deniedGet != nil, "Redis authentication failure became a miss")?;
+  store.close()?; store.close()?; const [_, closedRead] = store.get(context, "data", "empty"); const [closedPut] = store.put(context, "data", "empty", "changed", time.Hour); const [closedRemove] = store.remove(context, "data", "empty"); const [closedConfigure] = store.configure(context);
+  const retained = other.get(context, "data", "empty")?; require(closedRead != nil && closedPut != nil && closedRemove != nil && closedConfigure != nil && retained.found(), "Redis close removed shared keys or allowed later work")?;
+  fmt.Println("kranbelk Redis cache contracts ok"); return ok();
+}
+function run(): Result<void> {
+  if (os.Getenv("KRANBELK_REDIS_URL") == "" || os.Getenv("KRANBELK_CACHE_PREFIX") == "") { return fail(errors.New("Redis fixture requires its isolated server and prefix")); }
+  if (len(os.Args) < 2) { return fail(errors.New("expected Redis cache fixture action")); }
+  const action = os.Args[1]; if (action == "exercise") { return exercise(); }
+  if (action == "refuse") {
+    const refused = createRedisCacheStore(fixtureOptions())?; defer closeStore(refused);
+    const [configureError] = refused.configure(contextpkg.Background()); const [_, readError] = refused.get(contextpkg.Background(), "data", "key");
+    require(configureError != nil && readError != nil, "untrusted Redis transport became a successful configuration or miss")?;
+    if (os.Getenv("KRANBELK_REDIS_EXPECT_ERROR") == "certificate") { require(strings.Contains(configureError.Error(), "certificate") && strings.Contains(readError.Error(), "certificate"), "Redis refusal did not verify the certificate")?; }
+    fmt.Println("Redis cache transport failure rejected"); return ok();
+  }
+  const store = createRedisCacheStore(fixtureOptions())?; defer closeStore(store); const context = contextpkg.Background();
+  if (action == "put" && len(os.Args) == 3) { store.put(context, "process", os.Args[2], os.Args[2], time.Hour)?; return ok(); }
+  if (action == "verify") { for (let index = 0; index < 16; index++) { const name = fmt.Sprintf("slot-%d", index); const read = store.get(context, "process", name)?; require(read.found() && read.value() == name, "Redis value lost across process boundaries")?; } fmt.Println("kranbelk Redis cache process/restart ok"); return ok(); }
+  return fail(errors.New("unknown Redis cache fixture action"));
+}
+function main(): void { const [failure] = run(); if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); } }

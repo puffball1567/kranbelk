@@ -1,0 +1,15 @@
+{{define "body"}}<main>
+<p><a href="{{.ListURL}}">Notes</a></p>
+<h1>{{.Title}}</h1>
+{{if .Notice}}<p role="status">{{.Notice}}</p>{{end}}
+{{if .Error}}<p role="alert">{{.Error}}</p>{{end}}
+<p>Version {{.Version}}</p>
+{{if .EditURL}}<p><a href="{{.EditURL}}">Edit note</a></p>{{end}}
+{{if .DeleteURL}}
+<form method="post" action="{{.DeleteURL}}">
+  <input type="hidden" name="_token" value="{{.CsrfToken}}">
+  <input type="hidden" name="Version" value="{{.Version}}">
+  <button type="submit">Delete</button>
+</form>
+{{end}}
+</main>{{end}}

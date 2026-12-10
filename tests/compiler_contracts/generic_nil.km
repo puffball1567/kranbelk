@@ -1,0 +1,16 @@
+import go reflect from "reflect";
+
+// Negative control: generic reflect.ValueOf still exposes capabilities.
+// safe_generic_observations.km verifies inspectNil, including typed nils.
+function isNil<T>(value: T): boolean {
+  const inspected = reflect.ValueOf(value);
+  if (!inspected.IsValid()) { return true; }
+  const kind = inspected.Kind();
+  if (kind == reflect.Pointer || kind == reflect.Interface || kind == reflect.Map ||
+      kind == reflect.Slice || kind == reflect.Chan || kind == reflect.Func) {
+    return inspected.IsNil();
+  }
+  return false;
+}
+
+function main(): void {}

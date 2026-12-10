@@ -1,0 +1,75 @@
+// Isolated loopback fixture. Its credential and controls are test-only.
+import { Context, DevelopmentErrorDetails, RequestLog, RequestProfileHTTPOptions, createApplication, createDevelopmentErrorPage, createRequestProfiler, defaultDevelopmentErrorPageOptions, defaultRequestProfilerOptions, defaultServerOptions } from "../../kranbelk";
+import go errors from "errors";
+import go atomic from "sync/atomic";
+import go fmt from "fmt";
+import go net from "net";
+import go os from "os";
+import go strings from "strings";
+
+function run(): Result<void> {
+  let options = defaultRequestProfilerOptions();
+  options.enabled = true; options.environment = "development"; options.capacity = 8;
+  const profiler = createRequestProfiler(options)?;
+  defer profiler.close();
+  const app = createApplication();
+  app.profileRequests(profiler)?;
+  let errorOptions = defaultDevelopmentErrorPageOptions();
+  errorOptions.enabled = true; errorOptions.environment = "development";
+  const errorPage = createDevelopmentErrorPage(errorOptions,
+    (context: Context): Result<boolean> => {
+      const [value, cookieError] = context.cookie("profile-browser-test");
+      return ok(cookieError == nil && value == "fixture-only");
+    }, (failure: error): Result<DevelopmentErrorDetails> => {
+      return ok(DevelopmentErrorDetails {
+        title: "Order save failed", message: "</pre><img src=x onerror=\"window.__errorXSS=1\">", hint: "Check the configured database.",
+      });
+    })?;
+  defer errorPage.close();
+  app.onError(errorPage.handle);
+  let mode = atomic.Int64 {};
+  let authorizations = atomic.Int64 {};
+  let targets = atomic.Int64 {};
+  app.use((context: Context): void => {
+    if (strings.HasPrefix(context.path(), "/_test/")) { context.native().Set("kranbelk.profile_inspector", true); }
+    context.next();
+  });
+  const inspector = profiler.handlerWithOptions(RequestProfileHTTPOptions { refreshSeconds: 2 },
+    (context: Context): Result<boolean> => {
+      authorizations.Add(1);
+      const [value, cookieError] = context.cookie("profile-browser-test");
+      if (cookieError != nil || value != "fixture-only") { return ok(false); }
+      if (mode.Load() == 1) { context.native().Redirect(302, "/_test/target"); context.abort(); return ok(false); }
+      if (mode.Load() == 2) {
+        context.setHeader("Content-Type", "text/html; charset=utf-8"); context.text(200, "private-login-page");
+      }
+      return ok(true);
+    })?;
+  app.getResult("/profile", inspector);
+  app.getNamedResult("orders.failure", "/error/:id", (context: Context): Result<void> => { return fail(errors.New("private-driver-error")); })?;
+  app.get("/_test/state", (context: Context): void => {
+    context.json(200, { samples: len(profiler.snapshot()), authorizations: authorizations.Load(), targets: targets.Load() });
+  });
+  app.post("/_test/record", (context: Context): void => {
+    profiler.record(RequestLog {
+      requestID: "private-request-id", method: "GET", route: "</script><img src=x onerror=\"window.__xss=1\">",
+      routeName: "orders.show", status: 200, bytes: 0, duration: 0, errorCount: 0, deadlineExceeded: false, canceled: false,
+    });
+    context.status(204);
+  });
+  app.post("/_test/close", (context: Context): void => { profiler.close(); context.status(204); });
+  app.post("/_test/close-errors", (context: Context): void => { errorPage.close(); context.status(204); });
+  app.post("/_test/redirect", (context: Context): void => { mode.Store(1); context.status(204); });
+  app.post("/_test/unexpected", (context: Context): void => { mode.Store(2); context.status(204); });
+  app.post("/_test/reset", (context: Context): void => { mode.Store(0); context.status(204); });
+  app.get("/_test/target", (context: Context): void => { targets.Add(1); context.text(200, "private-redirect-target"); });
+  const listener = net.Listen("tcp", "127.0.0.1:0")?;
+  defer listener.Close();
+  fmt.Println("PROFILE_ADDRESS " + listener.Addr().String());
+  const server = app.server(defaultServerOptions(listener.Addr().String()))?;
+  return server.serve(listener);
+}
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure); os.Exit(1); }
+}

@@ -1,0 +1,8 @@
+[project]
+name = "kranbelk-external-consumer"
+version = "0.1.0"
+go-module = "example.com/kranbelk-external-consumer"
+go-version = "1.25"
+
+[target]
+cgo = "disabled"

@@ -1,0 +1,201 @@
+import { Application, AuthenticationOptions, Container, Context, EventDispatcher, EventKey, JobQueue, Kernel, Notification, PrincipalKey, ServiceKey, ServiceProvider, ServiceResolver, enqueueJob, notificationDeliveryJob, principalFromContext, IdempotencyRequest, IdempotencyTransaction, runIdempotent, sqlDialect, validatedJSONRequest } from "kranbelk";
+import { CreateReportRequest, inputCreateReportRequest } from "./requests/create_report_request";
+import { ormKey } from "./database";
+import { Database, databaseSessionKey, databaseCommitted, databaseDeliveryFailed } from "./database_scope";
+import { ReportSubmissions, SubmissionReceipt, validSubmissionKey, reportSubmissionConflict } from "./report_submissions";
+import { Report } from "./entities/report";
+import { ReportAudit } from "./entities/report_audit";
+import { ReportRepository, ReportRepositoryKey, provideReportRepository } from "./repositories/report_repository";
+import { ReportAuditRepository, ReportAuditRepositoryKey, provideReportAuditRepository } from "./repositories/report_audit_repository";
+import go contextpkg from "context";
+import go errors from "errors";
+import go gorm from "gorm.io/gorm";
+import go strings from "strings";
+import go time from "time";
+import go utf8 from "unicode/utf8";
+
+export class WorkflowUser {
+  constructor(public subject: bstring, public email: bstring, public canCreate: boolean) {}
+}
+export const workflowUserKey = PrincipalKey<WorkflowUser> { name: "workflow.user" };
+export const currentUserKey = ServiceKey<WorkflowUser> { name: "workflow.current-user" };
+
+export struct InputIssue { public field: bstring; public code: bstring; }
+export struct ReportCreated { public reportID: uint64; public owner: bstring; public at: time.Time; }
+export const reportCreatedKey = EventKey<ReportCreated> { name: "workflow.report-created" };
+export struct Submission { public id: uint64; public queued: boolean; }
+
+export class ReportService {
+  constructor(private reports: ReportRepository, private audits: ReportAuditRepository,
+      private database: Database, private submissions: ReportSubmissions, private jobs: JobQueue, private events: EventDispatcher,
+      private clock: () => time.Time) {}
+
+  public function owned(user: WorkflowUser, id: uint64): Result<Report | null> {
+    const [report, failure] = this.reports.findByID(id);
+    if (failure != nil) {
+      if (errors.Is(failure, gorm.ErrRecordNotFound)) { return ok(null); }
+      return fail(failure);
+    }
+    if (report.ownerID != user.subject) { return ok(null); }
+    return ok(report);
+  }
+
+  private function persist(user: WorkflowUser, input: CreateReportRequest): Result<Report> {
+    const report = new Report();
+    report.ownerID = user.subject;
+    report.recipient = user.email;
+    report.title = bstring(input.title);
+    const saved = this.reports.save(report)?;
+    const event = ReportCreated { reportID: saved.id, owner: user.subject, at: this.clock() };
+    const notification = new Notification(saved.recipient, "Report " + saved.title, "Your report is ready.");
+    const job = notificationDeliveryJob(["mail"], notification)?;
+    // Repositories share the scoped transaction; no transaction argument is needed.
+    this.database.afterCommit((): Result<void> => {
+      this.events.dispatch<ReportCreated>(this.database.context(), reportCreatedKey, event)?;
+      return enqueueJob(this.jobs, this.database.context(), job);
+    })?;
+    const audit = new ReportAudit();
+    audit.reportID = saved.id;
+    audit.title = saved.title;
+    const recorded = this.audits.save(audit)?;
+    return ok(saved);
+  }
+
+  public function create(user: WorkflowUser, input: CreateReportRequest): Result<Submission> {
+    let id: uint64 = 0;
+    const [failure] = this.database.transaction((): Result<void> => {
+      const saved = this.persist(user, input)?;
+      id = saved.id;
+      return ok();
+    });
+    if (failure != nil) {
+      if (databaseCommitted(failure) && databaseDeliveryFailed(failure)) {
+        return ok(Submission { id: id, queued: false });
+      }
+      return fail(failure);
+    }
+    return ok(Submission { id: id, queued: true });
+  }
+
+  public function submission(user: WorkflowUser, key: bstring): Result<SubmissionReceipt | null> {
+    if (!validSubmissionKey(key)) { return fail(errors.New("invalid submission key")); }
+    return this.submissions.find(user.subject, key);
+  }
+
+  public function createOnce(user: WorkflowUser, input: CreateReportRequest, key: bstring): Result<SubmissionReceipt> {
+    const request = IdempotencyRequest {
+      operation: "reports.create", subject: user.subject, key: key, input: bstring(input.title),
+    };
+    const transaction = IdempotencyTransaction { run: (work: () => Result<void>): Result<void> => { return this.database.transaction(work); }, committed: databaseCommitted };
+    const result = runIdempotent<uint64>(request, this.submissions.adapter(this.clock), transaction,
+      (): Result<uint64> => {
+        const report = this.persist(user, input)?;
+        return ok(report.id);
+      })?;
+    let delivery: bstring = "queued";
+    if (result.afterCommitError != nil) {
+      if (!databaseDeliveryFailed(result.afterCommitError)) { return fail(result.afterCommitError); }
+      delivery = "pending";
+    }
+    if (result.replayed) { delivery = "unknown"; }
+    return ok(new SubmissionReceipt(result.value, bstring(input.title), delivery));
+  }
+}
+export const reportServiceKey = ServiceKey<ReportService> { name: "workflow.report-service" };
+
+export function configureReportServices(kernel: Kernel, jobs: JobQueue, events: EventDispatcher, clock: () => time.Time): Result<void> {
+  if (events == nil || clock == nil || jobs.enqueue == nil) { return fail(errors.New("workflow configuration is incomplete")); }
+  kernel.add(provideReportRepository(ormKey))?;
+  kernel.add(provideReportAuditRepository(ormKey))?;
+  return kernel.add(ServiceProvider {
+    name: "workflow.services",
+    register: (container: Container): Result<void> => {
+      container.scoped<WorkflowUser>(currentUserKey, nil, (services: ServiceResolver): Result<WorkflowUser> => {
+        return principalFromContext<WorkflowUser>(services.context(), workflowUserKey);
+      })?;
+      return container.scoped<ReportService>(reportServiceKey,
+        [ReportRepositoryKey.name, ReportAuditRepositoryKey.name, databaseSessionKey.name, ormKey.name],
+        (services: ServiceResolver): Result<ReportService> => {
+          const reports = services.get(ReportRepositoryKey)?;
+          const audits = services.get(ReportAuditRepositoryKey)?;
+          const database = services.get(databaseSessionKey)?;
+          const orm = services.get(ormKey)?;
+          const dialect = sqlDialect(orm.Dialector.Name())?;
+          return ok(new ReportService(reports, audits, database, new ReportSubmissions(database, dialect), jobs, events, clock));
+        });
+    },
+    boot: null,
+    shutdown: null,
+  });
+}
+
+export function normalizeReportTitle(value: string): Result<string> {
+  return string(strings.TrimSpace(bstring(value)));
+}
+
+export function reportTitleIssues(value: string): InputIssue[] {
+  if (len(value) == 0 || len(value) > 256 || utf8.RuneCountInString(bstring(value)) > 80) {
+    return [InputIssue { field: "title", code: "invalid_length" }];
+  }
+  return [];
+}
+
+export function configureWorkflow(kernel: Kernel, verify: (context: Context) => Result<WorkflowUser>,
+    jobs: JobQueue, events: EventDispatcher, clock: () => time.Time): Result<void> {
+  if (verify == nil) { return fail(errors.New("workflow verifier is required")); }
+  configureReportServices(kernel, jobs, events, clock)?;
+  return kernel.add(ServiceProvider {
+    name: "workflow.api",
+    register: null,
+    boot: (app: Application, services: ServiceResolver, context: contextpkg.Context): Result<void> => {
+      const routes = app.group("/api");
+      routes.limitBody(4096)?;
+      routes.use((context: Context): void => { context.setHeader("Cache-Control", "no-store"); context.next(); });
+      const options = AuthenticationOptions { challenge: "Bearer" };
+      routes.authenticate<WorkflowUser>(workflowUserKey, options, verify)?;
+      routes.authorize<WorkflowUser>(workflowUserKey, options, (context: Context, user: WorkflowUser): Result<boolean> => { return ok(user.canCreate); })?;
+      const handler = validatedJSONRequest<CreateReportRequest, InputIssue>(inputCreateReportRequest(),
+        (context: Context, value: CreateReportRequest): Result<InputIssue[]> => {
+          // Normalization is an application decision, separate from transport typing.
+          const title = normalizeReportTitle(value.title)?;
+          value.title = title;
+          return ok(reportTitleIssues(value.title));
+        },
+        (context: Context, value: CreateReportRequest): Result<void> => {
+          const scope = context.services()?;
+          const user = scope.get(currentUserKey)?;
+          const service = scope.get(reportServiceKey)?;
+          const keys = context.native().Request.Header.Values("Idempotency-Key");
+          if (len(keys) > 0) {
+            if (len(keys) != 1 || !validSubmissionKey(keys[0])) { context.json(400, { error: "invalid_submission_key" }); return ok(); }
+            const [result, failure] = service.createOnce(user, value, keys[0]);
+            if (errors.Is(failure, reportSubmissionConflict())) { context.json(409, { error: "submission_conflict" }); return ok(); }
+            if (failure != nil) { return fail(failure); }
+            let status = 201;
+            if (result.delivery == "pending") { status = 202; }
+            if (result.delivery == "unknown") { status = 200; }
+            context.json(status, { id: result.id, delivery: result.delivery });
+            return ok();
+          }
+          const result = service.create(user, value)?;
+          if (result.queued) { context.json(201, { id: result.id, delivery: "queued" }); }
+          else { context.json(202, { id: result.id, delivery: "pending" }); }
+          return ok();
+        })?;
+      routes.postResult("/reports", handler);
+      routes.getResult("/report-submissions/:key", (context: Context): Result<void> => {
+        const key = context.param("key");
+        if (!validSubmissionKey(key)) { context.status(404); return ok(); }
+        const scope = context.services()?;
+        const user = scope.get(currentUserKey)?;
+        const service = scope.get(reportServiceKey)?;
+        const result = service.submission(user, key)?;
+        if (result == null) { context.status(404); return ok(); }
+        context.json(200, { id: result.id, delivery: "unknown" });
+        return ok();
+      });
+      return ok();
+    },
+    shutdown: null,
+  });
+}

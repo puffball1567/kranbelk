@@ -1,0 +1,136 @@
+import { Database } from "./database_scope";
+import { SQLDatabase, SQLDialect, IdempotencyStore, idempotencyConflict, validIdempotencyKey } from "kranbelk";
+import go contextpkg from "context";
+import go random from "crypto/rand";
+import go sql from "database/sql";
+import go errors from "errors";
+import go time from "time";
+
+export function validSubmissionKey(key: bstring): boolean { return validIdempotencyKey(key); }
+export function reportSubmissionConflict(): error { return idempotencyConflict(); }
+
+export struct SubmissionClaim { public fresh: boolean; public id: uint64; }
+export class SubmissionReceipt {
+  constructor(public id: uint64, public title: bstring, public delivery: bstring) {}
+}
+
+// Every call resolves the same scoped transaction
+// as the generated Entity repositories; business code never passes a tx.
+export class ReportSubmissions {
+  constructor(private database: Database, private dialect: SQLDialect) {}
+
+  public function adapter(clock: () => time.Time): IdempotencyStore<uint64> {
+    return IdempotencyStore<uint64> {
+      operation: "reports.create",
+      claim: (subject: bstring, key: bstring, input: bstring): Result<boolean> => {
+        const claim = this.claim(subject, key, input)?;
+        return ok(claim.fresh);
+      },
+      load: (subject: bstring, key: bstring): Result<uint64> => {
+        const receipt = this.find(subject, key)?;
+        if (receipt == null) { return fail(errors.New("submission receipt disappeared")); }
+        return ok(receipt.id);
+      },
+      complete: (subject: bstring, key: bstring, id: uint64): Result<void> => {
+        return this.complete(subject, key, id, clock());
+      },
+    };
+  }
+
+  public function find(owner: bstring, key: bstring): Result<SubmissionReceipt | null> {
+    let id: uint64 = 0; let title = b"";
+    const query = this.dialect.selectStatement("workflow_report_submissions", ["report_id", "title"], ["owner_id", "operation_key"])?;
+    const failure = this.database.connection().QueryRowContext(this.database.context(), query, owner, key).Scan(&id, &title);
+    if (errors.Is(failure, sql.ErrNoRows)) { return ok(null); }
+    if (failure != nil) { return fail(failure); }
+    if (id == 0) { return fail(errors.New("submission receipt is incomplete")); }
+    return ok(new SubmissionReceipt(id, title, "unknown"));
+  }
+
+  private function mysqlFamily(): boolean {
+    return this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb";
+  }
+
+  private function replay(id: uint64, savedTitle: bstring, title: bstring): Result<SubmissionClaim> {
+    if (id == 0) { return fail(errors.New("submission receipt is incomplete")); }
+    if (savedTitle != title) { return fail(idempotencyConflict()); }
+    return ok(SubmissionClaim { fresh: false, id: id });
+  }
+
+  private function claimMySQL(owner: bstring, key: bstring, title: bstring): Result<SubmissionClaim> {
+    const token = random.Text();
+    const connection = this.database.connection();
+    const context = this.database.context();
+    // A no-op update locks the winning row. Its affected-row count varies with
+    // CLIENT_FOUND_ROWS, so only the token written by this attempt proves a new claim.
+    const inserted = connection.ExecContext(context,
+      "INSERT INTO workflow_report_submissions (owner_id, operation_key, title, claim_token) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE operation_key = operation_key",
+      owner, key, title, token)?;
+    let id: uint64 = 0;
+    let savedTitle = b"";
+    let savedToken = b"";
+    const failure = connection.QueryRowContext(context,
+      "SELECT COALESCE(report_id, 0), title, COALESCE(claim_token, '') FROM workflow_report_submissions WHERE owner_id = ? AND operation_key = ? FOR UPDATE",
+      owner, key).Scan(&id, &savedTitle, &savedToken);
+    if (failure != nil) { return fail(failure); }
+    if (id == 0 && savedToken == token) { return ok(SubmissionClaim { fresh: true, id: 0 }); }
+    return this.replay(id, savedTitle, title);
+  }
+
+  // Make the claim the first database statement in the managed transaction.
+  public function claim(owner: bstring, key: bstring, title: bstring): Result<SubmissionClaim> {
+    if (this.mysqlFamily()) { return this.claimMySQL(owner, key, title); }
+    const insert = this.dialect.insertStatement("workflow_report_submissions", ["owner_id", "operation_key", "title"])?;
+    const result = this.database.connection().ExecContext(this.database.context(),
+      insert + " ON CONFLICT(owner_id, operation_key) DO NOTHING", owner, key, title)?;
+    const affected = result.RowsAffected()?;
+    if (affected == 1) { return ok(SubmissionClaim { fresh: true, id: 0 }); }
+    if (affected != 0) { return fail(errors.New("submission claim affected unexpected rows")); }
+    const receipt = this.find(owner, key)?;
+    if (receipt == null) { return fail(errors.New("submission receipt disappeared")); }
+    return this.replay(receipt.id, receipt.title, title);
+  }
+
+  public function complete(owner: bstring, key: bstring, id: uint64, completed: time.Time): Result<void> {
+    if (id == 0) { return fail(errors.New("submission requires a saved report")); }
+    let update = this.dialect.updateStatement("workflow_report_submissions", ["report_id", "completed_at_ms"], ["owner_id", "operation_key"])?;
+    if (this.mysqlFamily()) {
+      update = "UPDATE workflow_report_submissions SET report_id = ?, completed_at_ms = ?, claim_token = NULL WHERE owner_id = ? AND operation_key = ?";
+    }
+    const result = this.database.connection().ExecContext(this.database.context(), update + " AND report_id IS NULL",
+      id, completed.UnixMilli(), owner, key)?;
+    const affected = result.RowsAffected()?;
+    if (affected != 1) { return fail(errors.New("submission completion lost its claim")); }
+    return ok();
+  }
+}
+
+// Run one bounded maintenance batch from an application job or command.
+export function pruneReportSubmissionsBefore(database: SQLDatabase, dialect: SQLDialect,
+    context: contextpkg.Context, cutoff: time.Time, limit: int): Result<int64> {
+  if (database == nil || dialect == nil || context == nil || cutoff.IsZero()) {
+    return fail(errors.New("submission prune requires a database, dialect, context and cutoff"));
+  }
+  if (limit < 1 || limit > 1000) {
+    return fail(errors.New("submission prune limit must be between 1 and 1000"));
+  }
+  const pool = database.native()?;
+  const cutoffMarker = dialect.placeholder(1)?;
+  const limitMarker = dialect.placeholder(2)?;
+  const eligible = "report_id IS NOT NULL AND completed_at_ms < " + cutoffMarker;
+  const ordered = " ORDER BY completed_at_ms, owner_id, operation_key LIMIT " + limitMarker;
+  let query = "DELETE FROM workflow_report_submissions WHERE " + eligible + ordered;
+  if (dialect.backend() == "postgres" || dialect.backend() == "sqlite") {
+    // Match the chosen receipt and its completion time so a reused key cannot
+    // be deleted using the earlier receipt's identity.
+    const columns = "owner_id, operation_key, report_id, completed_at_ms";
+    query = "DELETE FROM workflow_report_submissions WHERE (" + columns + ") IN (SELECT " + columns +
+      " FROM workflow_report_submissions WHERE " + eligible + ordered + ")";
+  }
+  const result = pool.ExecContext(context, query, cutoff.UnixMilli(), limit)?;
+  const removed = result.RowsAffected()?;
+  if (removed < 0 || removed > int64(limit)) {
+    return fail(errors.New("submission prune returned an invalid deletion count"));
+  }
+  return ok(removed);
+}

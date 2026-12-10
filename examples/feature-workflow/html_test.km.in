@@ -1,0 +1,295 @@
+import { applySubmissionRetention } from "./submission_schema";
+import { Context, MailMessage, SessionFlashRead, SessionFlashStore, SQLDatabase, SQLTestDatabase, Kernel, SQLTestMigration, TestResponse, TestClient, authenticationRequired, createApplication, createKernel, createSQLiteTestDatabase, createFakeClock, createFakeEventDispatcher, createFakeJobQueue, createFakeMailTransport, createJobWorker, createMemorySessionStore, createSessionManager, createNotificationDispatcher, defaultSessionOptions, mailNotificationChannel, registerNotificationJobHandler } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import { databaseKey } from "../app/database";
+import { WorkflowUser, ReportCreated, reportCreatedKey, configureReportServices } from "../app/workflow";
+import { configureReportForms } from "../app/report_forms";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go regexp from "regexp";
+import go strconv from "strconv";
+import go strings from "strings";
+import go time from "time";
+import go url from "net/url";
+import go sqlite from "modernc.org/sqlite";
+
+function token(response: TestResponse): Result<bstring> {
+  const match = regexp.MustCompile("name=\"_token\" value=\"([A-Za-z0-9_-]{26,128})\"").FindStringSubmatch(response.body());
+  if (response.status() != 200 || len(match) != 2) { return fail(errors.New("report form did not expose a CSRF token")); }
+  return ok(match[1]);
+}
+function form(client: TestClient): Result<TestResponse> {
+  const start = client.get("/reports/new")?;
+  if (start.status() != 303 || !strings.HasPrefix(start.header("Location"), "/reports/new?submission=")) { return fail(errors.New("new form did not allocate a pending-key URL")); }
+  return client.get(start.header("Location"));
+}
+function submissionKey(response: TestResponse): Result<bstring> {
+  const match = regexp.MustCompile("name=\"submissionKey\" value=\"([A-Za-z0-9_-]{16,64})\"").FindStringSubmatch(response.body());
+  if (response.status() != 200 || len(match) != 2) { return fail(errors.New("report form did not expose its submission key")); }
+  return ok(match[1]);
+}
+function formPath(key: bstring): bstring { return "/reports/new?submission=" + url.QueryEscape(key); }
+function body(token: bstring, key: bstring, title: bstring): bstring {
+  return "_token=" + url.QueryEscape(token) + "&submissionKey=" + url.QueryEscape(key) + "&title=" + url.QueryEscape(title);
+}
+function savedID(response: TestResponse): Result<uint64> {
+  const path = response.header("Location");
+  if (response.status() != 303 || !strings.HasPrefix(path, "/reports/")) { return fail(errors.New("saved report did not redirect to its receipt")); }
+  const id = strconv.ParseUint(path[len("/reports/"):], 10, 64)?;
+  return ok(id);
+}
+function counts(database: SQLDatabase, expected: int): Result<void> {
+  const pool = database.native()?;
+  let reports = 0; let audits = 0; let receipts = 0; let completed = 0;
+  const reportError = pool.QueryRow("SELECT COUNT(*) FROM workflow_reports").Scan(&reports);
+  const auditError = pool.QueryRow("SELECT COUNT(*) FROM workflow_report_audits").Scan(&audits);
+  const receiptError = pool.QueryRow("SELECT COUNT(*), COUNT(report_id) FROM workflow_report_submissions").Scan(&receipts, &completed);
+  if (receiptError != nil) { return fail(receiptError); }
+  if (reportError != nil || auditError != nil) { return fail(errors.Join(reportError, auditError)); }
+  if (reports != expected || audits != expected || receipts != expected || completed != expected) { return fail(errors.New("transaction did not preserve report/audit atomicity")); }
+  return ok();
+}
+
+function owner(database: SQLDatabase, id: uint64, subject: bstring, email: bstring, title: bstring): Result<void> {
+  let actualSubject = b""; let actualEmail = b""; let actualTitle = b"";
+  const pool = database.native()?;
+  const err = pool.QueryRow("SELECT owner_id, recipient, title FROM workflow_reports WHERE id = ?", id).Scan(&actualSubject, &actualEmail, &actualTitle);
+  if (err != nil) { return fail(err); }
+  if (actualSubject != subject || actualEmail != email || actualTitle != title) { return fail(errors.New("request identity or checked input was lost")); }
+  return ok();
+}
+
+function restoreDSN(value: bstring, exists: boolean): void {
+  if (exists) { const _ = os.Setenv("KRANBELK_DB_DSN", value); }
+  else { const _ = os.Unsetenv("KRANBELK_DB_DSN"); }
+}
+
+function closeFixture(fixture: SQLTestDatabase): void { const [_] = fixture.close(); }
+function closeKernel(kernel: Kernel): void { const [_] = kernel.shutdown(contextpkg.Background()); }
+
+function run(): Result<void> {
+  const background = contextpkg.Background();
+  const [oldDSN, hadDSN] = os.LookupEnv("KRANBELK_DB_DSN");
+  defer restoreDSN(oldDSN, hadDSN);
+  let driver = sqlite.Driver {};
+  sql.Register("workflow.fixture", &driver);
+  const fixture = createSQLiteTestDatabase(background, "workflow.fixture", [SQLTestMigration {
+    name: "reports",
+    up: (context: contextpkg.Context, transaction: *sql.Tx): Result<void> => {
+      const [_, reportError] = transaction.ExecContext(context, "CREATE TABLE workflow_reports (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, recipient TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)");
+      if (reportError != nil) { return fail(reportError); }
+      const [_, auditError] = transaction.ExecContext(context, "CREATE TABLE workflow_report_audits (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL REFERENCES workflow_reports(id), title TEXT NOT NULL UNIQUE, created_at DATETIME, updated_at DATETIME)");
+      if (auditError != nil) { return fail(auditError); }
+      const schema = os.ReadFile("resources/sql/report_submissions.sql")?;
+      const [_, submissionError] = transaction.ExecContext(context, bstring(schema));
+      if (submissionError != nil) { return fail(submissionError); }
+      return applySubmissionRetention((statement: bstring): Result<void> => {
+        const applied = transaction.ExecContext(context, statement)?;
+        return ok();
+      });
+    },
+  }])?;
+  defer closeFixture(fixture);
+  const database = fixture.database()?;
+  const setError = os.Setenv("KRANBELK_DB_DSN", fixture.source() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)");
+  if (setError != nil) { return fail(setError); }
+  const jobs = createFakeJobQueue(16)?; defer jobs.close();
+  const events = createFakeEventDispatcher(); defer events.close();
+  events.watch<ReportCreated>(reportCreatedKey)?;
+  const mail = createFakeMailTransport(); defer mail.close();
+  const clock = createFakeClock(time.Unix(1700000000, 0));
+  const store = createMemorySessionStore(16)?; defer store.close();
+  let options = defaultSessionOptions();
+  options.cookieName = "report-test";
+  options.secure = false; // In-process HTTP fixture only; application defaults remain Secure.
+  const sessions = createSessionManager(options, store.adapter())?;
+  const memoryFlash = store.flashAdapter();
+  let failFlash = false;
+  const flash = SessionFlashStore {
+    put: (context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<void> => {
+      if (failFlash) { return fail(errors.New("private-flash-failure")); }
+      return memoryFlash.put(context, id, key, value);
+    },
+    take: (context: contextpkg.Context, id: bstring, key: bstring): Result<SessionFlashRead | null> => {
+      if (failFlash) { return fail(errors.New("private-flash-failure")); }
+      return memoryFlash.take(context, id, key);
+    },
+  };
+  const app = createApplication();
+  // Session issuance is test infrastructure, absent from the production modules.
+  app.postResult("/_test/login/:name", (context: Context): Result<void> => {
+    const name = context.param("name");
+    if (name != "alice" && name != "bob" && name != "reader") { context.status(404); return ok(); }
+    const created = sessions.start(context, name)?;
+    context.status(204); return ok();
+  });
+  app.postResult("/_test/logout", (context: Context): Result<void> => {
+    sessions.logout(context)?; context.status(204); return ok();
+  });
+  let forceMismatch = false;
+  const verify = (context: Context): Result<WorkflowUser> => {
+    const session = sessions.current(context)?;
+    if (forceMismatch) { return ok(new WorkflowUser("unrelated", "private-other@example.test", true)); }
+    if (session.subject() == "alice") { return ok(new WorkflowUser("alice", "private-alice@example.test", true)); }
+    if (session.subject() == "bob") { return ok(new WorkflowUser("bob", "private-bob@example.test", true)); }
+    if (session.subject() == "reader") { return ok(new WorkflowUser("reader", "private-reader@example.test", false)); }
+    return fail(authenticationRequired());
+  };
+  const kernel = createKernel(app); defer closeKernel(kernel);
+  configureProviders(kernel)?;
+  configureReportServices(kernel, jobs.adapter(), events.dispatcher(), clock.now)?;
+  configureReportForms(kernel, verify, sessions, flash)?;
+  const started = kernel.start(background, time.Second)?;
+  const guest = app.testClient();
+  const denied = guest.get("/reports/new")?;
+  const noAPI = guest.postJSON("/api/reports", "{\"title\":\"x\"}")?;
+  if (denied.status() != 401 || noAPI.status() != 404) { return fail(errors.New("HTML application exposed an unprotected write route")); }
+  const reader = app.testClient();
+  const readerLogin = reader.request("POST", "/_test/login/reader", "", nil)?;
+  const forbidden = reader.get("/reports/new")?;
+  if (readerLogin.status() != 204 || forbidden.status() != 403) { return fail(errors.New("form permissions were bypassed")); }
+  const alice = app.testClient(); const bob = app.testClient();
+  const aliceLogin = alice.request("POST", "/_test/login/alice", "", nil)?;
+  const bobLogin = bob.request("POST", "/_test/login/bob", "", nil)?;
+  if (aliceLogin.status() != 204 || bobLogin.status() != 204 || !strings.Contains(aliceLogin.header("Set-Cookie"), "HttpOnly")) { return fail(errors.New("fixture session cookies were not issued")); }
+  const page = form(alice)?;
+  const aliceKey = submissionKey(page)?;
+  const aliceToken = token(page)?;
+  const bobPage = form(bob)?;
+  const bobKey = submissionKey(bobPage)?;
+  const bobToken = token(bobPage)?;
+  if (aliceToken == bobToken || aliceKey == bobKey || page.header("Cache-Control") != "no-store" || !strings.Contains(page.header("Content-Security-Policy"), "script-src 'none'") || !strings.Contains(page.body(), "action=\"/reports/new?submission=")) {
+    return fail(errors.New("HTML form lost session separation or response policy"));
+  }
+  forceMismatch = true;
+  const mismatchedSession = alice.get("/reports/new")?;
+  forceMismatch = false;
+  if (mismatchedSession.status() != 403) { return fail(errors.New("form authorization accepted a different session subject")); }
+  let headers = makeMap[bstring, bstring](); headers["Content-Type"] = "application/x-www-form-urlencoded";
+  const noToken = alice.request("POST", "/reports/new", "title=ignored", headers)?;
+  const crossed = alice.request("POST", "/reports/new", "_token=" + bobToken + "&title=ignored", headers)?;
+  const duplicateToken = alice.request("POST", "/reports/new", "_token=" + aliceToken + "&_token=" + aliceToken + "&title=ignored", headers)?;
+  if (noToken.status() != 403 || crossed.status() != 403 || duplicateToken.status() != 403) { return fail(errors.New("form CSRF protection was bypassed")); }
+  const duplicateField = alice.request("POST", "/reports/new", "_token=" + aliceToken + "&title=a&title=b", headers)?;
+  const oversized = alice.request("POST", "/reports/new", "_token=" + aliceToken + "&title=" + strings.Repeat("x", 4096), headers)?;
+  if (duplicateField.status() != 400 || oversized.status() != 413) { return fail(errors.New("form transport limits were bypassed")); }
+  const malformedPaths: bstring[] = ["/reports/new?submission=short", formPath(aliceKey) + "&submission=" + aliceKey];
+  for (const path of malformedPaths) {
+    const malformed = alice.get(path)?;
+    if (malformed.status() != 400) { return fail(errors.New("malformed pending URL was accepted")); }
+  }
+  const missingBodyKey = alice.request("POST", formPath(aliceKey), "_token=" + aliceToken + "&title=unused", headers)?;
+  const queryOnlyKey = alice.request("POST", formPath(aliceKey), "_token=" + aliceToken + "&title=unused&other=x", headers)?;
+  const missingQueryKey = alice.request("POST", "/reports/new", body(aliceToken, aliceKey, "unused"), headers)?;
+  const mismatchKey = alice.request("POST", formPath(aliceKey), body(aliceToken, bobKey, "unused"), headers)?;
+  const duplicateBodyKey = alice.request("POST", formPath(aliceKey), body(aliceToken, aliceKey, "unused") + "&submissionKey=" + aliceKey, headers)?;
+  const duplicateQueryKey = alice.request("POST", formPath(aliceKey) + "&submission=" + aliceKey, body(aliceToken, aliceKey, "unused"), headers)?;
+  if (missingBodyKey.status() != 400 || queryOnlyKey.status() != 400 || missingQueryKey.status() != 400 || mismatchKey.status() != 400 || duplicateBodyKey.status() != 400 || duplicateQueryKey.status() != 400) {
+    return fail(errors.New("HTML submission key transport was ambiguous"));
+  }
+  const tab = form(alice)?;
+  const tabKey = submissionKey(tab)?;
+  const invalidTitle = "<script>" + strings.Repeat("x", 81);
+  const invalid = alice.request("POST", formPath(aliceKey), body(aliceToken, aliceKey, invalidTitle), headers)?;
+  if (invalid.status() != 303 || invalid.header("Location") != formPath(aliceKey)) { return fail(errors.New("invalid form did not redirect")); }
+  const invalidTab = alice.request("POST", formPath(tabKey), body(aliceToken, tabKey, "private-tab-" + strings.Repeat("z", 81)), headers)?;
+  if (invalidTab.status() != 303) { return fail(errors.New("second tab did not retain its own feedback")); }
+  const restored = alice.get(formPath(aliceKey))?;
+  const consumed = alice.get(formPath(aliceKey))?;
+  const isolated = bob.get(formPath(aliceKey))?;
+  if (!strings.Contains(restored.body(), "Title must contain") || !strings.Contains(restored.body(), "&lt;script&gt;") || strings.Contains(restored.body(), "<script>") || strings.Contains(consumed.body(), "Title must contain") || strings.Contains(isolated.body(), "&lt;script&gt;")) {
+    return fail(errors.New("form feedback was not escaped, consumed once or session isolated"));
+  }
+  const restoredTab = alice.get(formPath(tabKey))?;
+  if (!strings.Contains(restoredTab.body(), "private-tab-") || strings.Contains(restoredTab.body(), "&lt;script&gt;") || strings.Contains(restored.body(), "private-tab-")) { return fail(errors.New("same-session form tabs mixed feedback")); }
+  counts(database, 0)?; jobs.assertNothingEnqueued()?;
+  const firstTitle = "private-<b>A</b>";
+  const created = alice.request("POST", formPath(aliceKey), body(aliceToken, aliceKey, "  " + firstTitle + "  "), headers)?;
+  const firstID = savedID(created)?;
+  owner(database, firstID, "alice", "private-alice@example.test", firstTitle)?;
+  const receipt = alice.get(created.header("Location"))?;
+  const repeatedReceipt = alice.get(created.header("Location"))?;
+  const wrongOwner = bob.get(created.header("Location"))?;
+  const hiddenRecovery = bob.get(formPath(aliceKey))?;
+  if (hiddenRecovery.status() != 200 || strings.Contains(hiddenRecovery.body(), firstTitle) || strings.Contains(hiddenRecovery.body(), "&lt;b&gt;A&lt;/b&gt;")) { return fail(errors.New("pending URL disclosed another owner's result")); }
+  const missing = alice.get("/reports/99999")?;
+  if (receipt.status() != 200 || !strings.Contains(receipt.body(), "Notification queued.") || !strings.Contains(receipt.body(), "&lt;b&gt;A&lt;/b&gt;") || strings.Contains(receipt.body(), "<b>A</b>") || strings.Contains(receipt.body(), "private-alice@example.test") || strings.Contains(repeatedReceipt.body(), "Notification queued.") || wrongOwner.status() != 404 || missing.status() != 404) {
+    return fail(errors.New("saved receipt lost ownership, escaping or one-shot notice"));
+  }
+  const replay = alice.request("POST", formPath(aliceKey), body(aliceToken, aliceKey, firstTitle), headers)?;
+  const replayID = savedID(replay)?;
+  const recovery = alice.get(formPath(aliceKey))?;
+  const replayNotice = alice.get(replay.header("Location"))?;
+  const csrfReplay = alice.request("POST", formPath(aliceKey), body(bobToken, aliceKey, firstTitle), headers)?;
+  if (csrfReplay.status() != 403 || strings.Contains(replayNotice.body(), "Notification queued.")) { return fail(errors.New("HTML replay bypassed CSRF or invented a delivery notice")); }
+  const conflict = alice.request("POST", formPath(aliceKey), body(aliceToken, aliceKey, "private-changed"), headers)?;
+  if (replayID != firstID || recovery.status() != 303 || recovery.header("Location") != created.header("Location") || conflict.status() != 409 || !strings.Contains(conflict.body(), "View saved result") || strings.Contains(conflict.body(), "private-changed")) {
+    return fail(errors.New("HTML replay, GET recovery or conflict handling failed"));
+  }
+  const retryPage = form(alice)?;
+  const retryKey = submissionKey(retryPage)?;
+  const duplicate = alice.request("POST", formPath(retryKey), body(aliceToken, retryKey, firstTitle), headers)?;
+  if (duplicate.status() != 500 || strings.Contains(duplicate.body(), "private-")) { return fail(errors.New("transaction failure leaked details")); }
+  counts(database, 1)?;
+  const afterRollback = events.received<ReportCreated>(reportCreatedKey)?;
+  if (len(afterRollback) != 1 || len(jobs.enqueued()) != 1) { return fail(errors.New("failed HTML transaction dispatched work")); }
+  const second = bob.request("POST", formPath(bobKey), body(bobToken, bobKey, "private-B"), headers)?;
+  const secondID = savedID(second)?;
+  owner(database, secondID, "bob", "private-bob@example.test", "private-B")?;
+  jobs.failNext(errors.New("private-queue-failure"))?;
+  const pending = alice.request("POST", formPath(retryKey), body(aliceToken, retryKey, "private-C"), headers)?;
+  const pendingID = savedID(pending)?;
+  const pendingReplay = alice.request("POST", formPath(retryKey), body(aliceToken, retryKey, "private-C"), headers)?;
+  const pendingReplayID = savedID(pendingReplay)?;
+  if (pendingReplayID != pendingID || len(jobs.enqueued()) != 2) { return fail(errors.New("pending HTML replay repeated delivery")); }
+  const pendingPage = alice.get(pending.header("Location"))?;
+  if (!strings.Contains(pendingPage.body(), "delivery is pending") || !strings.Contains(pendingPage.body(), "Do not submit") || pendingID == 0 || len(jobs.enqueued()) != 2) { return fail(errors.New("committed delivery failure lost its saved receipt")); }
+  const fourthPage = form(alice)?;
+  const fourthKey = submissionKey(fourthPage)?;
+  failFlash = true;
+  const failedValidationFlash = alice.request("POST", formPath(fourthKey), body(aliceToken, fourthKey, ""), headers)?;
+  if (failedValidationFlash.status() != 500) { return fail(errors.New("pre-save feedback failure was swallowed")); }
+  counts(database, 3)?;
+  const savedWithoutNotice = alice.request("POST", formPath(fourthKey), body(aliceToken, fourthKey, "private-D"), headers)?;
+  const fourthID = savedID(savedWithoutNotice)?;
+  const flashRecovery = alice.get(formPath(fourthKey))?;
+  const flashReplay = alice.request("POST", formPath(fourthKey), body(aliceToken, fourthKey, "private-D"), headers)?;
+  if (flashRecovery.status() != 303 || flashReplay.status() != 303 || flashReplay.header("Location") != savedWithoutNotice.header("Location")) { return fail(errors.New("flash outage hid a committed submission")); }
+  const fallback = alice.get(savedWithoutNotice.header("Location"))?;
+  if (fallback.status() != 200 || !strings.Contains(fallback.body(), "Report saved") || !strings.Contains(fallback.body(), "Delivery status is unavailable") || strings.Contains(fallback.body(), "private-flash")) { return fail(errors.New("cosmetic feedback failure hid a committed report")); }
+  owner(database, fourthID, "alice", "private-alice@example.test", "private-D")?;
+  failFlash = false;
+  counts(database, 4)?; mail.assertNothingSent()?;
+  const notifications = createNotificationDispatcher(); defer notifications.close();
+  const channel = mailNotificationChannel(mail.adapter(), "reports@example.test")?;
+  notifications.register("mail", channel)?;
+  const worker = createJobWorker(jobs.adapter())?;
+  registerNotificationJobHandler(worker, notifications)?;
+  worker.runOne(background)?; worker.runOne(background)?; worker.runOne(background)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.to[0] == "private-alice@example.test"; }, 2)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.to[0] == "private-bob@example.test"; }, 1)?;
+  const allEvents = events.received<ReportCreated>(reportCreatedKey)?;
+  if (len(allEvents) != 4 || len(jobs.enqueued()) != 3) { return fail(errors.New("HTML saves lost event/job outcomes")); }
+  const services = kernel.services().resolver()?;
+  const appDatabase = services.get(databaseKey)?;
+  appDatabase.close()?;
+  const unavailable = alice.get(created.header("Location"))?;
+  const unavailableRecovery = alice.get(formPath(aliceKey))?;
+  if (unavailableRecovery.status() != 500 || strings.Contains(unavailableRecovery.body(), "private-")) { return fail(errors.New("pending lookup hid a database outage")); }
+  if (unavailable.status() != 500 || strings.Contains(unavailable.body(), "private-")) { return fail(errors.New("receipt lookup hid a database failure or exposed details")); }
+  const loggedOut = bob.request("POST", "/_test/logout", "", nil)?;
+  const expired = bob.get("/reports/new")?;
+  const expiredRecovery = bob.get(formPath(bobKey))?;
+  if (expiredRecovery.status() != 401) { return fail(errors.New("logged-out session recovered a submission")); }
+  if (loggedOut.status() != 204 || expired.status() != 401) { return fail(errors.New("logged-out session still accessed the form")); }
+  fmt.Println("kranbelk generated html feature workflow ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

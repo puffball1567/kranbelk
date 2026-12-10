@@ -1,0 +1,86 @@
+import { createApplication } from "kranbelk";
+import { registerRoutes } from "../app/routes";
+import { FrontendSettings, loadFrontendSettings, configureFrontend } from "../app/frontend";
+import go errors from "errors";
+import go bytes from "bytes";
+import go fmt from "fmt";
+import go os from "os";
+import go filepath from "path/filepath";
+import go strings from "strings";
+
+function write(path: bstring, contents: bstring): Result<void> {
+  const failure = os.WriteFile(path, bytes.NewBufferString(contents).Bytes(), 0o600);
+  if (failure != nil) { return fail(failure); }
+  return ok();
+}
+
+function restore(value: bstring, present: boolean): void {
+  if (present) { os.Setenv("KRANBELK_FRONTEND_DIR", value); }
+  else { os.Unsetenv("KRANBELK_FRONTEND_DIR"); }
+}
+
+function run(): Result<void> {
+  const [original, present] = os.LookupEnv("KRANBELK_FRONTEND_DIR");
+  defer restore(original, present);
+  os.Unsetenv("KRANBELK_FRONTEND_DIR");
+  defer os.Remove(".env");
+  const [example, exampleError] = os.ReadFile(".env.example");
+  if (exampleError != nil) { return fail(exampleError); }
+  const copyError = os.WriteFile(".env", example, 0o600);
+  if (copyError != nil) { return fail(copyError); }
+  const defaults = loadFrontendSettings(".env")?;
+  if (defaults.enabled || defaults.directory != "") { return fail(errors.New("frontend was enabled without configuration")); }
+  const untouched = createApplication();
+  configureFrontend(untouched, FrontendSettings { enabled: false, directory: "private-unused" })?;
+  if (len(untouched.routes()) != 0) { return fail(errors.New("disabled frontend changed routes")); }
+  const api = createApplication();
+  registerRoutes(api)?;
+  const apiHome = api.testClient().get("/")?;
+  if (apiHome.status() != 200 || !strings.Contains(apiHome.body(), "\"status\":\"ok\"")) { return fail(errors.New("default home changed")); }
+  const [directory, tempError] = os.MkdirTemp("", "kranbelk-preset-");
+  if (tempError != nil) { return fail(tempError); }
+  defer os.RemoveAll(directory);
+  const first = filepath.Join(directory, "first");
+  const second = filepath.Join(directory, "second");
+  for (const path of [first, second]) {
+    const failure = os.MkdirAll(filepath.Join(path, "assets"), 0o700);
+    if (failure != nil) { return fail(failure); }
+    write(filepath.Join(path, "assets", "app.js"), "console.log('preset');")?;
+  }
+  write(filepath.Join(first, "index.html"), "<h1>First</h1>")?;
+  write(filepath.Join(second, "index.html"), "<h1>Second</h1>")?;
+  write(".env", "KRANBELK_FRONTEND_DIR=" + fmt.Sprintf("%q", first) + "\n")?;
+  const settings = loadFrontendSettings(".env")?;
+  if (!settings.enabled || settings.directory != first) { return fail(errors.New("dotenv frontend setting was not loaded")); }
+  const app = createApplication(); registerRoutes(app)?;
+  const home = app.testClient().get("/")?;
+  const script = app.testClient().get("/assets/app.js")?;
+  const hello = app.testClient().get("/api/hello")?;
+  const missing = app.testClient().get("/api/missing")?;
+  if (home.body() != "<h1>First</h1>" || script.status() != 200 || hello.status() != 200 || missing.status() != 404) { return fail(errors.New("frontend and API routes did not coexist")); }
+  write(".env", "KRANBELK_FRONTEND_DIR=" + fmt.Sprintf("%q", second) + "\n")?;
+  const other = createApplication(); registerRoutes(other)?;
+  const otherHome = other.testClient().get("/")?;
+  const oldHome = app.testClient().get("/")?;
+  if (otherHome.body() != "<h1>Second</h1>" || oldHome.body() != "<h1>First</h1>") { return fail(errors.New("frontend state leaked across applications")); }
+  os.Setenv("KRANBELK_FRONTEND_DIR", first);
+  const process = loadFrontendSettings(".env")?;
+  if (process.directory != first) { return fail(errors.New("process setting did not override dotenv")); }
+  os.Setenv("KRANBELK_FRONTEND_DIR", "");
+  const [_, emptyError] = loadFrontendSettings(".env");
+  if (emptyError == nil) { return fail(errors.New("empty process setting was ignored")); }
+  os.Setenv("KRANBELK_FRONTEND_DIR", "private-missing-bundle");
+  const [routeError] = registerRoutes(createApplication());
+  if (routeError == nil || strings.Contains(routeError.Error(), "private-missing-bundle")) { return fail(errors.New("bundle failure was ignored or reflected its path")); }
+  os.Unsetenv("KRANBELK_FRONTEND_DIR");
+  write(".env", "invalid-private-configuration\n")?;
+  const [_, invalidError] = loadFrontendSettings(".env");
+  if (invalidError == nil || strings.Contains(invalidError.Error(), "private-configuration")) { return fail(errors.New("invalid dotenv was ignored or reflected")); }
+  fmt.Println("kranbelk generated frontend integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+}

@@ -1,0 +1,286 @@
+name: CI
+
+on:
+  push:
+    branches: [devel]
+    tags: ["v*"]
+  pull_request:
+    branches: [devel, main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  classify-flow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test branch flow policy
+        run: sh scripts/branch_flow.sh self-test
+      - name: Classify branch flow
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          mode=$(sh scripts/branch_flow.sh classify "$EVENT_NAME" "$BASE_REF" "$HEAD_REF" "$HEAD_REPOSITORY" "$REPOSITORY")
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  verify-promotion:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'promotion' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify current devel passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIBRARY_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: sh scripts/branch_flow.sh verify-promotion
+
+  test-matrix:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    name: ${{ matrix.os }} / Go ${{ matrix.go }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go: "1.26.x"
+          - os: macos-latest
+            go: "1.26.x"
+          - os: windows-latest
+            go: "1.26.x"
+          - os: ubuntu-latest
+            go: stable
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test
+        if: runner.os != 'Windows'
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test.sh
+      - name: Test on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: KEIKA="$(go env GOPATH)/bin/keika.exe" sh scripts/test.sh
+      - name: Exercise SQL seeding
+        if: runner.os == 'Linux'
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_seeding.sh
+      - name: Exercise generated GORM models, persistent accounts/sessions, quotas and cache
+        if: runner.os == 'Linux'
+        run: |
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_gorm_model_generator.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_session.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_rate_limit.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_cache.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_outbox.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_account.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_cron.sh
+          KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_cron_cli.sh
+
+  race:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test with race detector
+        run: KRANBELK_RACE=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test.sh
+      - name: Test SQL cache with race detector
+        run: KRANBELK_RACE=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_cache.sh
+      - name: Test SQL outbox with race detector
+        run: KRANBELK_RACE=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_outbox.sh
+      - name: Test SQL accounts with race detector
+        run: KRANBELK_RACE=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_account.sh
+      - name: Test cron scheduling with race detector
+        run: KRANBELK_RACE=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_cron.sh
+      - name: Test generated cron scheduler CLI
+        run: KRANBELK_RACE=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_cron_cli.sh
+      - name: Test shared SQLite quotas across processes
+        run: CGO_ENABLED=0 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_shared_rate_limit.sh
+      - name: Test shared SQLite cache across processes
+        run: CGO_ENABLED=0 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_shared_cache.sh
+      - name: Refuse HTML rendering on unsupported Go
+        run: |
+          GOTOOLCHAIN=go1.26.10 KRANBELK_HTML_RUNTIME_EXPECT=deny KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_html_template_runtime.sh
+
+  gorm-adapter:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Test GORM adapter independently of Kinmokusei
+        run: go test -race ./...
+        working-directory: adapters/gorm
+      - name: Test GORM adapter without CGO
+        env:
+          CGO_ENABLED: "0"
+        run: go test ./...
+        working-directory: adapters/gorm
+
+  redis-cache:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test Redis cache, quotas, leases and generated schedulers, TLS and independent processes
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_redis_cache_server.sh
+
+  cli-tools:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Install Pure Go SQLite migration CLI
+        run: CGO_ENABLED=0 go install -tags sqlite github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+      - name: Test generators and SQLite migrations independently of the framework
+        run: KEIKA="$(go env GOPATH)/bin/keika" KRANBELK_MIGRATE_BINARY="$(go env GOPATH)/bin/migrate" sh scripts/test_cli_tools.sh
+
+  frontend:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test generated React application
+        run: KRANBELK_FRONTEND=1 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test.sh
+
+  validation:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: puffball1567/km-validate
+          ref: v0.3.0
+          path: integration-sources/km-validate
+      - uses: actions/checkout@v4
+        with:
+          repository: puffball1567/vasest
+          ref: v0.1.1
+          path: integration-sources/vasest
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test Vasest v0.1.1 and km-validate v0.3 HTTP suites
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_vasest_integration.sh integration-sources/vasest integration-sources/km-validate
+      - name: Test km-validate v0.3 HTTP integration
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_validate_integration.sh integration-sources/km-validate
+  dependency-security:
+    needs: classify-flow
+    if: ${{ needs.classify-flow.outputs.mode == 'full' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Test dependency gate failure handling
+        run: sh scripts/test_dependency_checks.sh
+      - name: Scan built distributions and GORM source
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/check_dependencies.sh
+
+  test:
+    name: test
+    if: ${{ always() }}
+    needs: [classify-flow, verify-promotion, test-matrix, race, gorm-adapter, cli-tools, frontend, validation, dependency-security, redis-cache]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful branch checks
+        env:
+          CLASSIFICATION: ${{ needs.classify-flow.result }}
+          MODE: ${{ needs.classify-flow.outputs.mode }}
+          PROMOTION: ${{ needs.verify-promotion.result }}
+          RESULT_0: ${{ needs.test-matrix.result }}
+          RESULT_1: ${{ needs.race.result }}
+          RESULT_2: ${{ needs.frontend.result }}
+          RESULT_3: ${{ needs.validation.result }}
+          RESULT_4: ${{ needs.gorm-adapter.result }}
+          RESULT_5: ${{ needs.cli-tools.result }}
+          RESULT_6: ${{ needs.dependency-security.result }}
+          RESULT_7: ${{ needs.redis-cache.result }}
+        run: |
+          test "$CLASSIFICATION" = success
+          case "$MODE" in
+            full)
+              test "$RESULT_0" = success
+              test "$RESULT_1" = success
+              test "$RESULT_2" = success
+              test "$RESULT_3" = success
+              test "$RESULT_4" = success
+              test "$RESULT_5" = success
+              test "$RESULT_6" = success
+              test "$RESULT_7" = success
+              ;;
+            promotion)
+              test "$PROMOTION" = success
+              ;;
+            *)
+              echo "::error::Invalid pull request branch flow."
+              exit 1
+              ;;
+          esac

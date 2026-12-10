@@ -1,0 +1,97 @@
+import { Job, Notification, SQLDatabase, createSQLiteJobOutbox, defaultOutboxOptions, sqliteOutboxSchema, openSQLDatabase, createFakeNotificationChannel, createFakeMailTransport, createHTMLMailTemplate, htmlMailNotificationChannel, createNotificationDispatcher, notificationDeliveryJob, deliverNotificationJob } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go sqlite from "modernc.org/sqlite";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+import { createFakeClock, createSQLiteJobOutboxWithClock, outboxLeaseLost } from "kranbelk";
+
+function verifyRenewal(database: SQLDatabase): Result<void> {
+  const clock = createFakeClock(time.Now());
+  let options = defaultOutboxOptions(); options.lease = 2 * time.Second;
+  const outbox = createSQLiteJobOutboxWithClock(database, options, clock.now)?;
+  database.withTransaction(contextpkg.Background(), nil, (transaction: *sql.Tx): Result<void> => {
+    const id = outbox.stage(contextpkg.Background(), transaction, new Job("long.example", "chunked work"))?;
+    return ok();
+  })?;
+  const read = outbox.claim(contextpkg.Background())?;
+  if (!read.found) { return fail(errors.New("long job was not claimed")); }
+  const lease = read.lease;
+  if (lease == null) { return fail(errors.New("long job has no lease")); }
+  // Custom workers renew at checkpoints before their current ownership expires.
+  clock.advance(time.Second)?;
+  const renewed = outbox.renew(contextpkg.Background(), lease)?;
+  if (renewed.id() != lease.id() || renewed.attempt() != 1 || renewed.leaseToken() != lease.leaseToken() || !renewed.expires().After(lease.expires())) {
+    return fail(errors.New("renewal changed the claim or did not extend its deadline"));
+  }
+  clock.advance(time.Second)?;
+  const competing = outbox.claim(contextpkg.Background())?;
+  if (competing.found) { return fail(errors.New("renewed job was reclaimed at its old deadline")); }
+  outbox.acknowledge(contextpkg.Background(), renewed)?;
+  const [_, failure] = outbox.renew(contextpkg.Background(), renewed);
+  if (!errors.Is(failure, outboxLeaseLost())) { return fail(errors.New("completed job was renewed")); }
+  return ok();
+}
+
+function verify(): Result<void> {
+  let driver = sqlite.Driver {}; sql.Register("outbox-example-sqlite", &driver);
+  const context = contextpkg.Background(); const path = os.Getenv("KRANBELK_OUTBOX_DB");
+  if (path == "") { return fail(errors.New("outbox example requires an isolated database path")); }
+  const database = openSQLDatabase(context, "outbox-example-sqlite", path)?;
+  database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    for (const statement of sqliteOutboxSchema()) { const [_, failure] = transaction.ExecContext(context, statement); if (failure != nil) { return fail(failure); } }
+    const [_, failure] = transaction.ExecContext(context, "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL)");
+    if (failure != nil) { return fail(failure); } return ok();
+  })?;
+  const outbox = createSQLiteJobOutbox(database, defaultOutboxOptions())?;
+  const notification = new Notification("operator@example.test", "Note saved", "Note 42 <draft> is ready");
+  const job = notificationDeliveryJob(["test", "mail"], notification)?;
+  const aborted = errors.New("abort example write");
+  const [rolledBack] = database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const [_, failure] = transaction.ExecContext(context, "INSERT INTO notes VALUES (41, 'aborted')"); if (failure != nil) { return fail(failure); }
+    const id = outbox.stage(context, transaction, job)?;
+    return fail(aborted);
+  });
+  if (!errors.Is(rolledBack, aborted)) { return fail(errors.New("outbox did not preserve rollback")); }
+  const empty = outbox.claim(context)?;
+  if (empty.found) { return fail(errors.New("rolled-back job was visible")); }
+  let persistedID: bstring = "";
+  database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const [_, failure] = transaction.ExecContext(context, "INSERT INTO notes VALUES (42, 'committed')"); if (failure != nil) { return fail(failure); }
+    const id = outbox.stage(context, transaction, job)?; persistedID = id;
+    return ok();
+  })?;
+  database.close()?;
+  const reopened = openSQLDatabase(context, "outbox-example-sqlite", path)?;
+  const workerOutbox = createSQLiteJobOutbox(reopened, defaultOutboxOptions())?;
+  const channel = createFakeNotificationChannel(); defer channel.close();
+  const dispatcher = createNotificationDispatcher(); defer dispatcher.close();
+  dispatcher.register("test", channel.adapter())?;
+  const mail = createFakeMailTransport(); defer mail.close();
+  const mailTemplate = createHTMLMailTemplate("{{title}}", "{{body}}", "<section><h1>{{title}}</h1><p>{{body}}</p><small>{{recipient}}</small></section>")?;
+  const mailChannel = htmlMailNotificationChannel(mail.adapter(), "sender@example.test", mailTemplate)?;
+  dispatcher.register("mail", mailChannel)?;
+
+  const delivered = workerOutbox.deliverOne(context, (execution: contextpkg.Context, id: bstring, saved: Job): Result<void> => {
+    if (id != persistedID || saved.name != "kranbelk.notification.send") { return fail(errors.New("outbox did not retain job identity")); }
+    return deliverNotificationJob(execution, dispatcher, saved.payload);
+  })?;
+  if (!delivered || len(channel.notifications()) != 1) { return fail(errors.New("persisted notification was not delivered")); }
+  const messages = mail.messages();
+  if (len(messages) != 1 || messages[0].to[0] != notification.recipient || messages[0].text != notification.body || messages[0].htmlBody != "<section><h1>Note saved</h1><p>Note 42 &lt;draft&gt; is ready</p><small>operator@example.test</small></section>") { return fail(errors.New("outbox notification was not rendered into HTML mail")); }
+  const drained = workerOutbox.deliverOne(context, (execution: contextpkg.Context, id: bstring, saved: Job): Result<void> => { return fail(errors.New("unexpected duplicate")); })?;
+  if (drained) { return fail(errors.New("acknowledged notification remained pending")); }
+  verifyRenewal(reopened)?;
+  const pool = reopened.native()?; let count: int = 0;
+  pool.QueryRowContext(context, "SELECT COUNT(*) FROM notes WHERE id=42").Scan(&count)?;
+  if (count != 1) { return fail(errors.New("outbox lost its committed domain write")); }
+  reopened.close()?;
+  return ok();
+}
+function main(): void {
+  const [failure] = verify();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+  fmt.Println("kranbelk SQLite outbox integration ok");
+}

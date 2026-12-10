@@ -1,0 +1,183 @@
+import { RateLimitStore, RateLimitOptions, RateLimitDecision } from "github.com/puffball1567/kranbelk";
+import { createRedisClient } from "github.com/puffball1567/kranbelk/adapters/redis-client";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go hmac from "crypto/hmac";
+import go sha256 from "crypto/sha256";
+import go errors from "errors";
+import go fmt from "fmt";
+import go redis from "github.com/redis/go-redis/v9";
+import go regexp from "regexp";
+import go strconv from "strconv";
+import go strings from "strings";
+import go sync from "sync";
+import go time from "time";
+
+const prefixPattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9._:-]{0,127}$");
+const namespacePattern = regexp.MustCompile("^[A-Za-z0-9._:/-]{1,128}$");
+const controlPattern = regexp.MustCompile("[[:cntrl:]]");
+const quotaScript =
+  "-- One non-expiring hash owns configuration and every bucket. No index can drift.\n" +
+  "local key, capacity, keyid = KEYS[1], ARGV[2], ARGV[3]\n" +
+  "local function reject(message) return redis.error_reply('Redis rate limit '..message) end\n" +
+  "local kind = redis.call('TYPE',key).ok\n" +
+  "if kind == 'none' then\n" +
+  "  if ARGV[1] ~= 'configure' then return reject('requires explicit configuration') end\n" +
+  "  redis.call('HSET',key,'_version','1','_capacity',capacity,'_keyid',keyid)\n" +
+  "  return 'configured'\n" +
+  "end\n" +
+  "if kind ~= 'hash' then return reject('state has an invalid type') end\n" +
+  "if redis.call('PTTL',key) ~= -1 then return reject('state must not have a TTL') end\n" +
+  "if redis.call('HGET',key,'_version') ~= '1' or redis.call('HGET',key,'_capacity') ~= capacity or redis.call('HGET',key,'_keyid') ~= keyid then\n" +
+  "  return reject('configuration conflicts with persisted settings')\n" +
+  "end\n" +
+  "if redis.call('HLEN',key) > tonumber(capacity)+3 then return reject('state exceeds capacity') end\n" +
+  "local maximum, zero = '9223372036854775807', '0000000000000000000'\n" +
+  "local function nanos(value)\n" +
+  "  return #value == 19 and string.match(value,'^%d+$') and value > zero and value <= maximum\n" +
+  "end\n" +
+  "local function counter(value)\n" +
+  "  local n = tonumber(value)\n" +
+  "  if #value > 10 or not n or n < 1 or n > 1000000000 or n ~= math.floor(n) or string.format('%.0f',n) ~= value then return nil end\n" +
+  "  return n\n" +
+  "end\n" +
+  "-- Never convert nanoseconds to Lua doubles (integer precision ends at 2^53).\n" +
+  "local function add(a,b)\n" +
+  "  local digits, carry = {}, 0\n" +
+  "  for i=19,1,-1 do\n" +
+  "    local sum = string.byte(a,i)+string.byte(b,i)-96+carry\n" +
+  "    digits[i] = string.char(48+sum%10); carry = math.floor(sum/10)\n" +
+  "  end\n" +
+  "  local value = table.concat(digits)\n" +
+  "  if carry ~= 0 or value > maximum then return nil end\n" +
+  "  return value\n" +
+  "end\n" +
+  "local function subtract(a,b)\n" +
+  "  local digits, borrow = {}, 0\n" +
+  "  for i=19,1,-1 do\n" +
+  "    local difference = string.byte(a,i)-string.byte(b,i)-borrow\n" +
+  "    if difference < 0 then difference = difference+10; borrow=1 else borrow=0 end\n" +
+  "    digits[i] = string.char(48+difference)\n" +
+  "  end\n" +
+  "  return table.concat(digits)\n" +
+  "end\n" +
+  "local raw = redis.call('HGETALL',key)\n" +
+  "local records = {}\n" +
+  "for i=1,#raw,2 do\n" +
+  "  local field, value = raw[i],raw[i+1]\n" +
+  "  if field ~= '_version' and field ~= '_capacity' and field ~= '_keyid' then\n" +
+  "    if #field ~= 66 or string.sub(field,1,2) ~= 'b:' or not string.match(string.sub(field,3),'^[0-9a-f]+$') or #value > 61 then return reject('state contains an invalid bucket') end\n" +
+  "    local count, budget, window, expires = string.match(value,'^(%d+):(%d+):(%d+):(%d+)$')\n" +
+  "    if not count or not counter(count) or not counter(budget) or tonumber(count) > tonumber(budget) or not nanos(window) or not nanos(expires) or expires < window then return reject('state contains an invalid bucket') end\n" +
+  "    records[#records+1] = {field=field,count=tonumber(count),budget=budget,window=window,expires=expires}\n" +
+  "  end\n" +
+  "end\n" +
+  "if ARGV[1] == 'configure' then return 'configured' end\n" +
+  "local budget, window, field = ARGV[4],ARGV[5],ARGV[6]\n" +
+  "if not counter(budget) or not nanos(window) then return reject('policy is invalid') end\n" +
+  "local at = redis.call('TIME')\n" +
+  "if not string.match(at[1],'^%d+$') or #at[1] > 10 or not string.match(at[2],'^%d+$') or #at[2] > 6 then return reject('server clock is invalid') end\n" +
+  "local now = string.rep('0',10-#at[1])..at[1]..string.rep('0',6-#at[2])..at[2]..'000'\n" +
+  "if now > maximum then return reject('server clock exceeds nanosecond range') end\n" +
+  "local deadline = add(now,window)\n" +
+  "if not deadline then return reject('expiry overflows nanosecond range') end\n" +
+  "local expired, current, occupied = {}, nil, 0\n" +
+  "for _,record in ipairs(records) do\n" +
+  "  local latest = add(now,record.window)\n" +
+  "  if latest and record.expires > latest then return reject('bucket deadline exceeds its window') end\n" +
+  "  if record.expires <= now then expired[#expired+1] = record.field\n" +
+  "  else\n" +
+  "    occupied = occupied+1\n" +
+  "    if record.field == field then current=record end\n" +
+  "  end\n" +
+  "end\n" +
+  "if current and (current.budget ~= budget or current.window ~= window) then return reject('policy conflicts with an active bucket') end\n" +
+  "if not current and occupied >= tonumber(capacity) then return reject('capacity exhausted') end\n" +
+  "if current and current.count == tonumber(budget) then return 'deny:'..subtract(current.expires,now) end\n" +
+  "-- All validation precedes writes. Script errors do not roll back earlier writes.\n" +
+  "-- Expired cleanup may survive a failed HSET; an error never means admission.\n" +
+  "for _,name in ipairs(expired) do redis.call('HDEL',key,name) end\n" +
+  "local count = 1\n" +
+  "if current then count=current.count+1; deadline=current.expires end\n" +
+  "redis.call('HSET',key,field,string.format('%.0f',count)..':'..budget..':'..window..':'..deadline)\n" +
+  "return 'allow'\n";
+
+export struct RedisRateLimitOptions {
+  public url: bstring;
+  public prefix: bstring;
+  public allowInsecureTransport: boolean;
+  public capacity: int;
+  public keySecret: bstring;
+}
+export function defaultRedisRateLimitOptions(url: bstring, prefix: bstring, capacity: int, keySecret: bstring): RedisRateLimitOptions {
+  return RedisRateLimitOptions { url: url, prefix: prefix, allowInsecureTransport: false, capacity: capacity, keySecret: keySecret };
+}
+export class RedisRateLimitStore {
+  private client: *redis.Client;
+  private stateKey: bstring;
+  private capacity: int;
+  private secret: bstring;
+  private keyID: bstring;
+  private mutex: sync.RWMutex;
+  private closed: boolean;
+  constructor(client: *redis.Client, options: RedisRateLimitOptions) {
+    this.client = client; this.capacity = options.capacity; this.secret = options.keySecret;
+    this.stateKey = "kranbelk.rate-limit.v1:" + strconv.Itoa(len(options.prefix)) + ":" + options.prefix;
+    this.keyID = fmt.Sprintf("%x", sha256.Sum256(bytes.NewBufferString("kranbelk.redis-rate-limit-key.v1:" + options.keySecret).Bytes()));
+  }
+  public function adapter(): RateLimitStore { return RateLimitStore { consume: (context: contextpkg.Context, options: RateLimitOptions, key: bstring): Result<RateLimitDecision | null> => { const decision = this.consume(context, options, key)?; return ok(decision); } }; }
+  private function active(context: contextpkg.Context): Result<void> {
+    if (inspectNil(context)) { return fail(errors.New("Redis rate limit context must not be nil")); }
+    const canceled = context.Err(); if (canceled != nil) { return fail(canceled); }
+    if (this.closed) { return fail(errors.New("Redis rate limit store is closed")); }
+    return ok();
+  }
+  private function finish(context: contextpkg.Context, failure: error): Result<void> {
+    const canceled = context.Err(); if (canceled != nil) { return fail(errors.Join(canceled, failure)); }
+    if (failure != nil) { return fail(failure); }
+    return ok();
+  }
+  private function policy(context: contextpkg.Context): Result<void> {
+    const [settings, failure] = this.client.ConfigGet(context, "maxmemory-policy").Result();
+    this.finish(context, failure)?;
+    if (settings["maxmemory-policy"] != "noeviction") { return fail(errors.New("Redis rate limit requires maxmemory-policy=noeviction")); }
+    return ok();
+  }
+  private function reference(namespace: bstring, key: bstring): bstring {
+    const digest = hmac.New(sha256.New, bytes.NewBufferString(this.secret).Bytes());
+    digest.Write(bytes.NewBufferString("kranbelk.redis-rate-limit.v1:" + strconv.Itoa(len(namespace)) + ":" + namespace + key).Bytes());
+    return "b:" + fmt.Sprintf("%x", digest.Sum(nil));
+  }
+  // Configuration is explicit: consume never recreates missing state.
+  public function configure(context: contextpkg.Context): Result<void> {
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?; this.policy(context)?;
+    const [response, failure] = this.client.Eval(context, quotaScript, [this.stateKey], "configure", strconv.Itoa(this.capacity), this.keyID).Text();
+    this.finish(context, failure)?;
+    if (response != "configured") { return fail(errors.New("Redis rate limit returned an invalid configuration response")); }
+    return ok();
+  }
+  public function consume(context: contextpkg.Context, options: RateLimitOptions, key: bstring): Result<RateLimitDecision> {
+    if (!namespacePattern.MatchString(options.namespace) || options.limit < 1 || options.limit > 1000000000 || options.window <= 0 || len(key) < 1 || len(key) > 512 || strings.TrimSpace(key) != key || controlPattern.MatchString(key)) { return fail(errors.New("Redis rate limit requires valid namespace, limit 1–1000000000, positive window and bounded key")); }
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?; this.policy(context)?;
+    const window = fmt.Sprintf("%019d", int64(options.window));
+    const [response, failure] = this.client.Eval(context, quotaScript, [this.stateKey], "consume", strconv.Itoa(this.capacity), this.keyID, strconv.Itoa(options.limit), window, this.reference(options.namespace, key)).Text();
+    this.finish(context, failure)?;
+    if (response == "allow") { return ok(new RateLimitDecision(true, 0)); }
+    if (!strings.HasPrefix(response, "deny:") || len(response) != 24) { return fail(errors.New("Redis rate limit returned an invalid decision")); }
+    const [retry, invalid] = strconv.ParseInt(strings.TrimPrefix(response, "deny:"), 10, 64);
+    if (invalid != nil || retry <= 0 || retry > int64(options.window)) { return fail(errors.New("Redis rate limit returned an invalid retry interval")); }
+    return ok(new RateLimitDecision(false, time.Duration(retry)));
+  }
+  // Wait for active operations, close the owned pool, and retain shared budgets.
+  public function close(): Result<void> {
+    this.mutex.Lock(); defer this.mutex.Unlock();
+    if (this.closed) { return ok(); }
+    this.closed = true; const failure = this.client.Close(); if (failure != nil) { return fail(failure); }
+    return ok();
+  }
+}
+export function createRedisRateLimitStore(options: RedisRateLimitOptions): Result<RedisRateLimitStore> {
+  if (!prefixPattern.MatchString(options.prefix) || options.capacity < 1 || options.capacity > 10000 || len(options.keySecret) < 32 || len(options.keySecret) > 1024) { return fail(errors.New("Redis rate limit requires a bounded prefix, capacity 1–10000 and a 32–1024 byte key")); }
+  const client = createRedisClient(options.url, options.allowInsecureTransport)?;
+  return ok(new RedisRateLimitStore(client, options));
+}

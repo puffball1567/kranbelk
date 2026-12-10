@@ -1,0 +1,14 @@
+/build/
+/coverage/
+/dist/
+*.exe
+coverage.out
+
+.env
+.env.*
+!.env.example
+.aws/
+.agents/
+.codex/
+.kinmokusei/
+node_modules/

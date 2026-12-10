@@ -1,0 +1,228 @@
+name: SQL backends
+
+on:
+  push:
+    paths:
+      - kranbelk.km
+      - go.mod
+      - kinmokusei.toml
+      - kinmokusei.lock
+      - examples/sql-backends/**
+      - examples/gorm-backends/**
+      - examples/sql-session/**
+      - examples/sql-rate-limit/**
+      - examples/sql-cache/**
+      - examples/sql-outbox/**
+      - examples/sql-account/**
+      - adapters/gorm/**
+      - adapters/sql-session/**
+      - adapters/sql-rate-limit/**
+      - adapters/sql-cache/**
+      - adapters/sql-outbox/**
+      - adapters/sql-account/**
+      - cmd/kranbelk/main.km
+      - cli/generator.km
+      - scripts/test_sql_backends.sh
+      - scripts/test_gorm_backends.sh
+      - scripts/test_gorm_model_generator.sh
+      - scripts/test_entity_repository.sh
+      - scripts/test_entity_relations.sh
+      - tests/fixtures/generated_entity.km.in
+      - tests/fixtures/generated_entity_relations.km.in
+      - tests/fixtures/generated_entity_optimistic.km.in
+      - tests/fixtures/entity_query_contracts.km.in
+      - tests/fixtures/entity_query_group_contracts.km.in
+      - tests/fixtures/entity_query_related_contracts.km.in
+      - tests/fixtures/entity_query_join_contracts.km.in
+      - tests/fixtures/entity_query_cursor_contracts.km.in
+      - tests/fixtures/entity_query_count_contracts.km.in
+      - tests/fixtures/entity_query_count_group_contracts.km.in
+      - tests/fixtures/entity_query_integer_contracts.km.in
+      - scripts/test_sql_session.sh
+      - scripts/test_sql_rate_limit.sh
+      - scripts/test_sql_cache.sh
+      - scripts/test_sql_outbox.sh
+      - scripts/test_sql_account.sh
+      - scripts/test_migration_cli.sh
+      - scripts/test_sql_server_test_database.sh
+      - .github/workflows/sql-backends.yml
+  pull_request:
+    paths:
+      - kranbelk.km
+      - go.mod
+      - kinmokusei.toml
+      - kinmokusei.lock
+      - examples/sql-backends/**
+      - examples/gorm-backends/**
+      - examples/sql-session/**
+      - examples/sql-rate-limit/**
+      - examples/sql-cache/**
+      - examples/sql-outbox/**
+      - examples/sql-account/**
+      - adapters/gorm/**
+      - adapters/sql-session/**
+      - adapters/sql-rate-limit/**
+      - adapters/sql-cache/**
+      - adapters/sql-outbox/**
+      - adapters/sql-account/**
+      - cmd/kranbelk/main.km
+      - cli/generator.km
+      - scripts/test_sql_backends.sh
+      - scripts/test_gorm_backends.sh
+      - scripts/test_gorm_model_generator.sh
+      - scripts/test_entity_repository.sh
+      - scripts/test_entity_relations.sh
+      - tests/fixtures/generated_entity.km.in
+      - tests/fixtures/generated_entity_relations.km.in
+      - tests/fixtures/generated_entity_optimistic.km.in
+      - tests/fixtures/entity_query_contracts.km.in
+      - tests/fixtures/entity_query_group_contracts.km.in
+      - tests/fixtures/entity_query_related_contracts.km.in
+      - tests/fixtures/entity_query_join_contracts.km.in
+      - tests/fixtures/entity_query_cursor_contracts.km.in
+      - tests/fixtures/entity_query_count_contracts.km.in
+      - tests/fixtures/entity_query_count_group_contracts.km.in
+      - tests/fixtures/entity_query_integer_contracts.km.in
+      - scripts/test_sql_session.sh
+      - scripts/test_sql_rate_limit.sh
+      - scripts/test_sql_cache.sh
+      - scripts/test_sql_outbox.sh
+      - scripts/test_sql_account.sh
+      - scripts/test_migration_cli.sh
+      - scripts/test_sql_server_test_database.sh
+      - .github/workflows/sql-backends.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: ${{ matrix.backend }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: postgres
+            image: postgres:17
+            port: 5432
+            health: pg_isready -U kranbelk -d kranbelk_test
+            dsn: postgres://kranbelk:local-test-only@127.0.0.1:5432/kranbelk_test?sslmode=disable
+            migration_url: postgres://kranbelk:local-test-only@127.0.0.1:5432/kranbelk_test?sslmode=disable
+            admin_dsn: postgres://kranbelk:local-test-only@127.0.0.1:5432/postgres?sslmode=disable
+            disposable_dsn: postgres://kranbelk:local-test-only@127.0.0.1:5432/kranbelk_test?sslmode=disable
+            disposable_migration_url: postgres://kranbelk:local-test-only@127.0.0.1:5432/kranbelk_test?sslmode=disable
+          - backend: mariadb
+            image: mariadb:11.4
+            port: 3306
+            health: mariadb-admin ping -h 127.0.0.1 --silent
+            dsn: kranbelk:local-test-only@tcp(127.0.0.1:3306)/kranbelk_test?parseTime=true&timeout=5s&charset=utf8mb4
+            migration_url: mysql://kranbelk:local-test-only@tcp(127.0.0.1:3306)/kranbelk_test?multiStatements=true
+            admin_dsn: root:local-root-only@tcp(127.0.0.1:3306)/
+            disposable_dsn: root:local-root-only@tcp(127.0.0.1:3306)/kranbelk_test?parseTime=true&charset=utf8mb4
+            disposable_migration_url: mysql://root:local-root-only@tcp(127.0.0.1:3306)/kranbelk_test?multiStatements=true
+          - backend: mysql
+            image: mysql:8.4
+            port: 3306
+            health: mysqladmin ping -h 127.0.0.1 --silent
+            dsn: kranbelk:local-test-only@tcp(127.0.0.1:3306)/kranbelk_test?parseTime=true&timeout=5s&charset=utf8mb4
+            migration_url: mysql://kranbelk:local-test-only@tcp(127.0.0.1:3306)/kranbelk_test?multiStatements=true
+            admin_dsn: root:local-root-only@tcp(127.0.0.1:3306)/
+            disposable_dsn: root:local-root-only@tcp(127.0.0.1:3306)/kranbelk_test?parseTime=true&charset=utf8mb4
+            disposable_migration_url: mysql://root:local-root-only@tcp(127.0.0.1:3306)/kranbelk_test?multiStatements=true
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          POSTGRES_USER: kranbelk
+          POSTGRES_PASSWORD: local-test-only
+          POSTGRES_DB: kranbelk_test
+          MARIADB_ROOT_PASSWORD: local-root-only
+          MARIADB_USER: kranbelk
+          MARIADB_PASSWORD: local-test-only
+          MARIADB_DATABASE: kranbelk_test
+          MYSQL_ROOT_PASSWORD: local-root-only
+          MYSQL_USER: kranbelk
+          MYSQL_PASSWORD: local-test-only
+          MYSQL_DATABASE: kranbelk_test
+        ports:
+          - ${{ matrix.port }}:${{ matrix.port }}
+        options: >-
+          --health-cmd "${{ matrix.health }}"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - name: Test GORM adapter and shared SQL transactions
+        env:
+          KRANBELK_GORM_SQL_TX_TEST_BACKEND: ${{ matrix.backend }}
+          KRANBELK_GORM_SQL_TX_TEST_DSN: ${{ matrix.dsn }}
+        run: go test -race ./...
+        working-directory: adapters/gorm
+      - name: Install Kinmokusei
+        run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
+      - name: Install SQL migration CLI
+        run: go install -tags 'postgres mysql' github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+      - name: Exercise SQL backend
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_backends.sh "${{ matrix.backend }}"
+      - name: Exercise ORM backend
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_gorm_backends.sh "${{ matrix.backend }}"
+      - name: Exercise generated ORM repository
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+          KRANBELK_SQL_BACKEND: ${{ matrix.backend }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_gorm_model_generator.sh
+      - name: Exercise generated Entity filters, relations and transaction scopes
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+          KRANBELK_SQL_BACKEND: ${{ matrix.backend }}
+          KRANBELK_RACE: "1"
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_entity_relations.sh
+      - name: Exercise resumable Entity batches
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+          KRANBELK_SQL_BACKEND: ${{ matrix.backend }}
+          KRANBELK_RACE: "1"
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_entity_repository.sh
+      - name: Exercise persistent SQL sessions
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_session.sh "${{ matrix.backend }}"
+      - name: Exercise shared SQL quotas
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_rate_limit.sh "${{ matrix.backend }}"
+      - name: Exercise shared SQL cache
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_cache.sh "${{ matrix.backend }}"
+      - name: Exercise durable SQL job outbox
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+          KRANBELK_RACE: "1"
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_outbox.sh "${{ matrix.backend }}"
+      - name: Exercise persistent SQL accounts
+        env:
+          KRANBELK_SQL_DSN: ${{ matrix.dsn }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_sql_account.sh "${{ matrix.backend }}"
+      - name: Exercise SQL migrations
+        env:
+          KRANBELK_MIGRATION_DATABASE_URL: ${{ matrix.migration_url }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" KRANBELK_MIGRATE_BINARY="$(go env GOPATH)/bin/migrate" sh scripts/test_migration_cli.sh
+      - name: Exercise disposable SQL test databases and seeds
+        env:
+          KRANBELK_SQL_TEST_ADMIN_DSN: ${{ matrix.admin_dsn }}
+          KRANBELK_SQL_DSN: ${{ matrix.disposable_dsn }}
+          KRANBELK_MIGRATION_DATABASE_URL: ${{ matrix.disposable_migration_url }}
+        run: KEIKA="$(go env GOPATH)/bin/keika" KRANBELK_MIGRATE_BINARY="$(go env GOPATH)/bin/migrate" sh scripts/test_sql_server_test_database.sh "${{ matrix.backend }}"

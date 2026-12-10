@@ -1,0 +1,34 @@
+[project]
+name = "kranbelk-gorm-backends"
+version = "0.1.0"
+go-module = "example.com/kranbelk-gorm-backends"
+go-version = "1.25"
+
+[package]
+entry = "main.km"
+min-kinmokusei = "0.4.10"
+backend = "go"
+license = "Apache-2.0"
+
+[dependencies]
+"github.com/puffball1567/kranbelk" = "v0.1.0"
+
+[imports]
+"kranbelk" = "github.com/puffball1567/kranbelk"
+
+[replace]
+"github.com/puffball1567/kranbelk" = "../.."
+
+[target]
+cgo = "disabled"
+
+[go.dependencies]
+"github.com/jackc/pgx/v5" = "v5.11.0"
+"github.com/go-sql-driver/mysql" = "v1.10.1"
+"github.com/puffball1567/kranbelk/adapters/gorm" = "v0.1.0"
+"gorm.io/gorm" = "v1.31.2"
+"example.com/kranbelk-gorm-model" = "v0.1.0"
+
+[go.replacements]
+"github.com/puffball1567/kranbelk/adapters/gorm" = "./adapter"
+"example.com/kranbelk-gorm-model" = "./model"

@@ -1,0 +1,75 @@
+import { createFakeClock } from "kranbelk";
+import { createCronTaskScheduler } from "github.com/puffball1567/kranbelk/adapters/cron";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go errors from "errors";
+import go strings from "strings";
+import go time from "time";
+function require(value:boolean,message:bstring):Result<void>{if(!value){return fail(errors.New(message));}return ok();}
+function noop(context:contextpkg.Context):Result<void>{return ok();}
+function nextAt(zone:bstring,expression:bstring,after:time.Time,want:time.Time):Result<void>{
+  const scheduler=createCronTaskScheduler(zone)?;defer scheduler.close();
+  const clock=createFakeClock(after);scheduler.useClock(clock.now)?;scheduler.cron("calendar",expression,noop)?;
+  require(scheduler.snapshot()[0].nextRun.Equal(want),"incorrect next occurrence for "+zone+" "+expression)?;return ok();
+}
+function validation():Result<void>{
+  const longZone:bstring=strings.Repeat("x",129); const longExpression:bstring=strings.Repeat("*",257); const longName:bstring=strings.Repeat("n",129);
+  const badZones:bstring[]=["","Local","../UTC","/etc/passwd","UTC?","No/Such_Zone",longZone];
+  for(const zone of badZones){const [_,failure]=createCronTaskScheduler(zone);require(failure!=nil,"invalid time zone accepted")?;}
+  const scheduler=createCronTaskScheduler("UTC")?;defer scheduler.close();
+  const [noClock]=scheduler.useClock(null);require(noClock!=nil,"nil clock accepted")?;
+  const clock=createFakeClock(time.Date(2026,time.January,1,0,0,0,0,time.UTC));scheduler.useClock(clock.now)?;
+  const badExpressions:bstring[]=["","* * * * * *","@daily","CRON_TZ=UTC 0 0 * * *","TZ=UTC 0 0 * * *","0 0 30 2 *","*/0 * * * *","61 * * * *","0 0 * * 7","* * * * *\n",longExpression];
+  for(const expression of badExpressions){
+    const [failure]=scheduler.cron("candidate",expression,noop);require(failure!=nil&&len(scheduler.snapshot())==0,"invalid expression consumed task name")?;
+  }
+  const badNames:bstring[]=["","a/b"," bad",longName];
+  for(const name of badNames){const [failure]=scheduler.cron(name,"* * * * *",noop);require(failure!=nil,"invalid name accepted")?;}
+  const [noCallback]=scheduler.cron("candidate","* * * * *",null);require(noCallback!=nil,"nil callback accepted")?;
+  const [_,noContext]=scheduler.runDue(nil);const [noRunContext]=scheduler.run(nil);require(noContext!=nil&&noRunContext!=nil,"nil context reached scheduler")?;
+  const [_,empty]=scheduler.runDue(contextpkg.Background());require(empty!=nil,"empty scheduler executed")?;
+  const [stopped,cancel]=contextpkg.WithCancel(contextpkg.Background());cancel();const [_,canceled]=scheduler.runDue(stopped);require(canceled==contextpkg.Canceled,"canceled context was not preserved")?;
+  scheduler.cron("candidate"," *  * *  * * ",noop)?;const [duplicate]=scheduler.cron("candidate","* * * * *",noop);require(duplicate!=nil,"duplicate task accepted")?;
+  const [lateClock]=scheduler.useClock(clock.now);require(lateClock!=nil,"late clock replacement accepted")?;
+  const rows=scheduler.snapshot();require(rows[0].expression=="* * * * *"&&rows[0].timezone=="UTC","expression metadata is not canonical")?;
+  const initial=scheduler.runDue(contextpkg.Background())?;require(initial==0,"cron task ran before first occurrence")?;
+  const [late]=scheduler.cron("late","* * * * *",noop);require(late!=nil,"late registration accepted")?;
+  scheduler.close();scheduler.close();const [_,closed]=scheduler.runDue(contextpkg.Background());require(closed!=nil&&len(scheduler.snapshot())==1,"closed scheduler lost metadata or executed")?;
+  return ok();
+}
+function calendar():Result<void>{
+  const scheduler=createCronTaskScheduler("Asia/Tokyo")?;defer scheduler.close();
+  const clock=createFakeClock(time.Date(2026,time.January,1,23,59,0,0,time.UTC));scheduler.useClock(clock.now)?;
+  let order:bstring="";
+  scheduler.cron("daily","0 9 * * *",(context:contextpkg.Context):Result<void>=>{order+="d";require(scheduler.snapshot()[0].running,"running state unavailable inside callback")?;return ok();})?;
+  scheduler.cron("minute","* * * * *",(context:contextpkg.Context):Result<void>=>{order+="m";return ok();})?;
+  let rows=scheduler.snapshot();rows[0].name="changed";rows[0].expression="bad";rows[0].running=true;
+  require(scheduler.snapshot()[0].name=="daily"&&!scheduler.snapshot()[0].running,"snapshot mutated registration")?;
+  clock.advance(5*time.Minute)?;const count=scheduler.runDue(contextpkg.Background())?;require(count==2&&order=="dm","missed cron occurrences were not coalesced in registration order")?;
+  const repeated=scheduler.runDue(contextpkg.Background())?;require(repeated==0,"cron occurrence executed twice")?;
+  require(scheduler.snapshot()[0].nextRun.Equal(time.Date(2026,time.January,3,0,0,0,0,time.UTC)),"local daily occurrence advanced incorrectly")?;
+  // Spring gap skips the absent local 02:30. Fall overlap runs each real 01:30.
+  nextAt("America/New_York","30 2 * * *",time.Date(2026,time.March,8,6,59,0,0,time.UTC),time.Date(2026,time.March,9,6,30,0,0,time.UTC))?;
+  nextAt("America/New_York","30 1 * * *",time.Date(2026,time.November,1,5,0,0,0,time.UTC),time.Date(2026,time.November,1,5,30,0,0,time.UTC))?;
+  nextAt("America/New_York","30 1 * * *",time.Date(2026,time.November,1,5,30,0,0,time.UTC),time.Date(2026,time.November,1,6,30,0,0,time.UTC))?;
+  nextAt("UTC","0 0 29 2 *",time.Date(2025,time.March,1,0,0,0,0,time.UTC),time.Date(2028,time.February,29,0,0,0,0,time.UTC))?;
+  nextAt("UTC","0 0 13 * MON",time.Date(2026,time.January,11,0,0,0,0,time.UTC),time.Date(2026,time.January,12,0,0,0,0,time.UTC))?;
+  nextAt("UTC","0 0 13 * MON",time.Date(2026,time.January,12,0,0,0,0,time.UTC),time.Date(2026,time.January,13,0,0,0,0,time.UTC))?;
+  return ok();
+}
+function failures():Result<void>{
+  const scheduler=createCronTaskScheduler("UTC")?;defer scheduler.close();const context=contextpkg.Background();
+  const clock=createFakeClock(time.Date(2026,time.January,1,0,0,0,0,time.UTC));scheduler.useClock(clock.now)?;
+  const boom=errors.New("cron handler failed");let calls=0;
+  scheduler.cron("first","* * * * *",(context:contextpkg.Context):Result<void>=>{return fail(boom);})?;
+  scheduler.cron("second","* * * * *",(context:contextpkg.Context):Result<void>=>{calls++;return ok();})?;
+  clock.advance(time.Minute)?;const [_,failure]=scheduler.runDue(context);require(failure==boom&&calls==0&&!scheduler.snapshot()[0].running,"handler failure was lost or later work executed")?;
+  const remaining=scheduler.runDue(context)?;require(remaining==1&&calls==1,"failed occurrence retried immediately or later task was lost")?;
+  const invalid=createCronTaskScheduler("UTC")?;defer invalid.close();let broken=false;
+  invalid.useClock(():time.Time=>{if(broken){return time.Time{};}return time.Date(2026,time.January,1,0,0,0,0,time.UTC);})?;
+  invalid.cron("clock","* * * * *",noop)?;broken=true;const [_,badClock]=invalid.runDue(context);require(badClock!=nil&&!invalid.snapshot()[0].running,"invalid clock reached callback")?;
+  return ok();
+}
+function check():Result<void>{validation()?;calendar()?;failures()?;fmt.Println("cron source contracts ok");return ok();}
+function main():void{const [failure]=check();if(failure!=nil){fmt.Fprintln(os.Stderr,failure.Error());os.Exit(1);}}

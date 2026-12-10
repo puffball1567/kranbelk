@@ -1,0 +1,153 @@
+import { TimeSource, SQLDatabase, SQLDialect, CacheStore, CacheRead } from "github.com/puffball1567/kranbelk";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go regexp from "regexp";
+import go strings from "strings";
+import go sync from "sync";
+import go time from "time";
+
+const namespacePattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9._-]{0,127}$");
+const controlPattern = regexp.MustCompile("[[:cntrl:]]");
+function validateKey(namespace: bstring, key: bstring): Result<void> {
+  if (!namespacePattern.MatchString(namespace) || len(key) < 1 || len(key) > 512 || strings.TrimSpace(key) != key || controlPattern.MatchString(key)) { return fail(errors.New("SQL cache requires a valid namespace and a bounded key without surrounding whitespace or control characters")); }
+  return ok();
+}
+
+// These tables are independent of the core SQLite cache. Apply via migrations.
+export function sqlCacheSchema(backend: bstring): Result<bstring[]> {
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  let namespace: bstring = "BLOB"; let key: bstring = "BLOB"; let value: bstring = "BLOB";
+  let engine: bstring = ""; let valueLength: bstring = "length(cache_value)";
+  let types: bstring = ", CHECK (typeof(namespace)='blob' AND typeof(cache_key)='blob' AND typeof(cache_value)='blob' AND typeof(expires_ns)='integer')";
+  if (backend == "postgres") { namespace = "BYTEA"; key = "BYTEA"; value = "BYTEA"; types = ""; valueLength = "octet_length(cache_value)"; }
+  else if (backend == "mysql" || backend == "mariadb") { namespace = "VARBINARY(128)"; key = "VARBINARY(512)"; value = "MEDIUMBLOB"; engine = " ENGINE=InnoDB"; types = ""; valueLength = "octet_length(cache_value)"; }
+  return ok([
+    "CREATE TABLE kranbelk_sql_cache_settings (id INTEGER PRIMARY KEY CHECK (id=1), capacity INTEGER NOT NULL CHECK (capacity BETWEEN 1 AND 1000000))" + engine,
+    "CREATE TABLE kranbelk_sql_cache_entries (namespace " + namespace + " NOT NULL, cache_key " + key + " NOT NULL, cache_value " + value + " NOT NULL, expires_ns BIGINT NOT NULL CHECK (expires_ns>0), PRIMARY KEY (namespace,cache_key), CHECK (length(namespace) BETWEEN 1 AND 128), CHECK (length(cache_key) BETWEEN 1 AND 512), CHECK (" + valueLength + "<=65536)" + types + ")" + engine,
+    "CREATE INDEX kranbelk_sql_cache_expiry ON kranbelk_sql_cache_entries (expires_ns)"
+  ]);
+}
+
+export class SQLCacheStore {
+  private database: SQLDatabase;
+  private dialect: SQLDialect;
+  private capacity: int;
+  private clock: () => time.Time;
+  private mutex: sync.RWMutex;
+  private closed: boolean;
+  constructor(database: SQLDatabase, dialect: SQLDialect, capacity: int, clock: () => time.Time) { this.database = database; this.dialect = dialect; this.capacity = capacity; this.clock = clock; }
+  public function adapter(): CacheStore { return CacheStore {
+    get: (context: contextpkg.Context, namespace: bstring, key: bstring): Result<CacheRead | null> => { const value = this.get(context, namespace, key)?; return ok(value); },
+    put: this.put, remove: this.remove,
+  }; }
+  private function active(context: contextpkg.Context): Result<void> {
+    if (inspectNil(context)) { return fail(errors.New("SQL cache context must not be nil")); }
+    const canceled = context.Err(); if (canceled != nil) { return fail(canceled); }
+    if (this.closed) { return fail(errors.New("SQL cache store is closed")); }
+    return ok();
+  }
+  private function markers(): Result<bstring[]> {
+    let values: bstring[] = [];
+    for (let index = 1; index <= 4; index++) { const marker = this.dialect.placeholder(index)?; values = append(values, marker); }
+    return ok(values);
+  }
+  private function now(ttl: time.Duration): Result<int64> {
+    const at = this.clock();
+    if (at.Before(time.Unix(0, 0)) || at.After(time.Unix(0, 9223372036854775807))) { return fail(errors.New("SQL cache clock is outside the nanosecond range")); }
+    const now = at.UnixNano();
+    if (int64(ttl) > 9223372036854775807 - now) { return fail(errors.New("SQL cache expiry overflows the nanosecond range")); }
+    return ok(now);
+  }
+  private function transaction(context: contextpkg.Context, work: (transaction: *sql.Tx) => Result<void>): Result<void> {
+    if (this.dialect.backend() == "sqlite") { return this.database.withTransaction(context, nil, work); }
+    // Read fresh committed state after waiting for the shared guard row.
+    const options = sql.TxOptions { Isolation: sql.LevelReadCommitted };
+    return this.database.withTransaction(context, &options, work);
+  }
+  private function checkEngine(context: contextpkg.Context, pool: *sql.DB): Result<void> {
+    if (this.dialect.backend() != "mysql" && this.dialect.backend() != "mariadb") { return ok(); }
+    const rows = pool.QueryContext(context, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('kranbelk_sql_cache_settings','kranbelk_sql_cache_entries')")?;
+    defer rows.Close(); let count = 0;
+    while (rows.Next()) { let engine: bstring = ""; rows.Scan(&engine)?; if (engine != "InnoDB") { return fail(errors.New("SQL cache tables must use InnoDB")); } count++; }
+    const failure = rows.Err(); if (failure != nil) { return fail(failure); }
+    if (count != 2) { return fail(errors.New("SQL cache requires explicit schema installation")); }
+    return ok();
+  }
+  private function configureTransaction(context: contextpkg.Context, transaction: *sql.Tx): Result<void> {
+    const marker = this.dialect.placeholder(1)?;
+    let suffix: bstring = " ON CONFLICT(id) DO NOTHING";
+    if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE id=id"; }
+    const inserted = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_cache_settings (id,capacity) VALUES (1," + marker + ")" + suffix, this.capacity)?;
+    // A real writer/row lock; unchanged MySQL UPDATE may report zero affected rows.
+    const locked = transaction.ExecContext(context, "UPDATE kranbelk_sql_cache_settings SET capacity=capacity WHERE id=1")?;
+    let capacity = 0; transaction.QueryRowContext(context, "SELECT capacity FROM kranbelk_sql_cache_settings WHERE id=1").Scan(&capacity)?;
+    if (capacity != this.capacity) { return fail(errors.New("SQL cache configuration conflicts with persisted settings")); }
+    return ok();
+  }
+  public function configure(context: contextpkg.Context): Result<void> {
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    const pool = this.database.native()?; this.checkEngine(context, pool)?;
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => { return this.configureTransaction(context, transaction); });
+  }
+  public function get(context: contextpkg.Context, namespace: bstring, key: bstring): Result<CacheRead> {
+    validateKey(namespace, key)?;
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    const pool = this.database.native()?; this.checkEngine(context, pool)?;
+    const marker = this.markers()?;
+    let capacity = 0; let found = 0; let value: byte[] = nil; let expires = sql.NullInt64 {}; let present = false;
+    // Settings and entry share one read snapshot; this path never writes or cleans.
+    pool.QueryRowContext(context, "SELECT s.capacity,CASE WHEN e.cache_key IS NULL THEN 0 ELSE 1 END,e.cache_value,e.expires_ns,CASE WHEN e.cache_value IS NULL THEN 0 ELSE 1 END FROM kranbelk_sql_cache_settings s LEFT JOIN kranbelk_sql_cache_entries e ON e.namespace=" + marker[0] + " AND e.cache_key=" + marker[1] + " WHERE s.id=1", bytes.NewBufferString(namespace).Bytes(), bytes.NewBufferString(key).Bytes()).Scan(&capacity, &found, &value, &expires, &present)?;
+    if (capacity != this.capacity) { return fail(errors.New("SQL cache configuration conflicts with persisted settings")); }
+    const now = this.now(0)?;
+    this.active(context)?;
+    if (found == 0) { return ok(new CacheRead("", false)); }
+    if (!present || !expires.Valid || expires.Int64 <= 0 || len(value) > 65536) { return fail(errors.New("SQL cache returned an invalid entry")); }
+    if (expires.Int64 <= now) { return ok(new CacheRead("", false)); }
+    return ok(new CacheRead(bstring(value), true));
+  }
+  public function put(context: contextpkg.Context, namespace: bstring, key: bstring, value: bstring, ttl: time.Duration): Result<void> {
+    validateKey(namespace, key)?;
+    if (len(value) > 65536 || ttl <= 0) { return fail(errors.New("SQL cache requires a value of at most 65536 bytes and a positive TTL")); }
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    const pool = this.database.native()?; this.checkEngine(context, pool)?; const marker = this.markers()?;
+    const namespaceBytes = bytes.NewBufferString(namespace).Bytes(); const keyBytes = bytes.NewBufferString(key).Bytes(); const contents = bytes.NewBufferString(value).Bytes();
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.configureTransaction(context, transaction)?;
+      const now = this.now(ttl)?;
+      const expired = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_cache_entries WHERE expires_ns<=" + marker[0], now)?;
+      let existing = 0; transaction.QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_sql_cache_entries WHERE namespace=" + marker[0] + " AND cache_key=" + marker[1], namespaceBytes, keyBytes).Scan(&existing)?;
+      if (existing == 0) { let occupied = 0; transaction.QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_sql_cache_entries").Scan(&occupied)?; if (occupied >= this.capacity) { return fail(errors.New("SQL cache capacity exhausted")); } }
+      let suffix: bstring = " ON CONFLICT(namespace,cache_key) DO UPDATE SET cache_value=excluded.cache_value,expires_ns=excluded.expires_ns";
+      if (this.dialect.backend() == "mysql" || this.dialect.backend() == "mariadb") { suffix = " ON DUPLICATE KEY UPDATE cache_value=VALUES(cache_value),expires_ns=VALUES(expires_ns)"; }
+      const written = transaction.ExecContext(context, "INSERT INTO kranbelk_sql_cache_entries (namespace,cache_key,cache_value,expires_ns) VALUES (" + marker[0] + "," + marker[1] + "," + marker[2] + "," + marker[3] + ")" + suffix, namespaceBytes, keyBytes, contents, now + int64(ttl))?;
+      // MySQL affected-row modes differ. Verify the actual saved bytes and deadline.
+      let stored: byte[] = nil; let expiry: int64 = 0; let present = false;
+      transaction.QueryRowContext(context, "SELECT cache_value,expires_ns,CASE WHEN cache_value IS NULL THEN 0 ELSE 1 END FROM kranbelk_sql_cache_entries WHERE namespace=" + marker[0] + " AND cache_key=" + marker[1], namespaceBytes, keyBytes).Scan(&stored, &expiry, &present)?;
+      if (!present || !bytes.Equal(stored, contents) || expiry != now + int64(ttl)) { return fail(errors.New("SQL cache entry was not persisted")); }
+      return ok();
+    });
+  }
+  public function remove(context: contextpkg.Context, namespace: bstring, key: bstring): Result<void> {
+    validateKey(namespace, key)?;
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    const pool = this.database.native()?; this.checkEngine(context, pool)?; const marker = this.markers()?;
+    return this.transaction(context, (transaction: *sql.Tx): Result<void> => {
+      this.configureTransaction(context, transaction)?;
+      const removed = transaction.ExecContext(context, "DELETE FROM kranbelk_sql_cache_entries WHERE namespace=" + marker[0] + " AND cache_key=" + marker[1], bytes.NewBufferString(namespace).Bytes(), bytes.NewBufferString(key).Bytes())?;
+      let remaining = 0; transaction.QueryRowContext(context, "SELECT COUNT(*) FROM kranbelk_sql_cache_entries WHERE namespace=" + marker[0] + " AND cache_key=" + marker[1], bytes.NewBufferString(namespace).Bytes(), bytes.NewBufferString(key).Bytes()).Scan(&remaining)?;
+      if (remaining != 0) { return fail(errors.New("SQL cache removal was not persisted")); }
+      return ok();
+    });
+  }
+  public function close(): void { this.mutex.Lock(); defer this.mutex.Unlock(); this.closed = true; }
+}
+
+export function createSQLCacheStoreWithClock(database: SQLDatabase | null, backend: bstring, capacity: int, clock: TimeSource | null): Result<SQLCacheStore> {
+  if (database == null || clock == null || capacity < 1 || capacity > 1000000) { return fail(errors.New("SQL cache requires a database, clock and capacity of 1–1000000")); }
+  const dialect = new SQLDialect(backend); const marker = dialect.placeholder(1)?;
+  const pool = database.native()?;
+  return ok(new SQLCacheStore(database, dialect, capacity, clock));
+}
+export function createSQLCacheStore(database: SQLDatabase | null, backend: bstring, capacity: int): Result<SQLCacheStore> { return createSQLCacheStoreWithClock(database, backend, capacity, (): time.Time => { return time.Now(); }); }

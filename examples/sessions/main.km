@@ -1,0 +1,186 @@
+import { createAuthenticationCallback, Application, AuthenticationOptions, Container, Context, MemorySessionStore, PrincipalKey, ServiceKey, ServiceProvider, ServiceResolver, Session, SessionManager, authenticationRequired, createApplication, createKernel, createMemorySessionStore, createSessionManager, defaultCORSOptions, defaultCSRFOptions, defaultFormCSRFOptions, defaultRuntimeOptions, defaultSecurityHeadersOptions, defaultSessionOptions, principalFromContext } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+const storeKey = ServiceKey<MemorySessionStore> { name: "sessions.store" };
+const managerKey = ServiceKey<SessionManager> { name: "sessions.manager" };
+const principalKey = PrincipalKey<Session> { name: "session" };
+const requestKey = ServiceKey<Session> { name: "sessions.request" };
+
+function sessionProvider(): ServiceProvider {
+  let owned: MemorySessionStore | null = null;
+  return ServiceProvider {
+    name: "sessions",
+    register: (container: Container): Result<void> => {
+      container.singleton<MemorySessionStore>(storeKey, nil, (services: ServiceResolver): Result<MemorySessionStore> => {
+        const store = createMemorySessionStore(1000)?;
+        owned = store;
+        return ok(store);
+      })?;
+      container.singleton<SessionManager>(managerKey, [storeKey.name], (services: ServiceResolver): Result<SessionManager> => {
+        const store = services.get(storeKey)?;
+        let options = defaultSessionOptions();
+        // Local HTTP demo only. Production keeps the HTTPS defaults.
+        options.cookieName = "demo-session";
+        options.secure = false;
+        return createSessionManager(options, store.adapter());
+      })?;
+      return container.scoped<Session>(requestKey, nil, (services: ServiceResolver): Result<Session> => { return principalFromContext<Session>(services.context(), principalKey); });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      const manager = services.get(managerKey)?;
+      const store = services.get(storeKey)?;
+      app.securityHeaders(defaultSecurityHeadersOptions())?;
+      let cors = defaultCORSOptions(["https://web.example"]);
+      cors.allowCredentials = true;
+      cors.allowedHeaders = append(cors.allowedHeaders, "X-CSRF-Token", "X-Demo-Password");
+      app.cors(cors)?;
+      app.getResult("/session", (context: Context): Result<void> => {
+        const [existing, err] = manager.current(context);
+        if (err == nil) { context.text(200, existing.csrfToken()); return ok(); }
+        if (!errors.Is(err, authenticationRequired())) { return fail(err); }
+        const anonymous = manager.start(context, "")?;
+        context.text(200, anonymous.csrfToken());
+        return ok();
+      });
+      const login = app.group("/login");
+      login.authenticate<Session>(principalKey, AuthenticationOptions { challenge: "Session" }, createAuthenticationCallback<Session>(manager.current))?;
+      login.csrf(defaultCSRFOptions(), (context: Context): Result<bstring> => {
+        const session = context.principal<Session>(principalKey)?;
+        return ok(session.csrfToken());
+      })?;
+      login.postResult("", (context: Context): Result<void> => {
+        // Demonstration verifier only; replace with an application's credential verifier.
+        if (context.header("X-Demo-Password") != "demo-only") { context.status(401); return ok(); }
+        const session = manager.rotate(context, "demo-user")?;
+        context.text(200, session.csrfToken());
+        return ok();
+      });
+      const account = app.group("/account");
+      account.authenticate<Session>(principalKey, AuthenticationOptions { challenge: "Session" }, manager.authenticate)?;
+      account.csrfForm(defaultFormCSRFOptions(), (context: Context): Result<bstring> => {
+        const request = context.services()?;
+        const session = request.get(requestKey)?;
+        return ok(session.csrfToken());
+      })?;
+      account.getResult("", (context: Context): Result<void> => {
+        const request = context.services()?;
+        const session = request.get(requestKey)?;
+        context.text(200, session.subject());
+        return ok();
+      });
+      account.post("/update", (context: Context): void => { context.status(204); });
+      account.postResult("/flash", (context: Context): Result<void> => {
+        const session = context.principal<Session>(principalKey)?;
+        store.putFlash(context.requestContext(), session.id(), "notice", "saved")?;
+        context.redirect(303, "/account/flash");
+        return ok();
+      });
+      account.getResult("/flash", (context: Context): Result<void> => {
+        const session = context.principal<Session>(principalKey)?;
+        const notice = store.takeFlash(context.requestContext(), session.id(), "notice")?;
+        if (!notice.found) { context.status(204); return ok(); }
+        context.text(200, notice.value);
+        return ok();
+      });
+      account.postResult("/renew", (context: Context): Result<void> => {
+        const current = context.principal<Session>(principalKey)?;
+        const renewed = manager.rotate(context, current.subject())?;
+        context.text(200, renewed.csrfToken());
+        return ok();
+      });
+      account.postResult("/logout", (context: Context): Result<void> => { manager.logout(context)?; context.status(204); return ok(); });
+      return ok();
+    },
+    shutdown: (context: contextpkg.Context): Result<void> => { const ownedStore = owned; if (ownedStore != null) { ownedStore.close(); } return ok(); },
+  };
+}
+
+function verifyExample(app: Application): Result<void> {
+  const client = app.testClient();
+  const noSession = client.get("/account")?;
+  if (noSession.status() != 401) { return fail(fmt.Errorf("missing session was accepted")); }
+  const initial = client.get("/session")?;
+  if (initial.status() != 200 || initial.header("Cache-Control") != "no-store" || initial.header("Set-Cookie") == "") { return fail(fmt.Errorf("anonymous session was not established")); }
+  const anonymousCookie = initial.header("Set-Cookie");
+  const anonymous = client.get("/account")?;
+  if (anonymous.status() != 401) { return fail(fmt.Errorf("anonymous session authenticated")); }
+  const headers = makeMap[bstring, bstring]();
+  headers["X-Demo-Password"] = "demo-only";
+  const missing = client.request("POST", "/login", "", headers)?;
+  if (missing.status() != 403) { return fail(fmt.Errorf("login bypassed CSRF")); }
+  headers["X-CSRF-Token"] = initial.body();
+  headers["X-Demo-Password"] = "wrong";
+  const badLogin = client.request("POST", "/login", "", headers)?;
+  if (badLogin.status() != 401 || badLogin.header("Set-Cookie") != "") { return fail(fmt.Errorf("failed verifier rotated session")); }
+  headers["X-Demo-Password"] = "demo-only";
+  const loggedIn = client.request("POST", "/login", "", headers)?;
+  if (loggedIn.status() != 200 || loggedIn.body() == initial.body() || loggedIn.header("Set-Cookie") == anonymousCookie) { return fail(fmt.Errorf("login did not rotate ID and CSRF token")); }
+  const authenticatedCookie = loggedIn.header("Set-Cookie");
+  const account = client.get("/account")?;
+  if (account.status() != 200 || account.body() != "demo-user" || account.header("Set-Cookie") != "") { return fail(fmt.Errorf("cookie replay or scoped principal failed")); }
+  const staleToken = client.request("POST", "/account/update", "", headers)?;
+  if (staleToken.status() != 403) { return fail(fmt.Errorf("old anonymous CSRF token was accepted")); }
+  headers["Cookie"] = anonymousCookie;
+  const oldID = app.testClient().request("GET", "/account", "", headers)?;
+  if (oldID.status() != 401) { return fail(fmt.Errorf("old anonymous ID remained valid")); }
+  delete(headers, "Cookie");
+  headers["X-CSRF-Token"] = loggedIn.body();
+  const updated = client.request("POST", "/account/update", "", headers)?;
+  if (updated.status() != 204) { return fail(fmt.Errorf("session CSRF failed")); }
+  const formHeaders = makeMap[bstring, bstring]();
+  formHeaders["Content-Type"] = "application/x-www-form-urlencoded";
+  const flashRedirect = client.request("POST", "/account/flash", "_token=" + loggedIn.body(), formHeaders)?;
+  if (flashRedirect.status() != 303 || flashRedirect.header("Location") != "/account/flash") { return fail(fmt.Errorf("flash redirect failed")); }
+  const flashShown = client.get("/account/flash")?;
+  const flashSpent = client.get("/account/flash")?;
+  if (flashShown.status() != 200 || flashShown.body() != "saved" || flashSpent.status() != 204) { return fail(fmt.Errorf("flash was not consumed once")); }
+  const secondClient = app.testClient();
+  const secondSession = secondClient.get("/session")?;
+  const crossed = secondClient.request("POST", "/login", "", headers)?;
+  if (secondSession.status() != 200 || crossed.status() != 403) { return fail(fmt.Errorf("CSRF crossed sessions")); }
+  const renewed = client.request("POST", "/account/renew", "", headers)?;
+  if (renewed.status() != 200 || renewed.body() == loggedIn.body()) { return fail(fmt.Errorf("renewal did not rotate token")); }
+  headers["Cookie"] = authenticatedCookie;
+  const oldAuthenticated = app.testClient().request("GET", "/account", "", headers)?;
+  if (oldAuthenticated.status() != 401) { return fail(fmt.Errorf("renewed ID was not revoked")); }
+  delete(headers, "Cookie");
+  headers["X-CSRF-Token"] = renewed.body();
+  const logout = client.request("POST", "/account/logout", "", headers)?;
+  if (logout.status() != 204 || logout.header("Set-Cookie") == "") { return fail(fmt.Errorf("logout did not clear cookie")); }
+  const afterLogout = client.get("/account")?;
+  headers["Cookie"] = renewed.header("Set-Cookie");
+  const revoked = app.testClient().request("GET", "/account", "", headers)?;
+  if (afterLogout.status() != 401 || revoked.status() != 401) { return fail(fmt.Errorf("logout did not revoke session")); }
+  headers["Origin"] = "https://web.example";
+  headers["Access-Control-Request-Method"] = "POST";
+  headers["Access-Control-Request-Headers"] = "X-CSRF-Token";
+  const preflight = app.testClient().request("OPTIONS", "/account/update", "", headers)?;
+  if (preflight.status() != 204) { return fail(fmt.Errorf("session middleware intercepted preflight")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  kernel.add(sessionProvider())?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const app = kernel.start(contextpkg.Background(), time.Second)?;
+    verifyExample(app)?;
+    kernel.shutdown(contextpkg.Background())?;
+    fmt.Println("kranbelk sessions integration ok");
+    return ok();
+  }
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return kernel.runUntil(context, defaultRuntimeOptions());
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

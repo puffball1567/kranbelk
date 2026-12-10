@@ -1,0 +1,57 @@
+import { MailMessage, createFakeMailTransport, createHTMLMailMessage, createMailAttachment, createHTMLMailTemplate, createFakeNotificationChannel, createNotificationDispatcher, createNotificationTemplate, mailNotificationChannel, sendMail } from "../../kranbelk";
+import go contextpkg from "context";
+import go bytes from "bytes";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+
+function run(): Result<void> {
+  const context = contextpkg.Background();
+  const mail = createFakeMailTransport();
+  defer mail.close();
+  const channel = mailNotificationChannel(mail.adapter(), "sender@example.test")?;
+  const audit = createFakeNotificationChannel();
+  defer audit.close();
+  const dispatcher = createNotificationDispatcher();
+  defer dispatcher.close();
+  dispatcher.register("mail", channel)?;
+  dispatcher.register("audit", audit.adapter())?;
+  const template = createNotificationTemplate("Report {{id}} ready", "Your report {{id}} is ready.")?;
+  let values = makeMap[bstring, bstring]();
+  values["id"] = "42";
+  const notification = template.render("alice@example.test", values)?;
+  dispatcher.sendVia(["audit", "mail"], context, notification)?;
+  const messages = mail.messages();
+  if (len(messages) != 1 || messages[0].to[0] != "alice@example.test" || messages[0].subject != "Report 42 ready") {
+    return fail(errors.New("mail notification was not recorded"));
+  }
+  if (len(audit.notifications()) != 1) { return fail(errors.New("notification was not recorded")); }
+  sendMail(mail.adapter(), context, new MailMessage("sender@example.test", ["bob@example.test"], "Welcome", "Hello"))?;
+  if (len(mail.messages()) != 2) { return fail(errors.New("direct mail was not recorded")); }
+  const htmlMail = createHTMLMailMessage("sender@example.test", ["carol@example.test"], "Report ready", "Your report is ready.", "<p>Your <strong>report</strong> is ready.</p>")?;
+  sendMail(mail.adapter(), context, htmlMail)?;
+  const history = mail.messages();
+  if (len(history) != 3 || history[2].text != htmlMail.text || history[2].htmlBody != htmlMail.htmlBody) { return fail(errors.New("HTML mail alternative was not retained")); }
+  const greeting = createHTMLMailTemplate("Hello {{name}}", "Hello {{name}}. View {{url}}", "<p>Hello <strong>{{name}}</strong></p><a href=\"{{url}}\">View report</a>")?;
+  let greetingValues = makeMap[bstring, bstring]();
+  greetingValues["name"] = "Alice <script>"; greetingValues["url"] = "https://example.test/report?a=1&b=2";
+  const rendered = greeting.render("sender@example.test", ["alice@example.test"], greetingValues)?;
+  sendMail(mail.adapter(), context, rendered)?;
+  if (len(mail.messages()) != 4 || rendered.htmlBody != "<p>Hello <strong>Alice &lt;script&gt;</strong></p><a href=\"https://example.test/report?a=1&amp;b=2\">View report</a>") { return fail(errors.New("HTML mail template did not escape its values")); }
+  const reportBytes = bytes.NewBufferString("id,status\n42,ready\n").Bytes();
+  const report = createMailAttachment("報告.csv", "text/csv", reportBytes)?;
+  const reportMail = greeting.render("sender@example.test", ["alice@example.test"], greetingValues)?;
+  reportMail.attach(report)?;
+  sendMail(mail.adapter(), context, reportMail)?;
+  const withFile = mail.messages();
+  if (len(withFile) != 5 || len(withFile[4].attachments) != 1) { return fail(errors.New("mail attachment was not retained")); }
+  const savedFile = withFile[4].attachments[0];
+  if (savedFile == null || savedFile.name() != "報告.csv" || savedFile.size() != len(reportBytes)) { return fail(errors.New("mail attachment was not retained")); }
+  fmt.Println("kranbelk notification integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

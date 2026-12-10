@@ -1,0 +1,31 @@
+import { createHTMLMailTemplate, createViewSet } from "kranbelk";
+import go htmltemplate from "html/template";
+import go os from "os";
+import go fmt from "fmt";
+import go errors from "errors";
+import go strings from "strings";
+
+function verify(): Result<void> {
+  const expected = os.Getenv("KRANBELK_HTML_RUNTIME_EXPECT");
+  if (expected != "allow" && expected != "deny") { return fail(errors.New("HTML runtime test requires an explicit expectation")); }
+  const [template, templateFailure] = createHTMLMailTemplate("Hi {{name}}", "Hello {{name}}", "<p>Hello {{name}}</p>");
+  const views = createViewSet();
+  const compiled = htmltemplate.New("layout").Parse("<p>View</p>")?;
+  const [viewFailure] = views.addParsed("page", compiled, "layout");
+  if (expected == "deny") {
+    // A failed Result exposes only its error; the payload is not a value.
+    if (templateFailure == nil || viewFailure == nil) { return fail(errors.New("unsupported runtime permitted HTML rendering")); }
+    if (!strings.Contains(templateFailure.Error(), "patched stable Go runtime") || !strings.Contains(viewFailure.Error(), "patched stable Go runtime")) { return fail(errors.New("unsupported runtime did not fail with the runtime guard")); }
+  } else {
+    if (templateFailure != nil || viewFailure != nil) { return fail(errors.Join(templateFailure, viewFailure)); }
+    let values = makeMap[bstring, bstring](); values["name"] = "<script>";
+    const message = template.render("sender@example.test", ["alice@example.test"], values)?;
+    if (message.htmlBody != "<p>Hello &lt;script&gt;</p>" || message.text != "Hello <script>") { return fail(errors.New("HTML template did not preserve the text/escaped HTML boundary")); }
+  }
+  fmt.Println("kranbelk HTML runtime guard " + expected + " verified");
+  return ok();
+}
+function main(): void {
+  const [failure] = verify();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+}

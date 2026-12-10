@@ -1,0 +1,103 @@
+import { SQLDatabase, SQLSeed, SQLServerTestDatabase, SQLServerTestOptions, createSQLServerTestDatabase, openSQLDatabase, runSQLSeedsForEnvironment } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysqldriver from "github.com/go-sql-driver/mysql";
+import go pgxstdlib from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go strings from "strings";
+
+function main(): void {
+  const [runError] = run();
+  if (runError != nil) { fmt.Fprintln(os.Stderr, runError.Error()); os.Exit(1); }
+}
+
+function testSource(value: bstring, name: bstring): Result<bstring> {
+  if (!strings.Contains(value, "/kranbelk_test")) { return fail(errors.New("test URL must refer to kranbelk_test")); }
+  return ok(strings.Replace(value, "/kranbelk_test", "/" + name, 1));
+}
+
+function closeAdministrator(administrator: SQLDatabase): void { const [_] = administrator.close(); }
+function closeFixture(fixture: SQLServerTestDatabase): void { const [_] = fixture.close(); }
+
+function seedAccount(request: contextpkg.Context, transaction: *sql.Tx, backend: bstring, id: int64, name: bstring): Result<void> {
+  let query: bstring = "INSERT INTO kranbelk_test_accounts (id, name) VALUES (?, ?) ON DUPLICATE KEY UPDATE name = VALUES(name)";
+  if (backend == "postgres") {
+    query = "INSERT INTO kranbelk_test_accounts (id, name) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name";
+  }
+  const [_, insertError] = transaction.ExecContext(request, query, id, name);
+  if (insertError != nil) { return fail(insertError); }
+  return ok();
+}
+
+function assertAccountCount(request: contextpkg.Context, pool: *sql.DB, expected: int64): Result<void> {
+  let count: int64 = -1;
+  const queryError = pool.QueryRowContext(request, "SELECT COUNT(*) FROM kranbelk_test_accounts").Scan(&count);
+  if (queryError != nil) { return fail(queryError); }
+  if (count != expected) { return fail(fmt.Errorf("expected %d seed accounts, got %d", expected, count)); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const backend = os.Getenv("KRANBELK_SQL_BACKEND");
+  let driverName: bstring = "";
+  if (backend == "postgres") {
+    sql.Register("kranbelk-test-postgres", pgxstdlib.GetDefaultDriver());
+    driverName = "kranbelk-test-postgres";
+  } else if (backend == "mariadb" || backend == "mysql") {
+    sql.Register("kranbelk-test-mysql", mysqldriver.MySQLDriver {});
+    driverName = "kranbelk-test-mysql";
+  } else { return fail(errors.New("unsupported test backend")); }
+  const adminSource = os.Getenv("KRANBELK_SQL_TEST_ADMIN_DSN");
+  const sourceTemplate = os.Getenv("KRANBELK_SQL_DSN");
+  const migrationTemplate = os.Getenv("KRANBELK_MIGRATION_DATABASE_URL");
+  const cli = os.Getenv("KRANBELK_SQL_TEST_CLI");
+  if (adminSource == "" || sourceTemplate == "" || migrationTemplate == "" || cli == "") { return fail(errors.New("server test environment is incomplete")); }
+  const context = contextpkg.Background();
+  const administrator = openSQLDatabase(context, driverName, adminSource)?;
+  defer closeAdministrator(administrator);
+  const project = os.Getenv("KRANBELK_SQL_TEST_PROJECT");
+  if (project == "") { return fail(errors.New("SQL test project directory is required")); }
+  const options = SQLServerTestOptions {
+    backend: backend,
+    administrator: administrator,
+    driverName: driverName,
+    sourceFor: (name: bstring): Result<bstring> => { return testSource(sourceTemplate, name); },
+    migrationURLFor: (name: bstring): Result<bstring> => { return testSource(migrationTemplate, name); },
+    projectDirectory: project,
+    command: cli,
+  };
+  const first = createSQLServerTestDatabase(context, options)?;
+  defer closeFixture(first);
+  const database = first.database()?;
+  const pool = database.native()?;
+  assertAccountCount(context, pool, 0)?;
+  const seeds = [
+    SQLSeed { name: "shared", environments: ["production", "test"], run: (request: contextpkg.Context, transaction: *sql.Tx): Result<void> => { return seedAccount(request, transaction, backend, 1, "shared"); } },
+    SQLSeed { name: "test_fixture", environments: ["test"], run: (request: contextpkg.Context, transaction: *sql.Tx): Result<void> => { return seedAccount(request, transaction, backend, 2, "test-only"); } },
+  ];
+  runSQLSeedsForEnvironment(database, context, "production", seeds)?;
+  assertAccountCount(context, pool, 1)?;
+  runSQLSeedsForEnvironment(database, context, "production", seeds)?;
+  assertAccountCount(context, pool, 1)?;
+  runSQLSeedsForEnvironment(database, context, "test", seeds)?;
+  assertAccountCount(context, pool, 2)?;
+  const failedSeeds = [
+    SQLSeed { name: "before_failure", environments: ["test"], run: (request: contextpkg.Context, transaction: *sql.Tx): Result<void> => { return seedAccount(request, transaction, backend, 3, "rolled-back"); } },
+    SQLSeed { name: "failure", environments: ["test"], run: (request: contextpkg.Context, transaction: *sql.Tx): Result<void> => { return fail(errors.New("expected seed failure")); } },
+  ];
+  const [seedError] = runSQLSeedsForEnvironment(database, context, "test", failedSeeds);
+  if (seedError == nil || !strings.Contains(seedError.Error(), "expected seed failure")) { return fail(errors.New("failed seed transaction did not report its callback error")); }
+  assertAccountCount(context, pool, 2)?;
+  const second = createSQLServerTestDatabase(context, options)?;
+  defer closeFixture(second);
+  if (first.name() == second.name()) { return fail(errors.New("disposable server database name was reused")); }
+  first.close()?;
+  const secondDatabase = second.database()?;
+  const secondPool = secondDatabase.native()?;
+  assertAccountCount(context, secondPool, 0)?;
+  second.close()?;
+  fmt.Println("kranbelk disposable server SQL test database and seeds ok");
+  return ok();
+}

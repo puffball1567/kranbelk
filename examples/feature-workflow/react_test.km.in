@@ -1,0 +1,335 @@
+import { applySubmissionRetention, seedLegacySubmission } from "./submission_schema";
+import { pruneReportSubmissionsBefore } from "../app/report_submissions";
+import { Context, MailMessage, SQLDatabase, SQLTestDatabase, Kernel, SQLTestMigration, TestResponse, authenticationRequired, createApplication, createKernel, createSQLiteTestDatabase, createFakeClock, createFakeEventDispatcher, createFakeJobQueue, createFakeMailTransport, createJobWorker, createMemorySessionStore, createSessionManager, createNotificationDispatcher, defaultSessionOptions, defaultServerOptions, openSQLDatabase, mailNotificationChannel, registerNotificationJobHandler, sqlDialect } from "kranbelk";
+import { databaseKey } from "../app/database";
+import { configureProviders } from "../app/providers";
+import { WorkflowUser, ReportCreated, reportCreatedKey, configureReportServices } from "../app/workflow";
+import { configureReactReports, configureReportBrowserPolicy } from "../app/react_reports";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go strconv from "strconv";
+import go strings from "strings";
+import go sync from "sync";
+import go syscall from "syscall";
+import go time from "time";
+import go sqlite from "modernc.org/sqlite";
+
+struct SessionResponse { public csrfToken: bstring; }
+struct SavedResponse { public id: bstring; public title: bstring; public delivery: bstring; }
+function token(response: TestResponse): Result<bstring> {
+  let raw = SessionResponse { csrfToken: "" };
+  const decoder = encoding.NewDecoder(strings.NewReader(response.body()));
+  const parsed = decoder.Decode(&raw);
+  if (parsed != nil || response.status() != 200 || len(raw.csrfToken) < 26) { return fail(errors.New("React session bootstrap failed")); }
+  return ok(raw.csrfToken);
+}
+function saved(response: TestResponse, status: int, delivery: bstring): Result<SavedResponse> {
+  let raw = SavedResponse { id: "", title: "", delivery: "" };
+  const parsed = encoding.NewDecoder(strings.NewReader(response.body())).Decode(&raw);
+  if (parsed != nil || response.status() != status || raw.id == "" || raw.delivery != delivery) { return fail(errors.New("React receipt lost its string ID or delivery state")); }
+  return ok(raw);
+}
+struct StoredCounts { public reports: int; public audits: int; public receipts: int; }
+function storedCounts(database: SQLDatabase): Result<StoredCounts> {
+  const pool = database.native()?;
+  let reports = 0; let audits = 0; let receipts = 0; let completed = 0;
+  const reportError = pool.QueryRow("SELECT COUNT(*) FROM workflow_reports").Scan(&reports);
+  const auditError = pool.QueryRow("SELECT COUNT(*) FROM workflow_report_audits").Scan(&audits);
+  const receiptError = pool.QueryRow("SELECT COUNT(*), COUNT(report_id) FROM workflow_report_submissions").Scan(&receipts, &completed);
+  if (receiptError != nil) { return fail(receiptError); }
+  if (reportError != nil || auditError != nil) { return fail(errors.Join(reportError, auditError)); }
+  if (reports != audits || receipts > reports || completed != receipts) {
+    return fail(errors.New("stored reports, audits and receipts lost atomicity"));
+  }
+  return ok(StoredCounts { reports: reports, audits: audits, receipts: receipts });
+}
+function counts(database: SQLDatabase, expected: int): Result<void> {
+  const stored = storedCounts(database)?;
+  if (stored.reports != expected || stored.receipts != expected) { return fail(errors.New("unexpected report or receipt count")); }
+  return ok();
+}
+
+function owner(database: SQLDatabase, id: uint64, subject: bstring, email: bstring, title: bstring): Result<void> {
+  let actualSubject = b""; let actualEmail = b""; let actualTitle = b"";
+  const pool = database.native()?;
+  const err = pool.QueryRow("SELECT owner_id, recipient, title FROM workflow_reports WHERE id = ?", id).Scan(&actualSubject, &actualEmail, &actualTitle);
+  if (err != nil) { return fail(err); }
+  if (actualSubject != subject || actualEmail != email || actualTitle != title) { return fail(errors.New("request identity or checked input was lost")); }
+  return ok();
+}
+
+function restoreDSN(value: bstring, exists: boolean): void {
+  if (exists) { const _ = os.Setenv("KRANBELK_DB_DSN", value); }
+  else { const _ = os.Unsetenv("KRANBELK_DB_DSN"); }
+}
+
+function closeFixture(fixture: SQLTestDatabase): void { const [_] = fixture.close(); }
+function closeDatabase(database: SQLDatabase): void { const [_] = database.close(); }
+function closeKernel(kernel: Kernel): void { const [_] = kernel.shutdown(contextpkg.Background()); }
+
+function applySchema(context: contextpkg.Context, transaction: *sql.Tx, legacy: boolean): Result<void> {
+  const [_, reportError] = transaction.ExecContext(context, "CREATE TABLE workflow_reports (id INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, recipient TEXT NOT NULL, created_at DATETIME, updated_at DATETIME)");
+  if (reportError != nil) { return fail(reportError); }
+  const [_, auditError] = transaction.ExecContext(context, "CREATE TABLE workflow_report_audits (id INTEGER PRIMARY KEY, report_id INTEGER NOT NULL REFERENCES workflow_reports(id), title TEXT NOT NULL UNIQUE, created_at DATETIME, updated_at DATETIME)");
+  if (auditError != nil) { return fail(auditError); }
+  const schema = os.ReadFile("resources/sql/report_submissions.sql")?;
+  const execute = (statement: bstring): Result<void> => {
+    const applied = transaction.ExecContext(context, statement)?;
+    return ok();
+  };
+  execute(bstring(schema))?;
+  if (legacy) { seedLegacySubmission(execute)?; }
+  return applySubmissionRetention(execute);
+}
+
+function applyServerSchema(database: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  const pool = database.native()?;
+  let identity: bstring = "BIGINT GENERATED BY DEFAULT AS IDENTITY";
+  let reference: bstring = "BIGINT";
+  let date: bstring = "TIMESTAMPTZ";
+  let engine: bstring = "";
+  if (backend == "mysql" || backend == "mariadb") {
+    identity = "BIGINT UNSIGNED AUTO_INCREMENT";
+    reference = "BIGINT UNSIGNED";
+    date = "DATETIME(6)";
+    engine = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+  }
+  const reports = pool.ExecContext(context, "CREATE TABLE workflow_reports (id " + identity +
+    " PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL, recipient TEXT NOT NULL, created_at " + date + ", updated_at " + date + ")" + engine)?;
+  const audits = pool.ExecContext(context, "CREATE TABLE workflow_report_audits (id " + identity +
+    " PRIMARY KEY, report_id " + reference + " NOT NULL, title VARCHAR(256) NOT NULL UNIQUE, created_at " + date +
+    ", updated_at " + date + ", FOREIGN KEY (report_id) REFERENCES workflow_reports(id))" + engine)?;
+  const schema = os.ReadFile("resources/sql/report_submissions.sql")?;
+  const execute = (statement: bstring): Result<void> => {
+    const applied = pool.ExecContext(context, statement)?;
+    return ok();
+  };
+  execute(bstring(schema))?;
+  seedLegacySubmission(execute)?;
+  return applySubmissionRetention(execute);
+}
+
+function inspectionDatabase(value: SQLDatabase | null): Result<SQLDatabase> {
+  if (value == null) { return fail(errors.New("workflow inspection database is not initialized")); }
+  return ok(value);
+}
+
+function run(): Result<void> {
+  const background = contextpkg.Background();
+  const backend = os.Getenv("KRANBELK_REACT_TEST_BACKEND");
+  const serverDatabase = backend == "postgres" || backend == "mariadb" || backend == "mysql";
+  let engine: bstring = "sqlite";
+  if (serverDatabase) { engine = backend; }
+  const dialect = sqlDialect(engine)?;
+  let configuredDatabase: SQLDatabase | null = null;
+  if (serverDatabase && os.Getenv("KRANBELK_REACT_WORKFLOW_SERVE") != "1") {
+    return fail(errors.New("server database requires the persistence test runner"));
+  }
+  if (!serverDatabase) {
+    const [oldDSN, hadDSN] = os.LookupEnv("KRANBELK_DB_DSN");
+    defer restoreDSN(oldDSN, hadDSN);
+    let driver = sqlite.Driver {};
+    sql.Register("workflow.fixture", &driver);
+    const fixture = createSQLiteTestDatabase(background, "workflow.fixture", [SQLTestMigration {
+      name: "reports",
+      up: (context: contextpkg.Context, transaction: *sql.Tx): Result<void> => {
+        return applySchema(context, transaction, false);
+      },
+    }])?;
+    defer closeFixture(fixture);
+    const inspection = fixture.database()?;
+    configuredDatabase = inspection;
+    let source = fixture.source() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)";
+    // External state is supplied only by the isolated multi-process test runner.
+    const retained = os.Getenv("KRANBELK_REACT_TEST_DATABASE");
+    if (retained != "") {
+      source = retained + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)";
+      const shared = openSQLDatabase(background, "workflow.fixture", source)?;
+      defer closeDatabase(shared);
+      if (os.Getenv("KRANBELK_REACT_TEST_INIT") == "1") {
+        shared.withTransaction(background, nil, (transaction: *sql.Tx): Result<void> => {
+          return applySchema(background, transaction, true);
+        })?;
+      }
+      configuredDatabase = shared;
+    }
+    const setError = os.Setenv("KRANBELK_DB_DSN", source);
+    if (setError != nil) { return fail(setError); }
+  }
+  const jobs = createFakeJobQueue(16)?; defer jobs.close();
+  const events = createFakeEventDispatcher(); defer events.close();
+  events.watch<ReportCreated>(reportCreatedKey)?;
+  const mail = createFakeMailTransport(); defer mail.close();
+  const notifications = createNotificationDispatcher(); defer notifications.close();
+  const channel = mailNotificationChannel(mail.adapter(), "reports@example.test")?;
+  notifications.register("mail", channel)?;
+  const worker = createJobWorker(jobs.adapter())?;
+  registerNotificationJobHandler(worker, notifications)?;
+  const store = createMemorySessionStore(32)?; defer store.close();
+  let options = defaultSessionOptions();
+  options.cookieName = "react-report-test"; options.secure = false;
+  const sessions = createSessionManager(options, store.adapter())?;
+  const app = createApplication();
+  configureReportBrowserPolicy(app)?;
+  // Test infrastructure only. Production uses the application's real account/login flow.
+  app.postResult("/_test/login/:name", (context: Context): Result<void> => {
+    const name = context.param("name");
+    if (name != "alice" && name != "Alice" && name != "bob" && name != "reader") { context.status(404); return ok(); }
+    const session = sessions.start(context, name)?;
+    context.status(204); return ok();
+  });
+  app.postResult("/_test/logout", (context: Context): Result<void> => { sessions.logout(context)?; context.status(204); return ok(); });
+  app.postResult("/_test/fail-queue", (context: Context): Result<void> => {
+    jobs.failNext(errors.New("private-queue-failure"))?; context.status(204); return ok();
+  });
+  let deliveryMutex = sync.Mutex {}; let delivered = 0;
+  app.postResult("/_test/drain", (context: Context): Result<void> => {
+    deliveryMutex.Lock(); defer deliveryMutex.Unlock();
+    while (delivered < len(jobs.enqueued())) { worker.runOne(background)?; delivered++; }
+    context.json(200, { delivered: delivered }); return ok();
+  });
+  const clock = createFakeClock(time.Unix(1700000000, 0));
+  app.postResult("/_test/advance-clock", (context: Context): Result<void> => {
+    clock.advance(time.Second)?;
+    context.status(204); return ok();
+  });
+  app.postResult("/_test/prune/:cutoff/:limit", (context: Context): Result<void> => {
+    const cutoff = strconv.ParseInt(context.param("cutoff"), 10, 64)?;
+    const limit = strconv.Atoi(context.param("limit"))?;
+    const database = inspectionDatabase(configuredDatabase)?;
+    const removed = pruneReportSubmissionsBefore(database, dialect, context.requestContext(), time.UnixMilli(cutoff), limit)?;
+    context.json(200, { removed: removed }); return ok();
+  });
+  app.getResult("/_test/state", (context: Context): Result<void> => {
+    const database = inspectionDatabase(configuredDatabase)?;
+    const stored = storedCounts(database)?;
+    const captured = events.received<ReportCreated>(reportCreatedKey)?;
+    deliveryMutex.Lock(); defer deliveryMutex.Unlock();
+    if (context.query("retention") == "1") {
+      context.json(200, { rows: stored.reports, audits: stored.audits, receipts: stored.receipts,
+        queued: len(jobs.enqueued()), events: len(captured), delivered: delivered });
+      return ok();
+    }
+    if (stored.reports != stored.receipts) { return fail(errors.New("expected one receipt per report before pruning")); }
+    context.json(200, { rows: stored.reports, queued: len(jobs.enqueued()), events: len(captured), delivered: delivered });
+    return ok();
+  });
+  const verify = (context: Context): Result<WorkflowUser> => {
+    const session = sessions.current(context)?;
+    if (session.subject() == "alice") { return ok(new WorkflowUser("alice", "private-alice@example.test", true)); }
+    if (session.subject() == "Alice") { return ok(new WorkflowUser("Alice", "private-upper@example.test", true)); }
+    if (session.subject() == "bob") { return ok(new WorkflowUser("bob", "private-bob@example.test", true)); }
+    if (session.subject() == "reader") { return ok(new WorkflowUser("reader", "private-reader@example.test", false)); }
+    return fail(authenticationRequired());
+  };
+  const kernel = createKernel(app); defer closeKernel(kernel);
+  configureProviders(kernel)?;
+  configureReportServices(kernel, jobs.adapter(), events.dispatcher(), clock.now)?;
+  configureReactReports(kernel, verify, sessions)?;
+  const started = kernel.start(background, time.Second)?;
+  if (serverDatabase) {
+    const services = kernel.services().resolver()?;
+    const inspection = services.get(databaseKey)?;
+    configuredDatabase = inspection;
+    if (os.Getenv("KRANBELK_REACT_TEST_INIT") == "1") {
+      applyServerSchema(inspection, background, backend)?;
+    }
+  }
+  const database = inspectionDatabase(configuredDatabase)?;
+  if (os.Getenv("KRANBELK_REACT_WORKFLOW_SERVE") == "1") {
+    const address = os.Getenv("KRANBELK_REACT_TEST_ADDRESS");
+    if (!strings.HasPrefix(address, "127.0.0.1:")) { return fail(errors.New("browser fixture requires a loopback address")); }
+    const server = app.server(defaultServerOptions(address))?;
+    const [context, stop] = signal.NotifyContext(background, os.Interrupt, syscall.SIGTERM);
+    defer stop();
+    return server.runUntil(context, 3 * time.Second);
+  }
+  const home = app.testClient().get("/")?;
+  if (home.status() != 200 || !strings.HasPrefix(home.header("Content-Type"), "text/html") || !strings.Contains(home.header("Content-Security-Policy"), "connect-src 'self'")) {
+    return fail(errors.New("built React frontend or browser policy was not installed"));
+  }
+  const guest = app.testClient().get("/api/session")?;
+  if (guest.status() != 401) { return fail(errors.New("React bootstrap did not require authentication")); }
+  const alice = app.testClient(); const bob = app.testClient(); const reader = app.testClient();
+  const loginA = alice.request("POST", "/_test/login/alice", "", nil)?;
+  const loginB = bob.request("POST", "/_test/login/bob", "", nil)?;
+  const loginR = reader.request("POST", "/_test/login/reader", "", nil)?;
+  const forbidden = reader.get("/api/session")?;
+  if (loginA.status() != 204 || loginB.status() != 204 || loginR.status() != 204 || forbidden.status() != 403) { return fail(errors.New("React fixture sessions or authorization failed")); }
+  const sessionA = alice.get("/api/session")?;
+  const tokenA = token(sessionA)?;
+  const sessionB = bob.get("/api/session")?;
+  const tokenB = token(sessionB)?;
+  let headers = makeMap[bstring, bstring](); headers["Content-Type"] = "application/json"; headers["Idempotency-Key"] = "private-operation-A";
+  const missingToken = alice.request("POST", "/api/reports", "{\"title\":\"private-A\"}", headers)?;
+  headers["X-CSRF-Token"] = tokenB;
+  const wrongToken = alice.request("POST", "/api/reports", "{\"title\":\"private-A\"}", headers)?;
+  headers["X-CSRF-Token"] = tokenA;
+  const invalid = alice.request("POST", "/api/reports", "{\"title\":\" \"}", headers)?;
+  const injected = alice.request("POST", "/api/reports", "{\"title\":\"private-A\",\"owner\":\"bob\"}", headers)?;
+  const oversized = alice.request("POST", "/api/reports", "{\"title\":\"" + strings.Repeat("x", 4096) + "\"}", headers)?;
+  if (missingToken.status() != 403 || wrongToken.status() != 403 || invalid.status() != 422 || injected.status() != 400 || oversized.status() != 413 || sessionA.header("Cache-Control") != "no-store") {
+    return fail(errors.New("React JSON input or CSRF policy was bypassed"));
+  }
+  counts(database, 0)?;
+  headers["Idempotency-Key"] = "";
+  const missingKey = alice.request("POST", "/api/reports", "{\"title\":\"private-A\"}", headers)?;
+  headers["Idempotency-Key"] = "short";
+  const badKey = alice.request("POST", "/api/reports", "{\"title\":\"private-A\"}", headers)?;
+  if (missingKey.status() != 400 || badKey.status() != 400) { return fail(errors.New("React submission key was not required")); }
+  headers["Idempotency-Key"] = "private-operation-A";
+  const created = alice.request("POST", "/api/reports", "{\"title\":\"  private-A  \"}", headers)?;
+  const first = saved(created, 201, "queued")?;
+  const firstID = strconv.ParseUint(first.id, 10, 64)?;
+  owner(database, firstID, "alice", "private-alice@example.test", "private-A")?;
+  const loaded = alice.get("/api/reports/" + first.id)?;
+  const record = saved(loaded, 200, "unknown")?;
+  const other = bob.get("/api/reports/" + first.id)?;
+  if (record.id != first.id || record.title != "private-A" || other.status() != 404 || strings.Contains(other.body(), "private-A")) { return fail(errors.New("React receipt ownership was bypassed")); }
+  const replay = alice.request("POST", "/api/reports", "{\"title\":\"private-A\"}", headers)?;
+  const replayed = saved(replay, 200, "unknown")?;
+  const conflict = alice.request("POST", "/api/reports", "{\"title\":\"private-changed\"}", headers)?;
+  const lookup = alice.get("/api/report-submissions/private-operation-A")?;
+  const lookedUp = saved(lookup, 200, "unknown")?;
+  const hidden = bob.get("/api/report-submissions/private-operation-A")?;
+  if (replayed.id != first.id || lookedUp.id != first.id || conflict.status() != 409 || hidden.status() != 404 || strings.Contains(conflict.body(), "private-")) {
+    return fail(errors.New("React submission replay, conflict or ownership failed"));
+  }
+  counts(database, 1)?;
+  headers["Idempotency-Key"] = "private-operation-failed";
+  const duplicate = alice.request("POST", "/api/reports", "{\"title\":\"private-A\"}", headers)?;
+  counts(database, 1)?;
+  if (duplicate.status() != 500 || strings.Contains(duplicate.body(), "private-")) { return fail(errors.New("failed React transaction leaked data")); }
+  jobs.failNext(errors.New("private-queue-failure"))?;
+  const pendingResponse = alice.request("POST", "/api/reports", "{\"title\":\"private-C\"}", headers)?;
+  const pending = saved(pendingResponse, 202, "pending")?;
+  const pendingID = strconv.ParseUint(pending.id, 10, 64)?;
+  owner(database, pendingID, "alice", "private-alice@example.test", "private-C")?;
+  headers["X-CSRF-Token"] = tokenB; headers["Idempotency-Key"] = "private-operation-A";
+  const bobResponse = bob.request("POST", "/api/reports", "{\"title\":\"private-B\"}", headers)?;
+  const second = saved(bobResponse, 201, "queued")?;
+  const secondID = strconv.ParseUint(second.id, 10, 64)?;
+  owner(database, secondID, "bob", "private-bob@example.test", "private-B")?;
+  counts(database, 3)?;
+  const captured = events.received<ReportCreated>(reportCreatedKey)?;
+  if (len(captured) != 3 || len(jobs.enqueued()) != 2) { return fail(errors.New("React transaction outcomes lost events or jobs")); }
+  mail.assertNothingSent()?;
+  worker.runOne(background)?; worker.runOne(background)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.to[0] == "private-alice@example.test"; }, 1)?;
+  mail.assertSent((message: MailMessage): boolean => { return message.to[0] == "private-bob@example.test"; }, 1)?;
+  const loggedOut = alice.request("POST", "/_test/logout", "", nil)?;
+  const ended = alice.get("/api/session")?;
+  if (loggedOut.status() != 204 || ended.status() != 401) { return fail(errors.New("logged-out React session remained active")); }
+  fmt.Println("kranbelk generated react feature workflow ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

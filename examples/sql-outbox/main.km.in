@@ -1,0 +1,218 @@
+import { SQLDatabase, Job, OutboxOptions, OutboxLease, defaultOutboxOptions, openSQLDatabase, outboxFull, outboxLeaseLost, outboxFailureChanged } from "kranbelk";
+import { SQLJobHeartbeatOptions, defaultSQLJobHeartbeatOptions, SQLJobOutbox, createSQLJobOutbox, createSQLJobOutboxWithClock, sqlOutboxSchema } from "github.com/puffball1567/kranbelk/adapters/sql-outbox";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysql from "github.com/go-sql-driver/mysql";
+import go postgres from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go strings from "strings";
+import go sqlite from "modernc.org/sqlite";
+import go atomic from "sync/atomic";
+import go time from "time";
+
+function require(value:boolean,message:bstring):Result<void>{if(!value){return fail(errors.New(message));}return ok();}
+function closeDatabase(database:SQLDatabase):void{const [_]=database.close();}
+function marker(backend:bstring,index:int):bstring{if(backend=="postgres"){return fmt.Sprintf("$%d",index);}return "?";}
+function options(capacity:int):OutboxOptions{let result=defaultOutboxOptions();result.capacity=capacity;result.lease=time.Second;result.maxAttempts=2;result.retryDelay=time.Nanosecond;return result;}
+function install(database:SQLDatabase,backend:bstring):Result<void>{const pool=database.native()?;const schema=sqlOutboxSchema(backend)?;for(const statement of schema){const applied=pool.Exec(statement)?;}return ok();}
+function cleanup(database:SQLDatabase):void{const [pool,failure]=database.native();if(failure!=nil){return;}const [_,a]=pool.Exec("DROP TABLE kranbelk_sql_job_outbox");const [_,b]=pool.Exec("DROP TABLE kranbelk_sql_outbox_settings");const [_,c]=pool.Exec("DROP TABLE kranbelk_outbox_business");}
+function stage(database:SQLDatabase,context:contextpkg.Context,store:SQLJobOutbox,job:Job):Result<bstring>{let id:bstring="";database.withTransaction(context,nil,(transaction:*sql.Tx):Result<void>=>{const value=store.stage(context,transaction,job)?;id=value;return ok();})?;return ok(id);}
+function claim(store:SQLJobOutbox,context:contextpkg.Context):Result<OutboxLease>{const read=store.claim(context)?;const lease=read.lease;if(!read.found||lease==null){return fail(errors.New("expected a claimed job"));}return ok(lease);}
+function assertCount(database:SQLDatabase,expected:int):Result<void>{const pool=database.native()?;let actual=0;let occupied=0;pool.QueryRow("SELECT COUNT(*) FROM kranbelk_sql_job_outbox").Scan(&actual)?;pool.QueryRow("SELECT occupied FROM kranbelk_sql_outbox_settings WHERE id=1").Scan(&occupied)?;require(actual==expected&&occupied==expected,"outbox capacity counter or row count diverged")?;return ok();}
+function lockedClock(database:SQLDatabase,peer:SQLDatabase,context:contextpkg.Context,backend:bstring):Result<void>{
+  const pool=peer.native()?;const locker=pool.BeginTx(context,nil)?;defer locker.Rollback();const locked=locker.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET capacity=capacity WHERE id=1")?;
+  let now=atomic.Int64{};now.Store(2000000000000000000);let calls=atomic.Int64{};
+  const store=createSQLJobOutboxWithClock(database,backend,options(4),():time.Time=>{calls.Add(1);return time.Unix(0,now.Load());})?;
+  const completed=goChannel[error](1);const work=():void=>{const [_,failure]=stage(database,context,store,new Job("clock","bounded"));completed<-failure;};go work();time.Sleep(30*time.Millisecond);const before=calls.Load();now.Store(2000000060000000000);const committed=locker.Commit();if(committed!=nil){return fail(committed);}const [failure,received]=<-completed;if(!received){return fail(errors.New("missing locked clock result"));}if(failure!=nil){return fail(failure);}require(before==0,"outbox sampled time before acquiring guard lock")?;
+  const own=database.native()?;let created:int64=0;own.QueryRow("SELECT created_ns FROM kranbelk_sql_job_outbox").Scan(&created)?;require(created==now.Load(),"outbox retained a timestamp sampled before its lock")?;return ok();
+}
+function pause(context: contextpkg.Context, duration: time.Duration): Result<void> {
+  const timer=time.NewTimer(duration);defer timer.Stop();
+  select { case <-context.Done() { return fail(context.Err()); } case <-timer.C {} }
+  const failure=context.Err();if(failure!=nil){return fail(failure);}return ok();
+}
+function heartbeatExercise(database: SQLDatabase, peer: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  const store=createSQLJobOutbox(database,backend,options(4))?;store.configure(context)?;
+  const other=createSQLJobOutbox(peer,backend,options(4))?;const pool=peer.native()?;
+  let heartbeat=defaultSQLJobHeartbeatOptions();heartbeat.interval=50*time.Millisecond;heartbeat.timeout=5*time.Second;
+  let invoked=0;
+  const [_,noCallback]=store.deliverOneWithHeartbeat(context,heartbeat,null);
+  let bad=heartbeat;bad.interval=400*time.Millisecond;const [_,badInterval]=store.deliverOneWithHeartbeat(context,bad,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{invoked++;return ok();});
+  bad=heartbeat;bad.timeout=0;const [_,badTimeout]=store.deliverOneWithHeartbeat(context,bad,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{invoked++;return ok();});
+  const [_,noContext]=store.deliverOneWithHeartbeat(nil,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{invoked++;return ok();});
+  require(noCallback!=nil&&badInterval!=nil&&badTimeout!=nil&&noContext!=nil&&invoked==0,"heartbeat invalid options reached delivery")?;assertCount(database,0)?;
+  const empty=store.deliverOneWithHeartbeat(context,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{invoked++;return ok();})?;require(!empty&&invoked==0,"empty heartbeat worker invoked callback")?;
+  const skippedID=stage(database,context,store,new Job("heartbeat","canceled before callback"))?;
+  const [observedContext,cancelObserved]=contextpkg.WithCancelCause(context);let samples=atomic.Int64{};
+  const canceling=createSQLJobOutboxWithClock(database,backend,options(4),():time.Time=>{if(samples.Add(1)==2){cancelObserved(errors.New("caller stopped before delivery"));}return time.Now();})?;
+  const [_,observedCancel]=canceling.deliverOneWithHeartbeat(observedContext,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{invoked++;return ok();});require(observedCancel==contextpkg.Canceled&&invoked==0,"cancellation observed after claim still invoked delivery or lost its sentinel")?;
+  const skipped=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),skippedID)?;const skippedLease=claim(other,context)?;other.acknowledge(context,skippedLease)?;
+  const id=stage(database,context,store,new Job("heartbeat","long job"))?;
+  let original:bstring="";
+  const delivered=store.deliverOneWithHeartbeat(context,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{
+    let token:bstring="";let attempts=0;let initial:int64=0;pool.QueryRow("SELECT lease_token,attempts,lease_until_ns FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),stable).Scan(&token,&attempts,&initial)?;original=token;
+    pause(execution,1300*time.Millisecond)?;
+    const competitor=other.claim(context)?;require(!competitor.found,"heartbeat allowed another worker to claim the active long job")?;
+    let current:bstring="";let recordAttempt=0;let until:int64=0;pool.QueryRow("SELECT lease_token,attempts,lease_until_ns FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),stable).Scan(&current,&recordAttempt,&until)?;
+    require(stable==id&&job.payload=="long job"&&current==original&&attempts==1&&recordAttempt==1&&until>initial,"heartbeat reset attempt/token or failed to extend lease")?;
+    return ok();
+  })?;require(delivered,"heartbeat did not acknowledge long job")?;assertCount(database,0)?;
+  const boom=errors.New("heartbeat fixture delivery failure");const retryID=stage(database,context,store,new Job("heartbeat","retry"))?;
+  const [_,handlerFailure]=store.deliverOneWithHeartbeat(context,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{pause(execution,150*time.Millisecond)?;return fail(boom);});require(errors.Is(handlerFailure,boom),"heartbeat lost handler error")?;
+  const retryLease=claim(other,context)?;require(retryLease.id()==retryID&&retryLease.attempt()==2,"healthy heartbeat failed to persist retry attempts")?;other.acknowledge(context,retryLease)?;
+  // Maximum duration cancels a cooperative callback, retains its lease and does
+  // not report success or schedule another delivery before that callback exits.
+  let limited=heartbeat;limited.interval=20*time.Millisecond;limited.timeout=120*time.Millisecond;
+  const timeoutID=stage(database,context,store,new Job("heartbeat","timeout"))?;
+  const [_,timedOut]=store.deliverOneWithHeartbeat(context,limited,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{const [_]=pause(execution,time.Second);return ok();});require(errors.Is(timedOut,contextpkg.DeadlineExceeded),"heartbeat timeout became success")?;
+  let state:bstring="";let attempts=0;pool.QueryRow("SELECT state,attempts FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),timeoutID).Scan(&state,&attempts)?;require(state=="leased"&&attempts==1,"heartbeat timeout acknowledged or immediately retried")?;
+  const expired=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),timeoutID)?;const afterTimeout=claim(other,context)?;other.acknowledge(context,afterTimeout)?;
+  if(backend=="sqlite"){
+    const storageID=stage(database,context,store,new Job("heartbeat","storage error"))?;
+    const [_,storageFailure]=store.deliverOneWithHeartbeat(context,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{
+      const trigger=pool.Exec("CREATE TRIGGER fail_heartbeat BEFORE UPDATE ON kranbelk_sql_outbox_settings BEGIN SELECT RAISE(ABORT,'heartbeat storage failure'); END")?;
+      const [_]=pause(execution,2*time.Second);return ok();
+    });
+    const dropped=pool.Exec("DROP TRIGGER fail_heartbeat")?;require(storageFailure!=nil&&strings.Contains(storageFailure.Error(),"heartbeat storage failure"),"heartbeat masked its storage failure")?;
+    pool.QueryRow("SELECT state,attempts FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),storageID).Scan(&state,&attempts)?;require(state=="leased"&&attempts==1,"storage failure acknowledged or immediately retried")?;
+    const released=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),storageID)?;const recovered=claim(other,context)?;other.acknowledge(context,recovered)?;
+  }
+  const lostID=stage(database,context,store,new Job("heartbeat","owner changed"))?;const replacement=strings.Repeat("B",26);
+  const [_,lost]=store.deliverOneWithHeartbeat(context,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{
+    const replaced=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_token="+marker(backend,1)+" WHERE id="+marker(backend,2),replacement,stable)?;
+    const [_]=pause(execution,2*time.Second);return ok();
+  });require(errors.Is(lost,outboxLeaseLost()),"lost heartbeat ownership became success")?;
+  let current:bstring="";pool.QueryRow("SELECT state,attempts,lease_token FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),lostID).Scan(&state,&attempts,&current)?;require(state=="leased"&&attempts==1&&current==replacement,"old heartbeat owner changed the replacement lease")?;
+  other.acknowledge(context,new OutboxLease(lostID,null,replacement,1,time.Now().Add(time.Second)))?;
+  // Hold the guard beyond expiry. The independent watchdog must cancel delivery
+  // before that callback releases the database lock blocking renewal.
+  const blockedID=stage(database,context,store,new Job("heartbeat","blocked renewal"))?;
+  let observed:time.Duration=0;
+  const [_,blocked]=store.deliverOneWithHeartbeat(context,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{
+    const locker=pool.BeginTx(context,nil)?;defer locker.Rollback();const locked=locker.ExecContext(context,"UPDATE kranbelk_sql_outbox_settings SET capacity=capacity WHERE id=1")?;
+    const start=time.Now();const [_]=pause(execution,3*time.Second);observed=time.Since(start);
+    const rolled=locker.Rollback();if(rolled!=nil){return fail(rolled);}return ok();
+  });require(blocked!=nil&&observed<2500*time.Millisecond,"blocked renewal prevented watchdog cancellation")?;
+  pool.QueryRow("SELECT state,attempts FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),blockedID).Scan(&state,&attempts)?;require(state=="leased"&&attempts==1,"blocked heartbeat acknowledged or rescheduled")?;
+  const reclaimed=claim(other,context)?;require(reclaimed.id()==blockedID&&reclaimed.attempt()==2,"blocked lease did not become recoverable")?;other.acknowledge(context,reclaimed)?;
+  const canceledID=stage(database,context,store,new Job("heartbeat","caller cancellation"))?;const [caller,cancel]=contextpkg.WithCancel(context);
+  const [_,canceled]=store.deliverOneWithHeartbeat(caller,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{cancel();const [_]=pause(execution,time.Second);return ok();});require(canceled==contextpkg.Canceled,"heartbeat did not preserve ordinary caller cancellation")?;
+  const release=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),canceledID)?;const canceledLease=claim(other,context)?;other.acknowledge(context,canceledLease)?;
+  const genuineID=stage(database,context,store,new Job("heartbeat","error during cancellation"))?;const [genuineContext,cancelGenuine]=contextpkg.WithCancel(context);
+  const [_,genuineFailure]=store.deliverOneWithHeartbeat(genuineContext,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{cancelGenuine();return fail(boom);});require(errors.Is(genuineFailure,boom)&&errors.Is(genuineFailure,contextpkg.Canceled),"ordinary-cancellation normalization hid an independent handler error")?;
+  const free=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),genuineID)?;const genuineLease=claim(other,context)?;other.acknowledge(context,genuineLease)?;
+  let automatic=defaultSQLJobHeartbeatOptions();automatic.timeout=2*time.Second;
+  const automaticID=stage(database,context,store,new Job("heartbeat","automatic interval"))?;const automaticDone=store.deliverOneWithHeartbeat(context,automatic,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{return pause(execution,400*time.Millisecond);})?;require(automaticDone,"automatic heartbeat interval failed")?;assertCount(database,0)?;
+  const [idle,stop]=contextpkg.WithTimeout(context,30*time.Millisecond);defer stop();const [idleFailure]=store.runWithHeartbeat(idle,time.Second,heartbeat,(execution:contextpkg.Context,stable:bstring,job:Job):Result<void>=>{return ok();});require(errors.Is(idleFailure,contextpkg.DeadlineExceeded),"heartbeat polling did not stop on cancellation")?;
+  fmt.Println("kranbelk SQL outbox heartbeat contracts ok: "+backend);return ok();
+}
+function drainExercise(database:SQLDatabase,peer:SQLDatabase,context:contextpkg.Context,backend:bstring):Result<void>{
+  const store=createSQLJobOutbox(database,backend,options(4))?;store.configure(context)?;
+  const other=createSQLJobOutbox(peer,backend,options(4))?;const pool=peer.native()?;
+  let heartbeat=SQLJobHeartbeatOptions { interval: 50*time.Millisecond, timeout: 3*time.Second };
+  let invoked=0;
+  const skippedID=stage(database,context,store,new Job("drain","canceled before acceptance"))?;
+  const [before,stopBefore]=contextpkg.WithCancel(context);let samples=atomic.Int64{};
+  const canceling=createSQLJobOutboxWithClock(database,backend,options(4),():time.Time=>{if(samples.Add(1)==2){stopBefore();}return time.Now();})?;
+  const [_,skippedFailure]=canceling.deliverOneDraining(before,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{invoked++;return ok();});
+  require(skippedFailure==contextpkg.Canceled&&invoked==0,"drain accepted delivery after observed stop")?;
+  const expired=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),skippedID)?;const skipped=claim(other,context)?;other.acknowledge(context,skipped)?;
+  const activeID=stage(database,context,store,new Job("drain","active"))?;
+  const waitingID=stage(database,context,store,new Job("drain","waiting"))?;
+  const valued=contextpkg.WithValue(context,"kranbelk-drain-probe","kept");const [stopping,stop]=contextpkg.WithCancelCause(valued);
+  const [stopped]=store.runDraining(stopping,time.Millisecond,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{
+    invoked++;require(id==activeID,"unexpected drain job")?;stop(errors.New("caller requested stop"));
+    pause(execution,1300*time.Millisecond)?;require(execution.Err()==nil&&fmt.Sprint(execution.Value("kranbelk-drain-probe"))=="kept","drain canceled work or dropped context values")?;
+    let state:bstring="";let attempts=0;let until:int64=0;
+    pool.QueryRow("SELECT state,attempts,lease_until_ns FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),id).Scan(&state,&attempts,&until)?;
+    require(state=="leased"&&attempts==1&&until>time.Now().UnixNano(),"drain stopped extending its active lease")?;return ok();
+  });require(stopped==contextpkg.Canceled&&invoked==1,"drain failed to stop before claiming another job")?;
+  let pending:bstring="";let attempts=0;pool.QueryRow("SELECT state,attempts FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),waitingID).Scan(&pending,&attempts)?;
+  require(pending=="pending"&&attempts==0,"drain consumed the next job")?;assertCount(database,1)?;const waiting=claim(other,context)?;other.acknowledge(context,waiting)?;
+  const failureID=stage(database,context,store,new Job("drain","handler failure"))?;const [failing,cancelFailure]=contextpkg.WithCancel(context);const boom=errors.New("drain handler failed");
+  const [_,failed]=store.deliverOneDraining(failing,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{cancelFailure();return fail(boom);});require(errors.Is(failed,boom),"drain hid handler failure behind stop")?;
+  const retry=claim(other,context)?;require(retry.id()==failureID&&retry.attempt()==2,"drain failed to persist normal retry")?;other.acknowledge(context,retry)?;
+  let limited=heartbeat;limited.timeout=120*time.Millisecond;limited.interval=20*time.Millisecond;
+  const timeoutID=stage(database,context,store,new Job("drain","timeout"))?;const [timed,cancelTimed]=contextpkg.WithCancel(context);
+  const [_,timedOut]=store.deliverOneDraining(timed,limited,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{cancelTimed();return pause(execution,time.Second);});
+  require(errors.Is(timedOut,contextpkg.DeadlineExceeded),"drain disabled maximum job duration")?;
+  let state:bstring="";pool.QueryRow("SELECT state,attempts FROM kranbelk_sql_job_outbox WHERE id="+marker(backend,1),timeoutID).Scan(&state,&attempts)?;require(state=="leased"&&attempts==1,"drain timeout acknowledged or immediately retried")?;
+  const release=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),timeoutID)?;const timedLease=claim(other,context)?;other.acknowledge(context,timedLease)?;
+  const foreignID=stage(database,context,store,new Job("drain","lost ownership"))?;const [foreign,cancelForeign]=contextpkg.WithCancelCause(context);
+  const [_,lost]=store.deliverOneDraining(foreign,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{cancelForeign(outboxLeaseLost());const changed=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_token="+marker(backend,1)+" WHERE id="+marker(backend,2),strings.Repeat("z",26),id)?;return pause(execution,time.Second);});
+  require(errors.Is(lost,outboxLeaseLost()),"drain ignored ownership loss")?;
+  const free=pool.Exec("UPDATE kranbelk_sql_job_outbox SET lease_until_ns=1 WHERE id="+marker(backend,1),foreignID)?;const foreignLease=claim(other,context)?;other.acknowledge(context,foreignLease)?;
+  const deadlineID=stage(database,context,store,new Job("drain","parent deadline"))?;const [deadline,cancelDeadline]=contextpkg.WithTimeout(context,time.Second);defer cancelDeadline();
+  const [deadlineFailure]=store.runDraining(deadline,time.Millisecond,heartbeat,(execution:contextpkg.Context,id:bstring,job:Job):Result<void>=>{<-deadline.Done();return pause(execution,120*time.Millisecond);});
+  require(deadlineFailure==contextpkg.DeadlineExceeded,"drain failed to retain stop deadline after completing work")?;assertCount(database,0)?;
+  fmt.Println("kranbelk SQL outbox drain contracts ok: "+backend);return ok();
+}
+function exercise(database:SQLDatabase,peer:SQLDatabase,context:contextpkg.Context,backend:bstring):Result<void>{
+  const [_,nilDB]=createSQLJobOutbox(null,backend,options(4));const [_,nilClock]=createSQLJobOutboxWithClock(database,backend,options(4),null);const [_,badBackend]=createSQLJobOutbox(database,"unknown",options(4));require(nilDB!=nil&&nilClock!=nil&&badBackend!=nil,"invalid outbox dependencies accepted")?;
+  for(const capacity of [0,1000001]){const [_,failure]=createSQLJobOutbox(database,backend,options(capacity));require(failure!=nil,"invalid outbox capacity accepted")?;}
+  let now=time.Unix(2000000000,123);let calls=0;const store=createSQLJobOutboxWithClock(database,backend,options(4),():time.Time=>{calls++;return now;})?;
+  const [missingSchema]=store.configure(context);require(missingSchema!=nil&&calls==0,"outbox installed schema or sampled clock before validating storage")?;
+  install(database,backend)?;defer cleanup(database);const pool=database.native()?;
+  const [_,notConfigured]=store.claim(context);require(notConfigured!=nil,"unconfigured outbox was used")?;store.configure(context)?;store.configure(context)?;
+  const other=createSQLJobOutboxWithClock(peer,backend,options(4),():time.Time=>{return now;})?;other.configure(context)?;const conflict=createSQLJobOutbox(database,backend,options(5))?;const [settingsConflict]=conflict.configure(context);require(settingsConflict!=nil,"outbox capacity drift accepted")?;
+  const empty=store.claim(context)?;require(!empty.found&&empty.lease==null,"empty outbox returned a lease")?;
+  const business=pool.Exec("CREATE TABLE kranbelk_outbox_business (id INTEGER PRIMARY KEY)")?;
+  const boom=errors.New("test-only business failure");const [rollback]=database.withTransaction(context,nil,(transaction:*sql.Tx):Result<void>=>{const inserted=transaction.ExecContext(context,"INSERT INTO kranbelk_outbox_business (id) VALUES (1)")?;const id=store.stage(context,transaction,new Job("rollback","private payload"))?;return fail(boom);});require(errors.Is(rollback,boom),"business rollback failure was lost")?;assertCount(database,0)?;let businessRows=0;pool.QueryRow("SELECT COUNT(*) FROM kranbelk_outbox_business").Scan(&businessRows)?;require(businessRows==0,"outbox rollback left business changes")?;
+  let binary:byte[]=[0,255,65,10];const payload=bstring(binary);let job=new Job("deliver.Binary",payload);const id=stage(database,context,store,job)?;job.payload="changed";const first=claim(other,context)?;const data=first.job();require(data!=null&&data.payload==payload&&data.name=="deliver.Binary"&&first.id()==id&&first.attempt()==1,"job snapshot, bytes or stable ID changed")?;
+  const [_,nilLease]=store.renew(context,null);const [badLease]=store.acknowledge(context,new OutboxLease("bad",null,"bad",1,now));require(nilLease!=nil&&badLease!=nil,"invalid lease accepted")?;
+  const forged=new OutboxLease(id,null,strings.Repeat("A",26),1,first.expires());const [wrongOwner]=store.acknowledge(context,forged);require(errors.Is(wrongOwner,outboxLeaseLost()),"wrong lease owner could acknowledge")?;
+  now=now.Add(500*time.Millisecond);const renewed=store.renew(context,first)?;require(renewed.leaseToken()==first.leaseToken()&&renewed.attempt()==1&&renewed.expires().Equal(now.Add(time.Second)),"lease renewal changed ownership or added to previous deadline")?;
+  now=now.Add(-100*time.Millisecond);const retained=other.renew(context,first)?;require(retained.expires().Equal(renewed.expires()),"renewal shortened a newer lease")?;
+  now=renewed.expires();const [expiredAck]=store.acknowledge(context,first);const [_,expiredRenew]=store.renew(context,first);require(errors.Is(expiredAck,outboxLeaseLost())&&errors.Is(expiredRenew,outboxLeaseLost()),"exact lease expiry retained ownership")?;
+  const second=claim(store,context)?;require(second.id()==id&&second.attempt()==2&&second.leaseToken()!=first.leaseToken(),"expired lease lost attempts or identity")?;
+  const [staleRetry]=other.retry(context,first);require(errors.Is(staleRetry,outboxLeaseLost()),"old owner rescheduled a newer lease")?;store.retry(context,second)?;
+  const failures=store.failed(context,"",10)?;require(len(failures)==1&&failures[0].id()==id&&failures[0].attempts()==2&&failures[0].name()=="deliver.Binary","failure metadata missing")?;const receipt=failures[0].receipt();
+  other.requeueFailed(context,id,receipt)?;const [staleReplay]=store.requeueFailed(context,id,receipt);require(errors.Is(staleReplay,outboxFailureChanged()),"stale failure receipt replayed twice")?;
+  const replay=claim(store,context)?;require(replay.id()==id&&replay.attempt()==1,"manual replay changed ID or retained exhausted attempts")?;store.retry(context,replay)?;now=now.Add(time.Nanosecond);const exhausted=claim(store,context)?;now=exhausted.expires();const swept=store.claim(context)?;require(!swept.found,"final expired claim was delivered again")?;
+  const nextFailure=store.failed(context,"",10)?;require(len(nextFailure)==1&&nextFailure[0].receipt()!=receipt,"new failure reused its old generation")?;const [oldGeneration]=store.requeueFailed(context,id,receipt);require(errors.Is(oldGeneration,outboxFailureChanged()),"old generation replayed a later failure")?;
+  store.requeueFailed(context,id,nextFailure[0].receipt())?;
+  let delivered=0;const success=store.deliverOne(context,(execution:contextpkg.Context,stable:bstring,value:Job):Result<void>=>{delivered++;require(execution.Err()==nil&&stable==id&&value.payload==payload,"delivery snapshot or context changed")?;return ok();})?;require(success&&delivered==1,"durable delivery failed")?;assertCount(database,0)?;
+  const retryID=stage(database,context,store,new Job("retry","not in metadata"))?;const [_,deliveryFailure]=store.deliverOne(context,(execution:contextpkg.Context,stable:bstring,value:Job):Result<void>=>{return fail(boom);});require(errors.Is(deliveryFailure,boom),"delivery error was hidden")?;const delayed=store.claim(context)?;require(!delayed.found,"retry became available before nanosecond delay")?;now=now.Add(time.Nanosecond);const retryLease=claim(store,context)?;require(retryLease.id()==retryID&&retryLease.attempt()==2,"durable retry lost attempt count")?;store.acknowledge(context,retryLease)?;
+  const discardID=stage(database,context,store,new Job("discard","private failure content"))?;const discardFirst=claim(store,context)?;store.retry(context,discardFirst)?;now=now.Add(time.Nanosecond);const discardSecond=claim(store,context)?;store.retry(context,discardSecond)?;const discardMetadata=store.failed(context,"",10)?;require(len(discardMetadata)==1,"discard failure metadata missing")?;
+  const [wrongDiscard]=store.discardFailed(context,discardID,strings.Repeat("A",26));require(errors.Is(wrongDiscard,outboxFailureChanged()),"wrong generation discarded failure")?;store.discardFailed(context,discardID,discardMetadata[0].receipt())?;const [repeatedDiscard]=store.discardFailed(context,discardID,discardMetadata[0].receipt());require(errors.Is(repeatedDiscard,outboxFailureChanged()),"discarded generation was reused")?;assertCount(database,0)?;
+  if(backend=="sqlite"){
+    const trigger=pool.Exec("CREATE TRIGGER suppress_capacity BEFORE UPDATE OF occupied ON kranbelk_sql_outbox_settings WHEN NEW.occupied>OLD.occupied BEGIN SELECT RAISE(IGNORE); END")?;
+    const [suppressed]=database.withTransaction(context,nil,(transaction:*sql.Tx):Result<void>=>{const business=transaction.ExecContext(context,"INSERT INTO kranbelk_outbox_business (id) VALUES (99)")?;const staged=store.stage(context,transaction,new Job("suppressed","value"))?;return ok();});const dropped=pool.Exec("DROP TRIGGER suppress_capacity")?;require(suppressed!=nil,"suppressed capacity update succeeded")?;assertCount(database,0)?;let count=0;pool.QueryRow("SELECT COUNT(*) FROM kranbelk_outbox_business").Scan(&count)?;require(count==0,"capacity failure committed business work")?;
+    const staged=stage(database,context,store,new Job("delete","value"))?;const owned=claim(store,context)?;const deletion=pool.Exec("CREATE TRIGGER suppress_ack BEFORE DELETE ON kranbelk_sql_job_outbox BEGIN SELECT RAISE(IGNORE); END")?;const [suppressedAck]=store.acknowledge(context,owned);const restored=pool.Exec("DROP TRIGGER suppress_ack")?;require(errors.Is(suppressedAck,outboxLeaseLost()),"suppressed acknowledgement freed capacity")?;assertCount(database,1)?;store.acknowledge(context,owned)?;assertCount(database,0)?;
+  }
+  const before=calls;const [_,nilContext]=store.claim(nil);const [cancelled,cancel]=contextpkg.WithCancel(context);cancel();const [_,canceled]=store.claim(cancelled);const [_,nilDelivery]=store.deliverOne(context,null);require(nilContext!=nil&&errors.Is(canceled,contextpkg.Canceled)&&nilDelivery!=nil&&calls==before,"invalid input or cancellation reached storage clock")?;
+  const [invalidStage]=database.withTransaction(context,nil,(transaction:*sql.Tx):Result<void>=>{const [_,invalid]=store.stage(context,transaction,new Job("bad:name","value"));const [_,missing]=store.stage(context,transaction,null);const [_,large]=store.stage(context,transaction,new Job("valid",strings.Repeat("x",65537)));require(invalid!=nil&&missing!=nil&&large!=nil,"invalid job accepted")?;return ok();});if(invalidStage!=nil){return fail(invalidStage);}
+  now=time.Unix(-1,0);const [_,invalidTime]=store.claim(context);now=time.Unix(0,9223372036854775807);const [_,overflow]=store.claim(context);require(invalidTime!=nil&&overflow!=nil,"invalid outbox clock accepted")?;now=time.Unix(2000000000,0);
+  for(let index=0;index<4;index++){const value=stage(database,context,store,new Job("capacity","value"))?;}
+  const [_,full]=stage(database,context,other,new Job("capacity","extra"));require(errors.Is(full,outboxFull()),"full capacity admitted a producer")?;assertCount(database,4)?;
+  for(let index=0;index<4;index++){const owner=claim(store,context)?;store.acknowledge(context,owner)?;}assertCount(database,0)?;
+  if(backend=="mysql"||backend=="mariadb"){const changed=pool.Exec("ALTER TABLE kranbelk_sql_job_outbox ENGINE=MyISAM")?;const [engineConfigure]=store.configure(context);const [_,engineClaim]=store.claim(context);const restored=pool.Exec("ALTER TABLE kranbelk_sql_job_outbox ENGINE=InnoDB")?;require(engineConfigure!=nil&&engineClaim!=nil,"nontransactional outbox accepted")?;}
+  lockedClock(database,peer,context,backend)?;now=time.Unix(2000000060,0);const finalLease=claim(store,context)?;store.acknowledge(context,finalLease)?;assertCount(database,0)?;
+  if(backend=="mysql"||backend=="mariadb"){
+    const transactionOptions=sql.TxOptions {Isolation:sql.LevelRepeatableRead};const snapshot=pool.BeginTx(context,&transactionOptions)?;defer snapshot.Rollback();let initial=0;snapshot.QueryRowContext(context,"SELECT COUNT(*) FROM kranbelk_sql_job_outbox").Scan(&initial)?;require(initial==0,"snapshot fixture was not empty")?;
+    for(let index=0;index<4;index++){const staged=stage(peer,context,other,new Job("snapshot","separate producer"))?;}
+    const [_,snapshotFull]=store.stage(context,snapshot,new Job("snapshot","must not overfill"));const rolled=snapshot.Rollback();if(rolled!=nil){return fail(rolled);}require(errors.Is(snapshotFull,outboxFull()),"old repeatable-read snapshot bypassed shared capacity")?;assertCount(database,4)?;
+    for(let index=0;index<4;index++){const owned=claim(store,context)?;store.acknowledge(context,owned)?;}assertCount(database,0)?;
+  }
+  const [pollContext,stop]=contextpkg.WithCancel(context);stop();const [pollCanceled]=store.run(pollContext,time.Millisecond,(execution:contextpkg.Context,stable:bstring,value:Job):Result<void>=>{return ok();});require(errors.Is(pollCanceled,contextpkg.Canceled),"polling ignored cancellation")?;
+  const [timeout,stopTimeout]=contextpkg.WithTimeout(context,20*time.Millisecond);defer stopTimeout();const [idle]=store.run(timeout,time.Second,(execution:contextpkg.Context,stable:bstring,value:Job):Result<void>=>{return ok();});require(errors.Is(idle,contextpkg.DeadlineExceeded),"idle polling ignored deadline")?;
+  heartbeatExercise(database,peer,context,backend)?;
+  drainExercise(database,peer,context,backend)?;
+  fmt.Println("kranbelk SQL outbox contracts ok: "+backend);return ok();
+}
+function run():Result<void>{
+  if(len(os.Args)<2){return fail(errors.New("expected SQL outbox fixture action"));}const backend=os.Getenv("KRANBELK_SQL_BACKEND");let driver:bstring="sql-outbox-sqlite";let dsn=os.Getenv("KRANBELK_SQL_DSN");
+  if(backend=="sqlite"){let native=sqlite.Driver{};sql.Register(driver,&native);dsn="file:"+os.Getenv("KRANBELK_OUTBOX_DB")+"?_pragma=busy_timeout(5000)";}else if(backend=="postgres"){driver="sql-outbox-postgres";sql.Register(driver,postgres.GetDefaultDriver());}else if(backend=="mysql"||backend=="mariadb"){driver="sql-outbox-mysql";sql.Register(driver,mysql.MySQLDriver{});}else{return fail(errors.New("unknown SQL outbox backend"));}
+  if(backend!="sqlite"&&!strings.Contains(dsn,"/kranbelk_test")){return fail(errors.New("SQL outbox fixture requires a disposable kranbelk_test database"));}
+  const context=contextpkg.Background();const database=openSQLDatabase(context,driver,dsn)?;defer closeDatabase(database);const pool=database.native()?;pool.SetMaxOpenConns(1);const action=os.Args[1];
+  if(action=="cleanup"){cleanup(database);return ok();}if(action=="exercise"){const peer=openSQLDatabase(context,driver,dsn)?;defer closeDatabase(peer);return exercise(database,peer,context,backend);}
+  let processOptions=options(5);processOptions.lease=30*time.Second;const store=createSQLJobOutbox(database,backend,processOptions)?;
+  if(action=="init"){install(database,backend)?;return store.configure(context);}store.configure(context)?;
+  if(action=="put"&&len(os.Args)==3){const [_,failure]=stage(database,context,store,new Job("process",os.Args[2]));if(errors.Is(failure,outboxFull())){fmt.Println("full");return ok();}if(failure!=nil){return fail(failure);}fmt.Println("stored");return ok();}
+  if(action=="take"){const read=store.claim(context)?;const owner=read.lease;if(!read.found){fmt.Println("empty");return ok();}if(owner==null){return fail(errors.New("missing process lease"));}const job=owner.job();if(job==null){return fail(errors.New("missing process job"));}store.acknowledge(context,owner)?;fmt.Println("delivered "+owner.id()+" "+job.payload);return ok();}
+  if(action=="verify-full"){assertCount(database,5)?;fmt.Println("SQL outbox shared capacity/restart ok: "+backend);return ok();}if(action=="verify-empty"){assertCount(database,0)?;fmt.Println("SQL outbox independent delivery/restart ok: "+backend);return ok();}
+  return fail(errors.New("unknown SQL outbox fixture action"));
+}
+function main():void{const [failure]=run();if(failure!=nil){fmt.Fprintln(os.Stderr,failure.Error());os.Exit(1);}}

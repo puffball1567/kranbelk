@@ -1,0 +1,102 @@
+import { Application, AuthenticationOptions, Container, Context, MemoryRateLimitStore, PrincipalKey, RateLimitOptions, ServiceKey, ServiceProvider, ServiceResolver, authenticationRequired, createApplication, createKernel, createMemoryRateLimitStore, defaultCORSOptions, defaultRuntimeOptions, defaultSecurityHeadersOptions, principalFromContext } from "../../kranbelk";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+const storeKey = ServiceKey<MemoryRateLimitStore> { name: "rate-limit.store" };
+const principalKey = PrincipalKey<bstring> { name: "account" };
+const accountKey = ServiceKey<bstring> { name: "current-account" };
+
+function policyProvider(): ServiceProvider {
+  let owned: MemoryRateLimitStore | null = null;
+  return ServiceProvider {
+    name: "rate-limit",
+    register: (container: Container): Result<void> => {
+      container.singleton<MemoryRateLimitStore>(storeKey, nil, (services: ServiceResolver): Result<MemoryRateLimitStore> => {
+        const store = createMemoryRateLimitStore(1024)?;
+        owned = store;
+        return ok(store);
+      })?;
+      return container.scoped<bstring>(accountKey, nil, (services: ServiceResolver): Result<bstring> => { return principalFromContext<bstring>(services.context(), principalKey); });
+    },
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      const store = services.get(storeKey)?;
+      app.trustedProxies(nil)?;
+      app.securityHeaders(defaultSecurityHeadersOptions())?;
+      app.cors(defaultCORSOptions(["https://web.example"]))?;
+      const publicAPI = app.group("/public");
+      publicAPI.rateLimit(RateLimitOptions { namespace: "public/ip", limit: 2, window: time.Minute }, (context: Context): Result<bstring> => { return ok(context.clientIP()); }, store.adapter())?;
+      publicAPI.get("/items", (context: Context): void => { context.json(200, { items: ["Kinmokusei"] }); });
+      const accountAPI = app.group("/account");
+      // Fixed demonstration credentials; replace with an application-owned verifier.
+      accountAPI.authenticate<bstring>(principalKey, AuthenticationOptions { challenge: "Bearer" }, (context: Context): Result<bstring> => {
+        const token = context.bearerToken()?;
+        if (token == "demo-alice") { return ok("account/alice"); }
+        if (token == "demo-bob") { return ok("account/bob"); }
+        return fail(authenticationRequired());
+      })?;
+      accountAPI.rateLimit(RateLimitOptions { namespace: "account/read", limit: 2, window: time.Minute }, (context: Context): Result<bstring> => { return context.principal<bstring>(principalKey); }, store.adapter())?;
+      accountAPI.getResult("/profile", (context: Context): Result<void> => {
+        const request = context.services()?;
+        const account = request.get(accountKey)?;
+        context.json(200, { account: account });
+        return ok();
+      });
+      return ok();
+    },
+    shutdown: (cleanup: contextpkg.Context): Result<void> => {
+      const ownedStore = owned; if (ownedStore != null) { ownedStore.close(); }
+      return ok();
+    },
+  };
+}
+
+function verifyExample(app: Application): Result<void> {
+  const client = app.testClient().fromIP("192.0.2.1")?;
+  const first = client.get("/public/items")?;
+  const second = client.get("/public/items")?;
+  const limited = client.get("/public/items")?;
+  if (first.status() != 200 || second.status() != 200 || limited.status() != 429 || limited.header("Retry-After") == "" || limited.header("Cache-Control") != "no-store") { return fail(fmt.Errorf("IP limit did not stop excess requests")); }
+  const other = app.testClient().fromIP("192.0.2.2")?;
+  const independent = other.get("/public/items")?;
+  if (independent.status() != 200) { return fail(fmt.Errorf("IP budgets were shared")); }
+  const headers = makeMap[bstring, bstring]();
+  headers["Origin"] = "https://web.example";
+  headers["Access-Control-Request-Method"] = "GET";
+  const preflight = client.request("OPTIONS", "/account/profile", "", headers)?;
+  if (preflight.status() != 204) { return fail(fmt.Errorf("preflight reached account limiter")); }
+  const missing = client.get("/account/profile")?;
+  if (missing.status() != 401) { return fail(fmt.Errorf("anonymous account was accepted")); }
+  headers["Authorization"] = "Bearer demo-alice";
+  const profile = client.request("GET", "/account/profile", "", headers)?;
+  const again = other.request("GET", "/account/profile", "", headers)?;
+  const accountLimited = client.request("GET", "/account/profile", "", headers)?;
+  if (profile.status() != 200 || again.status() != 200 || accountLimited.status() != 429 || accountLimited.header("Access-Control-Allow-Origin") != "https://web.example") { return fail(fmt.Errorf("account quota did not span IP addresses")); }
+  headers["Authorization"] = "Bearer demo-bob";
+  const bob = client.request("GET", "/account/profile", "", headers)?;
+  if (bob.status() != 200) { return fail(fmt.Errorf("account quotas were shared")); }
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  kernel.add(policyProvider())?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const app = kernel.start(contextpkg.Background(), time.Second)?;
+    verifyExample(app)?;
+    kernel.shutdown(contextpkg.Background())?;
+    fmt.Println("kranbelk rate limit integration ok");
+    return ok();
+  }
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return kernel.runUntil(context, defaultRuntimeOptions());
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

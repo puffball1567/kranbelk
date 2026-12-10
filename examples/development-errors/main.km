@@ -1,0 +1,48 @@
+import { Context, DevelopmentErrorDetails, createApplication, createDevelopmentErrorPage, defaultDevelopmentErrorPageOptions } from "../../kranbelk";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+function run(): Result<void> {
+  let options = defaultDevelopmentErrorPageOptions();
+  options.enabled = true; options.environment = "development";
+  const storageFailure = errors.New("private-driver-error");
+  const page = createDevelopmentErrorPage(options,
+    (context: Context): Result<boolean> => { return ok(context.header("Authorization") == "Bearer test-only-developer"); },
+    (failure: error): Result<DevelopmentErrorDetails> => {
+      if (!errors.Is(failure, storageFailure)) { return fail(errors.New("unclassified failure")); }
+      return ok(DevelopmentErrorDetails {
+        title: "Order save failed", message: "The repository rejected the update.", hint: "Check the configured database.",
+      });
+    })?;
+  defer page.close();
+  const app = createApplication();
+  app.onError(page.handle);
+  app.getNamedResult("orders.show", "/orders/:id", (context: Context): Result<void> => { return fail(storageFailure); })?;
+  const localPeer = app.testClient().fromIP("127.0.0.1")?;
+  const local = localPeer.forHost("localhost:8080")?;
+  const headers = makeMap[bstring, bstring]();
+  headers["Accept"] = "text/html"; headers["Authorization"] = "Bearer test-only-developer";
+  const visible = local.request("GET", "/orders/private-id?token=private-query", "", headers)?;
+  const guest = local.get("/orders/private-id")?;
+  const remotePeer = app.testClient().fromIP("192.0.2.1")?;
+  const remote = remotePeer.forHost("localhost:8080")?;
+  const hidden = remote.request("GET", "/orders/private-id", "", headers)?;
+  if (visible.status() != 500 || !strings.Contains(visible.body(), "Order save failed")
+      || !strings.Contains(visible.body(), "/orders/:id") || strings.Contains(visible.body(), "private-")
+      || visible.header("Cache-Control") != "no-store" || strings.Contains(guest.body(), "Order save failed")
+      || strings.Contains(hidden.body(), "Order save failed")) { return fail(errors.New("development error page access or privacy changed")); }
+  headers["Accept"] = "application/json";
+  const json = local.request("GET", "/orders/private-id", "", headers)?;
+  if (json.body() != "{\"error\":\"internal_server_error\"}") { return fail(errors.New("JSON error response changed")); }
+  page.close(); headers["Accept"] = "text/html";
+  const closed = local.request("GET", "/orders/private-id", "", headers)?;
+  if (strings.Contains(closed.body(), "Order save failed")) { return fail(errors.New("closed error page exposed diagnostics")); }
+  fmt.Println("kranbelk development error pages integration ok");
+  return ok();
+}
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure); os.Exit(1); }
+}

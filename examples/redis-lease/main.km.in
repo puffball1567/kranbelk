@@ -1,0 +1,100 @@
+import { createTaskScheduler, createFakeClock } from "kranbelk";
+import { RedisLeaseStore, RedisLeaseStoreOptions, RedisLeaseRunOptions, createRedisLeaseStore, defaultRedisLeaseStoreOptions, defaultRedisLeaseRunOptions, redisLeaseLost } from "github.com/puffball1567/kranbelk/adapters/redis-lease";
+import { createRedisClient } from "github.com/puffball1567/kranbelk/adapters/redis-client";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+import go errors from "errors";
+import go strings from "strings";
+import go strconv from "strconv";
+import go redis from "github.com/redis/go-redis/v9";
+function require(value:boolean,message:bstring):Result<void>{if(!value){return fail(errors.New(message));}return ok();}
+function fixtureOptions():RedisLeaseStoreOptions{let options=defaultRedisLeaseStoreOptions(os.Getenv("KRANBELK_REDIS_URL"),os.Getenv("KRANBELK_CACHE_PREFIX"));options.allowInsecureTransport=os.Getenv("KRANBELK_REDIS_ALLOW_INSECURE")=="1";return options;}
+function closeStore(store:RedisLeaseStore):void{const [_]=store.close();}
+function closeClient(client:*redis.Client):void{const ignored=client.Close();if(ignored!=nil){return;}}
+function key(name:bstring):bstring{const prefix=fixtureOptions().prefix;return "kranbelk.lease.v1:"+strconv.Itoa(len(prefix))+":"+prefix+":"+name;}
+function testKey(name:bstring):bstring{return "kranbelk.lease.test:"+fixtureOptions().prefix+":"+name;}
+function pause(context:contextpkg.Context,duration:time.Duration):Result<void>{const timer=time.NewTimer(duration);defer timer.Stop();select{case <-context.Done(){return fail(context.Err());}case <-timer.C{}}const failure=context.Err();if(failure!=nil){return fail(failure);}return ok();}
+function runOptions():RedisLeaseRunOptions{let result=defaultRedisLeaseRunOptions();result.lease=time.Second;result.timeout=4*time.Second;return result;}
+function noop(context:contextpkg.Context):Result<void>{return ok();}
+function exercise():Result<void>{
+ const context=contextpkg.Background();const options=fixtureOptions();
+ const invalidURLs:bstring[]=["","http://localhost:6379","unix:///tmp/redis.sock","redis://","rediss://user:secret@localhost/0?skip_verify=true"];
+ for(const url of invalidURLs){let bad=defaultRedisLeaseStoreOptions(url,options.prefix);bad.allowInsecureTransport=true;const [_,failure]=createRedisLeaseStore(bad);require(failure!=nil&&!strings.Contains(failure.Error(),"secret"),"invalid Redis URL accepted or exposed credentials")?;}
+ const [_,insecure]=createRedisLeaseStore(defaultRedisLeaseStoreOptions("redis://localhost:6379",options.prefix));require(insecure!=nil,"plaintext lease transport enabled by default")?;
+ const badPrefixes:bstring[]=["","bad*","bad\nprefix",strings.Repeat("x",129)];
+ for(const prefix of badPrefixes){let bad=options;bad.prefix=prefix;const [_,failure]=createRedisLeaseStore(bad);require(failure!=nil,"invalid lease prefix accepted")?;}
+ const store=createRedisLeaseStore(options)?;defer closeStore(store);const other=createRedisLeaseStore(options)?;defer closeStore(other);store.configure(context)?;other.configure(context)?;
+ const raw=createRedisClient(options.url,options.allowInsecureTransport)?;defer closeClient(raw);
+ let lease=runOptions();let invoked=0;
+ const [_,nullContext]=store.run(nil,"invalid",lease,noop);const [_,nullWork]=store.run(context,"invalid",lease,null);const [_,badName]=store.run(context,"bad/name",lease,noop);
+ require(nullContext!=nil&&nullWork!=nil&&badName!=nil,"invalid lease inputs accepted")?;
+ let bad=lease;bad.lease=time.Millisecond;const [_,badLease]=store.run(context,"invalid",bad,noop);bad=lease;bad.lease+=time.Nanosecond;const [_,fractional]=store.run(context,"invalid",bad,noop);bad=lease;bad.timeout=0;const [_,badTimeout]=store.run(context,"invalid",bad,noop);require(badLease!=nil&&fractional!=nil&&badTimeout!=nil,"invalid lease duration accepted")?;
+ const [canceled,stop]=contextpkg.WithCancel(context);stop();const [_,alreadyCanceled]=store.run(canceled,"invalid",lease,noop);require(alreadyCanceled==contextpkg.Canceled,"canceled lease input not retained")?;
+ const ran=store.run(context,"long",lease,(execution:contextpkg.Context):Result<void>=>{
+  invoked++;pause(execution,1300*time.Millisecond)?;const busy=other.run(context,"long",lease,noop)?;require(!busy,"renewed lease was acquired by another owner")?;
+  const remaining=raw.PTTL(context,key("long")).Result()?;require(remaining>0,"active lease expired")?;return ok();
+ })?;require(ran&&invoked==1,"lease did not execute once")?;
+ const absent=raw.Exists(context,key("long")).Result()?;require(absent==0,"successful lease was not released")?;const next=other.run(context,"long",lease,noop)?;require(next,"released lease was not available")?;
+ const boom=errors.New("lease fixture work failed");const [_,handlerFailure]=store.run(context,"error",lease,(execution:contextpkg.Context):Result<void>=>{return fail(boom);});require(errors.Is(handlerFailure,boom),"lease hid work failure")?;
+ const afterError=raw.Exists(context,key("error")).Result()?;require(afterError==0,"work failure leaked an owned lease")?;
+ const [parent,cancelParent]=contextpkg.WithCancelCause(context);const [_,callerFailure]=store.run(parent,"cancel",lease,(execution:contextpkg.Context):Result<void>=>{cancelParent(errors.New("caller requested stop"));const [_]=pause(execution,time.Second);return fail(execution.Err());});require(callerFailure==contextpkg.Canceled,"lease did not preserve ordinary caller cancellation")?;
+ const [mixed,cancelMixed]=contextpkg.WithCancel(context);const [_,mixedFailure]=store.run(mixed,"mixed",lease,(execution:contextpkg.Context):Result<void>=>{cancelMixed();return fail(boom);});require(errors.Is(mixedFailure,boom)&&errors.Is(mixedFailure,contextpkg.Canceled),"lease hid independent failure during cancellation")?;
+ let timed=lease;timed.timeout=100*time.Millisecond;const [_,timeout]=store.run(context,"timeout",timed,(execution:contextpkg.Context):Result<void>=>{return pause(execution,time.Second);});require(errors.Is(timeout,contextpkg.DeadlineExceeded),"lease ignored maximum work duration")?;
+ const afterTimeout=raw.Exists(context,key("timeout")).Result()?;require(afterTimeout==0,"cooperative timeout leaked an owned lease")?;
+ const foreign="v1:"+strings.Repeat("z",43);
+ const [_,lost]=store.run(context,"foreign",lease,(execution:contextpkg.Context):Result<void>=>{const changed=raw.Set(context,key("foreign"),foreign,time.Hour).Err();if(changed!=nil){return fail(changed);}return pause(execution,2*time.Second);});require(errors.Is(lost,redisLeaseLost()),"lease ignored changed ownership")?;
+ const retained=raw.Get(context,key("foreign")).Result()?;require(retained==foreign,"stale owner deleted the new owner's lease")?;const removed=raw.Del(context,key("foreign")).Result()?;
+ const corrupt=raw.Set(context,key("corrupt"),"broken",time.Hour).Err();if(corrupt!=nil){return fail(corrupt);}const [_,invalidRecord]=store.run(context,"corrupt",lease,noop);require(invalidRecord!=nil,"corrupt record became a busy lease")?;const cleared=raw.Del(context,key("corrupt")).Result()?;
+ const changedPolicy=raw.ConfigSet(context,"maxmemory-policy","allkeys-lru").Err();if(changedPolicy!=nil){return fail(changedPolicy);}
+ const [_,badPolicy]=store.run(context,"policy",lease,noop);const restored=raw.ConfigSet(context,"maxmemory-policy","noeviction").Err();if(restored!=nil){return fail(restored);}require(badPolicy!=nil,"lease accepted eviction policy")?;
+ const [_,policyLoss]=store.run(context,"policy-loss",lease,(execution:contextpkg.Context):Result<void>=>{const changed=raw.ConfigSet(context,"maxmemory-policy","allkeys-lru").Err();if(changed!=nil){return fail(changed);}return pause(execution,2*time.Second);});const restore=raw.ConfigSet(context,"maxmemory-policy","noeviction").Err();if(restore!=nil){return fail(restore);}require(policyLoss!=nil,"renewal ignored changed eviction policy")?;
+ const [_,blockedRenewal]=store.run(context,"blocked",lease,(execution:contextpkg.Context):Result<void>=>{const paused=raw.Do(context,"CLIENT","PAUSE",800,"ALL").Err();if(paused!=nil){return fail(paused);}return pause(execution,2*time.Second);});require(blockedRenewal!=nil,"blocked renewal reported success")?;time.Sleep(time.Second);
+ const closable=createRedisLeaseStore(options)?;const [_,closedActive]=closable.run(context,"close",lease,(execution:contextpkg.Context):Result<void>=>{closable.close()?;return pause(execution,time.Second);});require(closedActive!=nil,"store close failed to cancel work")?;const [_,closed]=closable.run(context,"close",lease,noop);require(closed!=nil,"closed lease store executed work")?;
+ const clearClosed=raw.Del(context,key("close")).Result()?;
+ const scheduler=createTaskScheduler();defer scheduler.close();const clock=createFakeClock(time.Date(2026,time.January,1,0,0,0,0,time.UTC));scheduler.useClock(clock.now)?;
+ scheduler.every("owned",time.Second,(execution:contextpkg.Context):Result<void>=>{scheduler.close();return ok();})?;clock.advance(time.Second)?;
+ const scheduled=store.run(context,"scheduler",lease,scheduler.run)?;require(scheduled,"scheduler callback was not accepted")?;
+ fmt.Println("Redis lease contracts ok");return ok();
+}
+function coordinate(action:bstring):Result<void>{
+ const context=contextpkg.Background();const options=fixtureOptions();const raw=createRedisClient(options.url,options.allowInsecureTransport)?;defer closeClient(raw);
+ if(action=="coordinator"){
+  const until=time.Now().Add(20*time.Second);let ready=false;
+  while(time.Now().Before(until)){const [count,failure]=raw.Get(context,testKey("attempts")).Int64();if(failure==nil&&count==16){ready=true;break;}if(failure!=nil&&!errors.Is(failure,redis.Nil)){return fail(failure);}time.Sleep(10*time.Millisecond);}
+  const released=raw.Set(context,testKey("release"),"1",time.Minute).Err();if(released!=nil){return fail(released);}require(ready,"competing processes did not reach barrier")?;return ok();
+ }
+ const store=createRedisLeaseStore(options)?;defer closeStore(store);let lease=runOptions();lease.lease=3*time.Second;lease.timeout=30*time.Second;
+ if(action=="compete"){
+  const ran=store.run(context,"fleet",lease,(execution:contextpkg.Context):Result<void>=>{
+   const runs=raw.Incr(context,testKey("runs")).Result()?;const entered=raw.Incr(context,testKey("attempts")).Result()?;
+   while(true){const present=raw.Exists(execution,testKey("release")).Result()?;if(present>0){break;}pause(execution,10*time.Millisecond)?;}return ok();
+  })?;
+  if(!ran){const attempted=raw.Incr(context,testKey("attempts")).Result()?;fmt.Println("busy");}else{fmt.Println("ran");}return ok();
+ }
+ if(action=="verify"){
+  const runs=raw.Get(context,testKey("runs")).Int64()?;require(runs==1,"multiple processes entered the same lease")?;
+  const remaining=raw.Exists(context,key("fleet")).Result()?;require(remaining==0,"process lease was not released")?;
+  const cleared=raw.Del(context,testKey("runs"),testKey("attempts"),testKey("release")).Result()?;fmt.Println("Redis lease sixteen-process ownership ok");return ok();
+ }
+ if(action=="hold"){
+  lease.lease=time.Second;const ran=store.run(context,"crash",lease,(execution:contextpkg.Context):Result<void>=>{const marked=raw.Set(context,testKey("crash-ready"),"1",time.Minute).Err();if(marked!=nil){return fail(marked);}time.Sleep(time.Minute);return ok();})?;return ok();
+ }
+ if(action=="await-crash"){
+  const until=time.Now().Add(10*time.Second);while(time.Now().Before(until)){const ready=raw.Exists(context,testKey("crash-ready")).Result()?;if(ready==1){return ok();}time.Sleep(10*time.Millisecond);}return fail(errors.New("crash owner did not start"));
+ }
+ if(action=="recover"){
+  const until=time.Now().Add(5*time.Second);while(time.Now().Before(until)){const ran=store.run(context,"crash",lease,noop)?;if(ran){const cleared=raw.Del(context,testKey("crash-ready")).Result()?;fmt.Println("Redis lease crash recovery ok");return ok();}time.Sleep(50*time.Millisecond);}return fail(errors.New("crashed lease did not expire"));
+ }
+ return fail(errors.New("unknown lease fixture action"));
+}
+function run():Result<void>{
+ if(len(os.Args)<2){return fail(errors.New("expected lease fixture action"));}const action=os.Args[1];
+ if(action=="refuse"){
+  const store=createRedisLeaseStore(fixtureOptions())?;defer closeStore(store);const [failure]=store.configure(contextpkg.Background());
+  const expected=os.Getenv("KRANBELK_REDIS_EXPECT_ERROR");require(failure!=nil&&(expected==""||strings.Contains(strings.ToLower(failure.Error()),expected)),"Redis transport refusal did not match")?;fmt.Println("Redis lease refusal ok");return ok();
+ }
+ if(action=="exercise"){return exercise();}return coordinate(action);
+}
+function main():void{const [failure]=run();if(failure!=nil){fmt.Fprintln(os.Stderr,failure.Error());os.Exit(1);}}

@@ -1,0 +1,682 @@
+import go inputbinding from "github.com/gin-gonic/gin/binding";
+import { Application, Context, createApplication, defaultServerOptions, InputSource, RequestInput, createRequestInput } from "kranbelk";
+import { registerRoutes } from "../app/routes";
+import { Suite, expectContains, expectEqual, expectError, expectNoError, expectNotContains, runSuiteAndExit } from "vasest";
+import go errors from "errors";
+import go contextpkg from "context";
+import go httptest from "net/http/httptest";
+import go time from "time";
+
+struct Payload {
+  public name: bstring;
+}
+
+struct SearchInput {
+  public Page: int;
+}
+
+struct PathInput {
+  public ID: int;
+}
+
+struct FormInput {
+  public Name: bstring;
+  public Count: int;
+}
+
+function generatedApp(): Application {
+  const app: Application = createApplication();
+  registerRoutes(app);
+  return app;
+}
+
+function bindingApp(): Application {
+  const app = createApplication();
+  app.get("/search", (context: Context): void => {
+    let input = SearchInput { Page: 0 };
+    const [boundInput, bindError] = context.bindQuery(inputSearchInput());
+    if (bindError == nil) { input = boundInput; }
+    if (bindError != nil) { context.status(400); return; }
+    context.json(200, input);
+  });
+  app.get("/items/:ID", (context: Context): void => {
+    let input = PathInput { ID: 0 };
+    const [boundInput, bindError] = context.bindURI(inputPathInput());
+    if (bindError == nil) { input = boundInput; }
+    if (bindError != nil) { context.status(400); return; }
+    context.json(200, input);
+  });
+  app.post("/form", (context: Context): void => {
+    let input = FormInput { Name: "", Count: 0 };
+    const [boundInput, bindError] = context.bindForm(inputFormInput());
+    if (bindError == nil) { input = boundInput; }
+    if (bindError != nil) { context.status(400); return; }
+    context.json(201, input);
+  });
+  return app;
+}
+
+function cookieApp(): Application {
+  const app = createApplication();
+  app.get("/login", (context: Context): void => {
+    context.setCookie("session", "alice", 3600, "/account", "", false, true);
+    context.status(204);
+  });
+  app.get("/logout", (context: Context): void => {
+    context.setCookie("session", "", -1, "/account", "", false, true);
+    context.status(204);
+  });
+  app.get("/secure-login", (context: Context): void => {
+    context.setCookie("session", "secure", 3600, "/account", "", true, true);
+    context.status(204);
+  });
+  app.get("/account/profile", (context: Context): void => {
+    const [value, err] = context.cookie("session");
+    if (err != nil) { context.status(401); return; }
+    context.text(200, value);
+  });
+  app.get("/outside", (context: Context): void => {
+    const [value, err] = context.cookie("session");
+    if (err != nil) { context.status(401); return; }
+    context.text(200, value);
+  });
+  return app;
+}
+
+function strictApp(): Application {
+  const app = createApplication();
+  app.post("/strict", (context: Context): void => {
+    let input = Payload { name: "" };
+    const [boundInput, bindError] = context.bindJSONStrict(inputPayload());
+    if (bindError == nil) { input = boundInput; }
+    if (bindError != nil) { context.json(400, { error: "invalid_json" }); return; }
+    context.json(201, input);
+  });
+  return app;
+}
+
+function limitedApp(maxBytes: int64): Application {
+  const app = createApplication();
+  const [limitError] = app.limitBody(maxBytes);
+  if (limitError != nil) { throw new Exception(limitError.Error()); }
+  expectNoError(limitError);
+  app.post("/input", (context: Context): void => { context.text(200, "accepted"); });
+  return app;
+}
+
+function main(): void {
+  runSuiteAndExit("Kranbelk HTTP integration", (suite: Suite): void => {
+    suite.test("request context stays active during the handler and cancels afterward", (): void => {
+      const app = createApplication();
+      const [timeoutError] = app.requestTimeout(time.Hour);
+      if (timeoutError != nil) { throw new Exception(timeoutError.Error()); }
+      expectNoError(timeoutError);
+      let captured: contextpkg.Context = nil;
+      app.getResult("/context", (context: Context): Result<void> => {
+        captured = context.requestContext();
+        context.checkCanceled()?;
+        context.status(204);
+        return ok();
+      });
+      const [response, err] = app.testClient().get("/context");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 204);
+      expectEqual(captured.Err(), contextpkg.Canceled);
+    });
+    suite.test("request timeout rejects negative configuration", (): void => {
+      const [err] = createApplication().requestTimeout(-time.Second);
+      expectError(err);
+    });
+    suite.test("request timeout rejects zero configuration on groups", (): void => {
+      const [err] = createApplication().group("/api").requestTimeout(0);
+      expectError(err);
+    });
+    suite.test("expired request returns 504 before the controller", (): void => {
+      const app = createApplication();
+      const [timeoutError] = app.requestTimeout(time.Hour);
+      if (timeoutError != nil) { throw new Exception(timeoutError.Error()); }
+      expectNoError(timeoutError);
+      app.get("/context", (context: Context): void => { context.text(200, "must not run"); });
+      const [parent, cancel] = contextpkg.WithDeadline(contextpkg.Background(), time.Now().Add(-time.Second));
+      defer cancel();
+      const recorder = httptest.NewRecorder();
+      app.native().ServeHTTP(recorder, httptest.NewRequest("GET", "/context", nil).WithContext(parent));
+      expectEqual(recorder.Code, 504);
+      expectContains(recorder.Body.String(), "request_timeout");
+      expectNotContains(recorder.Body.String(), "must not run");
+    });
+    suite.test("cooperative deadline failure returns 504", (): void => {
+      const app = createApplication();
+      const [timeoutError] = app.requestTimeout(time.Millisecond);
+      if (timeoutError != nil) { throw new Exception(timeoutError.Error()); }
+      expectNoError(timeoutError);
+      app.getResult("/context", (context: Context): Result<void> => {
+        time.Sleep(10 * time.Millisecond);
+        context.checkCanceled()?;
+        context.text(200, "must not run");
+        return ok();
+      });
+      const [response, err] = app.testClient().get("/context");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 504);
+      expectContains(response.body(), "request_timeout");
+    });
+    suite.test("group deadline does not replace an outside request context", (): void => {
+      const app = createApplication();
+      const [timeoutError] = app.group("/api").requestTimeout(time.Hour);
+      if (timeoutError != nil) { throw new Exception(timeoutError.Error()); }
+      expectNoError(timeoutError);
+      app.get("/outside", (context: Context): void => {
+        const [_, hasDeadline] = context.requestContext().Deadline();
+        expectEqual(hasDeadline, false);
+        context.status(204);
+      });
+      const [response, err] = app.testClient().get("/outside");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 204);
+    });
+    suite.test("home returns JSON", (): void => {
+      const [response, err] = generatedApp().testClient().get("/");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectContains(response.body(), "\"status\":\"ok\"");
+    });
+    suite.test("health returns JSON", (): void => {
+      const [response, err] = generatedApp().testClient().get("/health");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectContains(response.body(), "\"status\":\"ok\"");
+    });
+    suite.test("unknown route returns 404", (): void => {
+      const [response, err] = generatedApp().testClient().get("/absent");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 404);
+    });
+    suite.test("unsupported method returns 405", (): void => {
+      const [response, err] = generatedApp().testClient().request("POST", "/health", "", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 405);
+    });
+    suite.test("malformed method is rejected before dispatch", (): void => {
+      const [_, err] = generatedApp().testClient().request("BAD METHOD", "/", "", nil);
+      expectError(err);
+    });
+    suite.test("unicode path parameter and query are preserved", (): void => {
+      const app = createApplication();
+      app.get("/hello/:name", (context: Context): void => {
+        context.text(200, context.param("name") + ":" + context.queryOr("q", "none"));
+      });
+      const [response, err] = app.testClient().get("/hello/%E9%87%91%E6%9C%A8%E7%8A%80?q=%E8%8A%B1");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectEqual(response.body(), "金木犀:花");
+    });
+    suite.test("request values do not leak to the next request", (): void => {
+      const app = createApplication();
+      app.use((context: Context): void => {
+        const user = context.header("X-User");
+        if (user != "") {
+          const [setError] = context.setRequestString("user", user);
+          if (setError != nil) { context.abortWithStatus(500); }
+        }
+      });
+      app.get("/private", (context: Context): void => {
+        const [user, readError] = context.requestString("user");
+        if (readError != nil) { context.status(401); return; }
+        context.text(200, user);
+      });
+      let headers = makeMap[bstring, bstring]();
+      headers["X-User"] = "alice";
+      const client = app.testClient();
+      const [authorized, firstError] = client.request("GET", "/private", "", headers);
+      if (firstError != nil) { throw new Exception(firstError.Error()); }
+      expectNoError(firstError);
+      expectEqual(authorized.status(), 200);
+      expectEqual(authorized.body(), "alice");
+      const [denied, secondError] = client.get("/private");
+      if (secondError != nil) { throw new Exception(secondError.Error()); }
+      expectNoError(secondError);
+      expectEqual(denied.status(), 401);
+    });
+    suite.test("JSON binding accepts a valid DTO", (): void => {
+      const app = createApplication();
+      app.post("/items", (context: Context): void => {
+        let payload = Payload { name: "" };
+        const [boundInput, bindError] = context.bindJSON(inputPayload());
+    if (bindError == nil) { payload = boundInput; }
+        if (bindError != nil) { context.status(400); return; }
+        context.json(201, payload);
+      });
+      const [response, err] = app.testClient().postJSON("/items", "{\"name\":\"金木犀\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 201);
+      expectContains(response.body(), "金木犀");
+    });
+    suite.test("JSON binding rejects malformed input", (): void => {
+      const app = createApplication();
+      app.post("/items", (context: Context): void => {
+        let payload = Payload { name: "" };
+        const [boundInput, bindError] = context.bindJSON(inputPayload());
+    if (bindError == nil) { payload = boundInput; }
+        if (bindError != nil) { context.status(400); return; }
+        context.json(201, payload);
+      });
+      const [response, err] = app.testClient().postJSON("/items", "{\"name\":");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("JSON binding rejects a wrong field type", (): void => {
+      const app = createApplication();
+      app.post("/items", (context: Context): void => {
+        let payload = Payload { name: "" };
+        const [boundInput, bindError] = context.bindJSON(inputPayload());
+    if (bindError == nil) { payload = boundInput; }
+        if (bindError != nil) { context.status(400); return; }
+        context.json(201, payload);
+      });
+      const [response, err] = app.testClient().postJSON("/items", "{\"name\":42}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("query binding parses a number", (): void => {
+      const [response, err] = bindingApp().testClient().get("/search?Page=2");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectContains(response.body(), "\"Page\":2");
+    });
+    suite.test("query binding rejects an invalid number", (): void => {
+      const [response, err] = bindingApp().testClient().get("/search?Page=bad");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("URI binding parses a number", (): void => {
+      const [response, err] = bindingApp().testClient().get("/items/42");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectContains(response.body(), "\"ID\":42");
+    });
+    suite.test("URI binding rejects an invalid number", (): void => {
+      const [response, err] = bindingApp().testClient().get("/items/nope");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("form binding preserves Unicode", (): void => {
+      let headers = makeMap[bstring, bstring]();
+      headers["Content-Type"] = "application/x-www-form-urlencoded";
+      const [response, err] = bindingApp().testClient().request("POST", "/form", "Name=%E9%87%91%E6%9C%A8%E7%8A%80&Count=3", headers);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 201);
+      expectContains(response.body(), "金木犀");
+    });
+    suite.test("form binding rejects an invalid number", (): void => {
+      let headers = makeMap[bstring, bstring]();
+      headers["Content-Type"] = "application/x-www-form-urlencoded";
+      const [response, err] = bindingApp().testClient().request("POST", "/form", "Name=ok&Count=bad", headers);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("cookie jar preserves login then honors logout", (): void => {
+      const client = cookieApp().testClient();
+      const [before, beforeError] = client.get("/account/profile");
+      if (beforeError != nil) { throw new Exception(beforeError.Error()); }
+      expectNoError(beforeError);
+      expectEqual(before.status(), 401);
+      const [login, loginError] = client.get("/login");
+      if (loginError != nil) { throw new Exception(loginError.Error()); }
+      expectNoError(loginError);
+      expectEqual(login.status(), 204);
+      const [profile, profileError] = client.get("/account/profile");
+      if (profileError != nil) { throw new Exception(profileError.Error()); }
+      expectNoError(profileError);
+      expectEqual(profile.status(), 200);
+      expectEqual(profile.body(), "alice");
+      const [logout, logoutError] = client.get("/logout");
+      if (logoutError != nil) { throw new Exception(logoutError.Error()); }
+      expectNoError(logoutError);
+      expectEqual(logout.status(), 204);
+      const [after, afterError] = client.get("/account/profile");
+      if (afterError != nil) { throw new Exception(afterError.Error()); }
+      expectNoError(afterError);
+      expectEqual(after.status(), 401);
+    });
+    suite.test("cookie path, explicit header, and client isolation", (): void => {
+      const app = cookieApp();
+      const client = app.testClient();
+      const [_, loginError] = client.get("/login");
+      if (loginError != nil) { throw new Exception(loginError.Error()); }
+      expectNoError(loginError);
+      const [outside, outsideError] = client.get("/outside");
+      if (outsideError != nil) { throw new Exception(outsideError.Error()); }
+      expectNoError(outsideError);
+      expectEqual(outside.status(), 401);
+      let headers = makeMap[bstring, bstring]();
+      headers["Cookie"] = "session=manual";
+      const [manual, overrideError] = client.request("GET", "/account/profile", "", headers);
+      if (overrideError != nil) { throw new Exception(overrideError.Error()); }
+      expectNoError(overrideError);
+      expectEqual(manual.body(), "manual");
+      const [stored, storedError] = client.get("/account/profile");
+      if (storedError != nil) { throw new Exception(storedError.Error()); }
+      expectNoError(storedError);
+      expectEqual(stored.body(), "alice");
+      const [isolated, isolatedError] = app.testClient().get("/account/profile");
+      if (isolatedError != nil) { throw new Exception(isolatedError.Error()); }
+      expectNoError(isolatedError);
+      expectEqual(isolated.status(), 401);
+    });
+    suite.test("Secure cookies are not sent over HTTP", (): void => {
+      const client = cookieApp().testClient();
+      const [_, loginError] = client.get("/secure-login");
+      if (loginError != nil) { throw new Exception(loginError.Error()); }
+      expectNoError(loginError);
+      const [profile, profileError] = client.get("/account/profile");
+      if (profileError != nil) { throw new Exception(profileError.Error()); }
+      expectNoError(profileError);
+      expectEqual(profile.status(), 401);
+    });
+    suite.test("Result route returns a successful response", (): void => {
+      const app = createApplication();
+      app.getResult("/result", (context: Context): Result<void> => {
+        context.text(200, "ok");
+        return ok();
+      });
+      const [response, err] = app.testClient().get("/result");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectEqual(response.body(), "ok");
+    });
+    suite.test("Result error hides internal details", (): void => {
+      const app = createApplication();
+      app.getResult("/result", (context: Context): Result<void> => {
+        return fail(errors.New("secret database detail"));
+      });
+      const [response, err] = app.testClient().get("/result");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 500);
+      expectContains(response.body(), "internal_server_error");
+      expectNotContains(response.body(), "secret");
+    });
+    suite.test("application error handler applies to grouped Result routes", (): void => {
+      const app = createApplication();
+      app.onError((context: Context, err: error): void => {
+        context.text(422, "rejected");
+      });
+      app.group("/api").getResult("/result", (context: Context): Result<void> => {
+        return fail(errors.New("invalid input"));
+      });
+      const [response, err] = app.testClient().get("/api/result");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 422);
+      expectEqual(response.body(), "rejected");
+    });
+    suite.test("late Result error does not overwrite a committed response", (): void => {
+      const app = createApplication();
+      app.getResult("/result", (context: Context): Result<void> => {
+        context.text(202, "accepted");
+        return fail(errors.New("late failure"));
+      });
+      const [response, err] = app.testClient().get("/result");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 202);
+      expectEqual(response.body(), "accepted");
+    });
+    suite.test("strict JSON accepts a DTO", (): void => {
+      const [response, err] = strictApp().testClient().postJSON("/strict", "{\"name\":\"金木犀\"}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 201);
+      expectContains(response.body(), "金木犀");
+    });
+    suite.test("strict JSON rejects unknown fields", (): void => {
+      const [response, err] = strictApp().testClient().postJSON("/strict", "{\"name\":\"Alice\",\"admin\":true}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+      expectNotContains(response.body(), "admin");
+    });
+    suite.test("strict JSON rejects a second value", (): void => {
+      const [response, err] = strictApp().testClient().postJSON("/strict", "{\"name\":\"Alice\"} {}");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("strict JSON rejects trailing garbage", (): void => {
+      const [response, err] = strictApp().testClient().postJSON("/strict", "{\"name\":\"Alice\"} invalid");
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 400);
+    });
+    suite.test("body below the limit reaches controller", (): void => {
+      const [response, err] = limitedApp(4).testClient().request("POST", "/input", "123", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+      expectEqual(response.body(), "accepted");
+    });
+    suite.test("body exactly at the limit reaches controller", (): void => {
+      const [response, err] = limitedApp(4).testClient().request("POST", "/input", "1234", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+    });
+    suite.test("body over the limit stops controller", (): void => {
+      const [response, err] = limitedApp(4).testClient().request("POST", "/input", "12345", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 413);
+      expectContains(response.body(), "payload_too_large");
+      expectNotContains(response.body(), "accepted");
+    });
+    suite.test("body limit counts UTF-8 bytes", (): void => {
+      const [response, err] = limitedApp(4).testClient().request("POST", "/input", "金木", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 413);
+    });
+    suite.test("zero body limit allows an empty body", (): void => {
+      const [response, err] = limitedApp(0).testClient().request("POST", "/input", "", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 200);
+    });
+    suite.test("negative body limit leaves application unchanged", (): void => {
+      const app = createApplication();
+      const [limitError] = app.limitBody(-1);
+      expectError(limitError);
+      app.post("/input", (context: Context): void => { context.status(204); });
+      const [response, err] = app.testClient().request("POST", "/input", "any body", nil);
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(response.status(), 204);
+    });
+    suite.test("group body limit leaves outside routes unchanged", (): void => {
+      const app = createApplication();
+      const group = app.group("/api");
+      const [limitError] = group.limitBody(4);
+      if (limitError != nil) { throw new Exception(limitError.Error()); }
+      expectNoError(limitError);
+      group.post("/input", (context: Context): void => { context.status(204); });
+      app.post("/outside", (context: Context): void => { context.status(204); });
+      const client = app.testClient();
+      const [inside, insideError] = client.request("POST", "/api/input", "12345", nil);
+      if (insideError != nil) { throw new Exception(insideError.Error()); }
+      expectNoError(insideError);
+      expectEqual(inside.status(), 413);
+      const [outside, outsideError] = client.request("POST", "/outside", "12345", nil);
+      if (outsideError != nil) { throw new Exception(outsideError.Error()); }
+      expectNoError(outsideError);
+      expectEqual(outside.status(), 204);
+    });
+    suite.test("server defaults are applied to native HTTP server", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("127.0.0.1:0"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      expectEqual(server.native().ReadTimeout, 30 * time.Second);
+      expectEqual(server.native().ReadHeaderTimeout, 5 * time.Second);
+      expectEqual(server.native().WriteTimeout, 30 * time.Second);
+      expectEqual(server.native().IdleTimeout, 60 * time.Second);
+    });
+    suite.test("server rejects a blank address", (): void => {
+      const [_, err] = generatedApp().server(defaultServerOptions(" "));
+      expectError(err);
+    });
+    suite.test("server rejects a negative timeout", (): void => {
+      let options = defaultServerOptions("127.0.0.1:0");
+      options.readHeaderTimeout = -time.Second;
+      const [_, err] = generatedApp().server(options);
+      expectError(err);
+    });
+    suite.test("server run reports startup failure", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("bad-address"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const [runError] = server.run();
+      expectError(runError);
+    });
+    suite.test("managed server run reports startup failure", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("bad-address"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const [runError] = server.runUntil(contextpkg.Background(), time.Second);
+      expectError(runError);
+    });
+    suite.test("server rejects nil lifecycle arguments", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("127.0.0.1:0"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const [shutdownError] = server.shutdown(nil);
+      expectError(shutdownError);
+      const [serveError] = server.serve(nil);
+      expectError(serveError);
+    });
+    suite.test("closed server exits normally", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("127.0.0.1:0"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const [shutdownError] = server.shutdown(contextpkg.Background());
+      if (shutdownError != nil) { throw new Exception(shutdownError.Error()); }
+      expectNoError(shutdownError);
+      const [closeError] = server.close();
+      if (closeError != nil) { throw new Exception(closeError.Error()); }
+      expectNoError(closeError);
+      const [runError] = server.runUntil(contextpkg.Background(), time.Second);
+      if (runError != nil) { throw new Exception(runError.Error()); }
+      expectNoError(runError);
+    });
+    suite.test("managed server rejects pre-canceled context", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("127.0.0.1:0"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const [context, cancel] = contextpkg.WithCancel(contextpkg.Background());
+      cancel();
+      const [runError] = server.runUntil(context, time.Second);
+      expectError(runError);
+    });
+    suite.test("server factory preserves the application handler", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("127.0.0.1:0"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const recorder = httptest.NewRecorder();
+      server.native().Handler.ServeHTTP(recorder, httptest.NewRequest("GET", "/health", nil));
+      expectEqual(recorder.Code, 200);
+      expectContains(recorder.Body.String(), "\"status\":\"ok\"");
+    });
+    suite.test("managed server rejects non-positive grace period", (): void => {
+      const [server, err] = generatedApp().server(defaultServerOptions("127.0.0.1:0"));
+      if (err != nil) { throw new Exception(err.Error()); }
+      expectNoError(err);
+      const [runError] = server.runUntil(contextpkg.Background(), 0);
+      expectError(runError);
+    });
+  });
+}
+
+struct RawFormInput { public Name: bstring; public Count: int; }
+function inputFormInput(): RequestInput<FormInput> {
+  return createRequestInput<RawFormInput, FormInput>((source: InputSource): Result<RawFormInput> => {
+    let raw = makeSlice[RawFormInput](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawFormInput): Result<FormInput> => {
+    return ok(FormInput { Name: raw.Name, Count: raw.Count });
+  });
+}
+struct RawPathInput { public ID: int; }
+function inputPathInput(): RequestInput<PathInput> {
+  return createRequestInput<RawPathInput, PathInput>((source: InputSource): Result<RawPathInput> => {
+    let raw = makeSlice[RawPathInput](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawPathInput): Result<PathInput> => {
+    return ok(PathInput { ID: raw.ID });
+  });
+}
+struct RawPayload { public name: bstring; }
+function inputPayload(): RequestInput<Payload> {
+  return createRequestInput<RawPayload, Payload>((source: InputSource): Result<RawPayload> => {
+    let raw = makeSlice[RawPayload](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawPayload): Result<Payload> => {
+    return ok(Payload { name: raw.name });
+  });
+}
+struct RawSearchInput { public Page: int; }
+function inputSearchInput(): RequestInput<SearchInput> {
+  return createRequestInput<RawSearchInput, SearchInput>((source: InputSource): Result<RawSearchInput> => {
+    let raw = makeSlice[RawSearchInput](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawSearchInput): Result<SearchInput> => {
+    return ok(SearchInput { Page: raw.Page });
+  });
+}

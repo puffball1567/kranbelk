@@ -1,0 +1,5 @@
+{{define "body"}}<h1>Report saved</h1>
+<p>Report <strong>{{.id}}</strong>: {{.savedTitle}}</p>
+<p role="status">{{.notice}}</p>
+<p>Do not submit the report again to retry notification delivery.</p>
+<p><a href="{{.newPath}}">Create another report</a></p>{{end}}

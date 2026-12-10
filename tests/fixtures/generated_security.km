@@ -1,0 +1,43 @@
+import { Application, Context, ServiceProvider, ServiceResolver, createApplication, createKernel } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function check(): Result<void> {
+  const kernel = createKernel(createApplication());
+  configureProviders(kernel)?;
+  let calls: int = 0;
+  kernel.add(ServiceProvider {
+    name: "body-probe",
+    register: null,
+    boot: (app: Application, services: ServiceResolver, startup: contextpkg.Context): Result<void> => {
+      app.post("/security-body", (context: Context): void => { calls += 1; context.status(204); });
+      return ok();
+    },
+    shutdown: null,
+  })?;
+  const app = kernel.start(contextpkg.Background(), time.Second)?;
+  const client = app.testClient();
+  const headers = makeMap[bstring, bstring]();
+  headers["X-Forwarded-Proto"] = "https";
+  const accepted = client.request("POST", "/security-body", strings.Repeat("x", 1048576), headers)?;
+  const rejected = client.request("POST", "/security-body", strings.Repeat("x", 1048577), headers)?;
+  kernel.shutdown(contextpkg.Background())?;
+  if (accepted.status() != 204 || rejected.status() != 413 || calls != 1 ||
+      rejected.header("X-Content-Type-Options") != "nosniff" || rejected.header("X-Frame-Options") != "DENY" ||
+      accepted.header("Strict-Transport-Security") != "" || rejected.header("Strict-Transport-Security") != "" ||
+      accepted.header("Content-Security-Policy") != "" || rejected.header("Content-Security-Policy-Report-Only") != "") {
+    return fail(errors.New("generated security body limits or opt-in policies failed"));
+  }
+  return ok();
+}
+
+function main(): void {
+  const [failure] = check();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure); os.Exit(1); }
+  fmt.Println("generated security defaults integration ok");
+}

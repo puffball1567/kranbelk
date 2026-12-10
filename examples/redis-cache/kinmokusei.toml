@@ -1,0 +1,28 @@
+[project]
+name = "kranbelk-redis-cache-check"
+version = "0.1.0"
+go-module = "example.com/kranbelk-redis-cache-check"
+go-version = "1.26.0"
+
+[package]
+entry = "main.km"
+min-kinmokusei = "0.4.10"
+backend = "go"
+license = "Apache-2.0"
+
+[dependencies]
+"github.com/puffball1567/kranbelk/adapters/redis-client" = "v0.1.0"
+"github.com/puffball1567/kranbelk" = "v0.1.0"
+"github.com/puffball1567/kranbelk/adapters/redis-cache" = "v0.1.0"
+
+[imports]
+"kranbelk" = "github.com/puffball1567/kranbelk"
+
+[replace]
+"github.com/puffball1567/kranbelk/adapters/redis-client" = "../../adapters/redis-client"
+"github.com/puffball1567/kranbelk" = "../../"
+"github.com/puffball1567/kranbelk/adapters/redis-cache" = "../../adapters/redis-cache"
+
+
+[go.dependencies]
+"github.com/redis/go-redis/v9" = "v9.23.0"

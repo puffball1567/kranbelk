@@ -1,0 +1,80 @@
+import go inputbinding from "github.com/gin-gonic/gin/binding";
+import { Application, Context, createApplication, defaultServerOptions, InputSource, RequestInput, createRequestInput } from "../../kranbelk";
+import go fmt from "fmt";
+import go contextpkg from "context";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+struct EchoInput {
+  public message: string;
+}
+
+class GreetingController {
+  public function show(context: Context): void {
+    const name = context.param("name");
+    context.json(200, { message: "Hello, " + name + "!" });
+  }
+
+  public function echo(context: Context): void {
+    let input = EchoInput { message: "" };
+    const [boundInput, bindError] = context.bindJSONStrict(inputEchoInput());
+    if (bindError == nil) { input = boundInput; }
+    if (bindError != nil) {
+      context.json(400, { error: "invalid_json" });
+      return;
+    }
+    context.json(200, input);
+  }
+}
+
+function main(): void {
+  const app: Application = createApplication();
+  const greetings = new GreetingController();
+
+  app.get("/health", (context: Context): void => {
+    context.json(200, { status: "ok" });
+  });
+  const api = app.group("/api");
+  const [limitError] = api.limitBody(1024);
+  if (limitError != nil) {
+    fmt.Println("invalid request body limit:", limitError);
+    return;
+  }
+  api.get("/hello/:name", greetings.show);
+  api.post("/echo", greetings.echo);
+
+  const [server, serverError] = app.server(defaultServerOptions("127.0.0.1:8080"));
+  if (serverError != nil) {
+    fmt.Println("invalid server options:", serverError);
+    return;
+  }
+  const [shutdownSignal, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+
+  fmt.Println("Kranbelk listening on http://127.0.0.1:8080");
+  const [runError] = server.runUntil(shutdownSignal, 10 * time.Second);
+  if (runError != nil) {
+    fmt.Println("server stopped:", runError);
+  }
+}
+
+struct RawEchoInput { public message: bstring; }
+function inputEchoInput(): RequestInput<EchoInput> {
+  return createRequestInput<RawEchoInput, EchoInput>((source: InputSource): Result<RawEchoInput> => {
+    let raw = makeSlice[RawEchoInput](1)[0];
+    let err: error = nil;
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      err = decoder.Decode(&raw);
+      if (err == nil && inputbinding.Validator != nil) { err = inputbinding.Validator.ValidateStruct(&raw); }
+    } else if (source.kind() == "uri") { err = inputbinding.Uri.BindUri(source.uriValues(), &raw); }
+    else { err = source.binder().Bind(source.request(), &raw); }
+    if (err != nil) { return fail(err); }
+    return ok(raw);
+  }, (raw: RawEchoInput): Result<EchoInput> => {
+    const checkedmessage = string(raw.message)?;
+    return ok(EchoInput { message: checkedmessage });
+  });
+}

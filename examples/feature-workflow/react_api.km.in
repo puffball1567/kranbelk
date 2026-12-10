@@ -1,0 +1,92 @@
+import { Application, AuthenticationOptions, Context, Kernel, ServiceProvider, ServiceResolver, SessionManager, authenticationRequired, defaultCSRFOptions, defaultCSPOptions, validatedJSONRequest } from "kranbelk";
+import { CreateReportRequest, inputCreateReportRequest } from "./requests/create_report_request";
+import { WorkflowUser, InputIssue, workflowUserKey, currentUserKey, reportServiceKey, normalizeReportTitle, reportTitleIssues } from "./workflow";
+import { validSubmissionKey, reportSubmissionConflict } from "./report_submissions";
+import go contextpkg from "context";
+import go errors from "errors";
+import go strconv from "strconv";
+
+// Install before registering frontend routes, so document and asset responses share the policy.
+export function configureReportBrowserPolicy(app: Application): Result<void> {
+  let policy = defaultCSPOptions();
+  policy.directives["connect-src"] = ["'self'"];
+  policy.directives["form-action"] = ["'self'"];
+  return app.csp(policy);
+}
+
+// The application supplies account verification, session storage and shared services.
+export function configureReactReports(kernel: Kernel, verify: (context: Context) => Result<WorkflowUser>, sessions: SessionManager): Result<void> {
+  if (verify == nil || sessions == nil) { return fail(errors.New("React report configuration is incomplete")); }
+  return kernel.add(ServiceProvider {
+    name: "workflow.react", register: null, shutdown: null,
+    boot: (app: Application, services: ServiceResolver, context: contextpkg.Context): Result<void> => {
+      const api = app.group("/api");
+      api.limitBody(4096)?;
+      api.use((context: Context): void => { context.setHeader("Cache-Control", "no-store"); context.next(); });
+      const options = AuthenticationOptions { challenge: "Session" };
+      api.authenticate<WorkflowUser>(workflowUserKey, options, verify)?;
+      api.authorize<WorkflowUser>(workflowUserKey, options, (context: Context, user: WorkflowUser): Result<boolean> => {
+        const [session, failure] = sessions.current(context);
+        if (errors.Is(failure, authenticationRequired())) { return ok(false); }
+        if (failure != nil) { return fail(failure); }
+        return ok(user.canCreate && session.subject() == user.subject);
+      })?;
+      api.csrf(defaultCSRFOptions(), (context: Context): Result<bstring> => {
+        const session = sessions.current(context)?;
+        return ok(session.csrfToken());
+      })?;
+      api.getResult("/session", (context: Context): Result<void> => {
+        const session = sessions.current(context)?;
+        context.json(200, { csrfToken: session.csrfToken() });
+        return ok();
+      });
+      const create = validatedJSONRequest<CreateReportRequest, InputIssue>(inputCreateReportRequest(),
+        (context: Context, input: CreateReportRequest): Result<InputIssue[]> => {
+          const title = normalizeReportTitle(input.title)?;
+          input.title = title;
+          return ok(reportTitleIssues(input.title));
+        },
+        (context: Context, input: CreateReportRequest): Result<void> => {
+          const scope = context.services()?;
+          const user = scope.get(currentUserKey)?;
+          const reports = scope.get(reportServiceKey)?;
+          const keys = context.native().Request.Header.Values("Idempotency-Key");
+          if (len(keys) != 1 || !validSubmissionKey(keys[0])) { context.json(400, { error: "invalid_submission_key" }); return ok(); }
+          const [saved, failure] = reports.createOnce(user, input, keys[0]);
+          if (errors.Is(failure, reportSubmissionConflict())) { context.json(409, { error: "submission_conflict" }); return ok(); }
+          if (failure != nil) { return fail(failure); }
+          // IDs cross the JS boundary as decimal strings, preserving all uint64 values.
+          const id = strconv.FormatUint(saved.id, 10);
+          let status = 201;
+          if (saved.delivery == "pending") { status = 202; }
+          if (saved.delivery == "unknown") { status = 200; }
+          context.json(status, { id: id, title: saved.title, delivery: saved.delivery });
+          return ok();
+        })?;
+      api.postResult("/reports", create);
+      api.getResult("/report-submissions/:key", (context: Context): Result<void> => {
+        const key = context.param("key");
+        if (!validSubmissionKey(key)) { context.status(404); return ok(); }
+        const scope = context.services()?;
+        const user = scope.get(currentUserKey)?;
+        const reports = scope.get(reportServiceKey)?;
+        const receipt = reports.submission(user, key)?;
+        if (receipt == null) { context.status(404); return ok(); }
+        context.json(200, { id: strconv.FormatUint(receipt.id, 10), title: receipt.title, delivery: "unknown" });
+        return ok();
+      });
+      api.getResult("/reports/:id", (context: Context): Result<void> => {
+        const [id, invalid] = strconv.ParseUint(context.param("id"), 10, 64);
+        if (invalid != nil || id == 0) { context.status(404); return ok(); }
+        const scope = context.services()?;
+        const user = scope.get(currentUserKey)?;
+        const reports = scope.get(reportServiceKey)?;
+        const saved = reports.owned(user, id)?;
+        if (saved == null) { context.status(404); return ok(); }
+        context.json(200, { id: strconv.FormatUint(saved.id, 10), title: saved.title, delivery: "unknown" });
+        return ok();
+      });
+      return ok();
+    },
+  });
+}

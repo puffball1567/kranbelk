@@ -1,0 +1,35 @@
+import { Job, JobRetryOptions, createJobWorkerWithRetry, createMemoryJobQueue, createMemoryFailedJobStore, enqueueJob } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+function run(): Result<void> {
+  const queue = createMemoryJobQueue(16)?;
+  defer queue.close();
+  const failed = createMemoryFailedJobStore(16)?;
+  defer failed.close();
+  const worker = createJobWorkerWithRetry(queue.adapter(), JobRetryOptions {
+    maxAttempts: 3, initialDelay: time.Millisecond, maxDelay: 2 * time.Millisecond,
+  }, failed.sink())?;
+  let attempts = 0;
+  worker.handle("notes.created", (context: contextpkg.Context, payload: bstring): Result<void> => {
+    const err = context.Err();
+    if (err != nil) { return fail(err); }
+    attempts++;
+    if (attempts == 1) { return fail(errors.New("temporary notification failure")); }
+    fmt.Println("created note " + payload);
+    return ok();
+  })?;
+  enqueueJob(queue.adapter(), contextpkg.Background(), new Job("notes.created", "42"))?;
+  // A retry belongs to the same job and does not consume another batch slot.
+  worker.runJobs(contextpkg.Background(), 1)?;
+  if (len(failed.all()) != 0) { return fail(errors.New("successful retry was recorded as failed")); }
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

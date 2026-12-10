@@ -1,0 +1,8 @@
+{{define "body"}}<main>
+<h1>Notes</h1>
+{{if .Notice}}<p role="status">{{.Notice}}</p>{{end}}
+{{if .CreateURL}}<p><a href="{{.CreateURL}}">Create note</a></p>{{end}}
+{{if .RecoveryURL}}<p><a href="{{.RecoveryURL}}">Recovery address</a></p>{{end}}
+<ul>{{range .Notes}}<li><a href="{{.URL}}">{{.Title}}</a></li>{{end}}</ul>
+<form method="post" action="{{.LogoutURL}}"><input type="hidden" name="_token" value="{{.CsrfToken}}"><button type="submit">Sign out</button></form>
+</main>{{end}}

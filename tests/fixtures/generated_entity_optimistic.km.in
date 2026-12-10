@@ -1,0 +1,189 @@
+import { Context, Kernel, createApplication, createKernel } from "kranbelk";
+import { configureDatabase, ormKey } from "../app/database";
+import { Database, databaseSessionKey } from "../app/database_scope";
+import { isOptimisticConflict } from "../app/persistence_errors";
+import { nullable } from "../app/nullable";
+import { Document, DocumentValues } from "../app/entities/document";
+import { DocumentRepository, DocumentRepositoryKey, provideDocumentRepository } from "../app/repositories/document_repository";
+import { FolderValues } from "../app/entities/folder";
+import { FolderRepository, FolderRepositoryKey, provideFolderRepository } from "../app/repositories/folder_repository";
+import { Note } from "../app/entities/admin/note";
+import { NoteRepository, NoteRepositoryKey, provideNoteRepository } from "../app/repositories/admin/note_repository";
+import go adapter from "github.com/puffball1567/kranbelk/adapters/gorm";
+import go models from "example.com/entity-optimistic/orm-models";
+import go namespaceRecords from "example.com/entity-optimistic/orm-models/admin";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+import go time from "time";
+
+function verify(documents: DocumentRepository, folders: FolderRepository, notes: NoteRepository, database: Database): Result<void> {
+  const folder = folders.createValues(FolderValues { name: "shared" })?;
+  const document = new Document();
+  document.title = "original";
+  document.body = nullable<bstring>("initial");
+  document.active = true;
+  document.folderID = nullable<uint64>(folder.id);
+  document.version = 123;
+  const created = documents.create(document)?;
+  if (created != document || document.version != 1) { return fail(errors.New("creation did not initialize version metadata")); }
+  const first = documents.findByID(document.id)?;
+  const stale = documents.findByID(document.id)?;
+  const staleTime = stale.updatedAt;
+  first.title = "newer";
+  first.active = false;
+  first.body = null;
+  const saved = documents.save(first)?;
+  if (saved != first || first.version != 2) { return fail(errors.New("successful update did not advance version")); }
+  stale.title = "stale overwrite";
+  const [_, conflict] = documents.save(stale);
+  if (!isOptimisticConflict(conflict) || stale.version != 1 || !stale.updatedAt.Equal(staleTime)) { return fail(errors.New("stale update succeeded or changed metadata")); }
+  const latest = documents.findByID(document.id)?;
+  if (latest.title != "newer" || latest.active || latest.body != null || latest.version != 2) { return fail(errors.New("stale data overwrote the latest row")); }
+  const [staleDelete] = documents.remove(stale);
+  if (!isOptimisticConflict(staleDelete)) { return fail(errors.New("stale delete succeeded")); }
+  const [staleIDDelete] = documents.deleteByID(stale.id, stale.version);
+  if (!isOptimisticConflict(staleIDDelete)) { return fail(errors.New("ID deletion ignored expected version")); }
+  const untouched = documents.findByID(document.id)?;
+  if (untouched.version != 2) { return fail(errors.New("stale delete changed the row")); }
+  const app = createApplication();
+  app.get("/version", (response: Context): void => { response.json(200, latest); });
+  const json = app.testClient().get("/version")?;
+  if (json.status() != 200 || !strings.Contains(json.body(), "\"version\":2")) { return fail(errors.New("version metadata was absent from JSON")); }
+  const related = documents.query().with("folder").findByID(document.id)?;
+  const versionTotal = documents.query().join("folder").where("id", document.id).with("folder").sum("version")?;
+  const versionMinimum = documents.query().join("folder").where("folder.name", "shared").min("version")?;
+  const groupedVersions = documents.query().join("folder").where("id", document.id).with("folder").sumBy("folder.name", "version", 1, 0)?;
+  if (len(groupedVersions) != 1 || groupedVersions[0].total != 2) { return fail(errors.New("joined group lost the signed Entity version")); }
+  if (versionTotal != 2 || versionMinimum == null || versionMinimum.value != 2) { return fail(errors.New("joined integer aggregates lost optimistic metadata")); }
+  if (related.version != 2 || !related.relationLoaded("Folder")) { return fail(errors.New("related read lost version")); }
+  related.title = "from related class";
+  const relatedSave = documents.save(related)?;
+  if (related.version != 3 || related.relationLoaded("Folder")) { return fail(errors.New("related class save lost lock or relation invalidation")); }
+  const children = folders.query().with("documents").findByID(folder.id)?;
+  if (len(children.documents) != 1 || children.documents[0].version != 3) { return fail(errors.New("has-many mapping lost child version")); }
+  const nested = folders.query().with("documents.folder.documents").findByID(folder.id)?;
+  const nestedDocument = nested.documents[0];
+  const nestedFolder = nestedDocument.folder;
+  if (nestedDocument.version != 3 || nestedFolder == null || len(nestedFolder.documents) != 1 || nestedFolder.documents[0].version != 3) { return fail(errors.New("nested optimistic metadata was lost")); }
+  const updatedNested = documents.save(nestedDocument)?;
+  if (updatedNested.id != nestedDocument.id || updatedNested.version != 4 || nestedDocument.version != 4 || nestedDocument.relationLoaded("Folder") || nestedDocument.folder != null) { return fail(errors.New("nested optimistic save lost version or retained loaded relations")); }
+  const staleNested = nestedFolder.documents[0];
+  const [_, nestedConflict] = documents.save(staleNested);
+  if (!isOptimisticConflict(nestedConflict) || staleNested.version != 3) { return fail(errors.New("nested stale Entity ignored the version predicate")); }
+  const missingVersion = documents.findByID(document.id)?;
+  missingVersion.version = 0;
+  const [_, invalid] = documents.update(missingVersion);
+  if (invalid == nil || isOptimisticConflict(invalid)) { return fail(errors.New("zero version accepted or mislabeled")); }
+  missingVersion.version = 9223372036854775807;
+  const [_, overflow] = documents.update(missingVersion);
+  if (overflow == nil || isOptimisticConflict(overflow)) { return fail(errors.New("version overflow accepted")); }
+  // No data change still advances the version, including on MySQL/MariaDB.
+  const noChange = documents.findByID(document.id)?;
+  const unchanged = documents.save(noChange)?;
+  if (unchanged.version != 5) { return fail(errors.New("unchanged update did not advance the version")); }
+  const baseline = documents.page(100, 0)?;
+  let delivered = 0;
+  const [transactionFailure] = database.transaction((): Result<void> => {
+    const createdInside = documents.createValues(DocumentValues { title: "rollback", body: null, active: false, folderID: null })?;
+    database.afterCommit((): Result<void> => { delivered++; return ok(); })?;
+    const [_, ignored] = documents.save(stale);
+    if (!isOptimisticConflict(ignored)) { return fail(errors.New("expected stale transaction write")); }
+    return ok();
+  });
+  const afterRollback = documents.page(100, 0)?;
+  if (!isOptimisticConflict(transactionFailure) || len(afterRollback) != len(baseline) || delivered != 0) { return fail(errors.New("caught optimistic failure committed a partial unit of work")); }
+  const current = documents.findByID(document.id)?;
+  const versionBefore = current.version;
+  const rollback = errors.New("rollback successful update");
+  const [rollbackError] = database.transaction((): Result<void> => {
+    const savedInside = documents.save(current)?;
+    if (savedInside.version != versionBefore + 1) { return fail(errors.New("transactional update did not advance version")); }
+    return fail(rollback);
+  });
+  const restored = documents.findByID(document.id)?;
+  if (!errors.Is(rollbackError, rollback) || restored.version != versionBefore || current.version != versionBefore + 1) { return fail(errors.New("rollback or in-memory version contract changed")); }
+  const [_, rolledBackEntity] = documents.save(current);
+  if (!isOptimisticConflict(rolledBackEntity)) { return fail(errors.New("Entity retained after rollback overwrote a row")); }
+  documents.remove(restored)?;
+  const [_, deletedSave] = documents.save(restored);
+  const [deletedAgain] = documents.remove(restored);
+  if (!isOptimisticConflict(deletedSave) || !isOptimisticConflict(deletedAgain)) { return fail(errors.New("missing versioned row was recreated or not reported as conflict")); }
+  const note = new Note();
+  note.text = "namespaced";
+  const insertedNote = notes.save(note)?;
+  const staleNote = notes.findByID(note.id)?;
+  note.text = "new namespace value";
+  const updatedNote = notes.save(note)?;
+  const [_, namespaceConflict] = notes.save(staleNote);
+  if (!isOptimisticConflict(namespaceConflict) || updatedNote.version != 2) { return fail(errors.New("namespaced optimistic locking failed")); }
+  notes.deleteByID(note.id, note.version)?;
+  return ok();
+}
+
+function verifyConcurrent(kernel: Kernel): Result<void> {
+  const leftScope = kernel.services().scope()?;
+  const rightScope = kernel.services().scope()?;
+  defer leftScope.close();
+  defer rightScope.close();
+  const leftRepository = leftScope.get(DocumentRepositoryKey)?;
+  const rightRepository = rightScope.get(DocumentRepositoryKey)?;
+  const original = leftRepository.createValues(DocumentValues { title: "race", body: null, active: true, folderID: null })?;
+  const left = leftRepository.findByID(original.id)?;
+  const right = rightRepository.findByID(original.id)?;
+  left.title = "left";
+  right.title = "right";
+  const gate = goChannel[boolean](2);
+  const outcomes = goChannel[error](2);
+  const writeLeft = (): void => { const ready = <-gate; const [_, failure] = leftRepository.save(left); outcomes <- failure; };
+  const writeRight = (): void => { const ready = <-gate; const [_, failure] = rightRepository.save(right); outcomes <- failure; };
+  go writeLeft();
+  go writeRight();
+  gate <- true;
+  gate <- true;
+  let first: error = nil;
+  let second: error = nil;
+  select { case const [outcome, received] = <-outcomes { if (!received) { return fail(errors.New("concurrent update result channel closed")); } first = outcome; } case <-time.After(10 * time.Second) { return fail(errors.New("first concurrent update timed out")); } }
+  select { case const [outcome, received] = <-outcomes { if (!received) { return fail(errors.New("concurrent update result channel closed")); } second = outcome; } case <-time.After(10 * time.Second) { return fail(errors.New("second concurrent update timed out")); } }
+  if (!((first == nil && isOptimisticConflict(second)) || (second == nil && isOptimisticConflict(first)))) { return fail(errors.Join(errors.New("concurrent updates did not produce one winner and one conflict"), first, second)); }
+  const winner = leftRepository.findByID(original.id)?;
+  if (winner.version != 2 || (winner.title != "left" && winner.title != "right") || !((left.version == 2 && right.version == 1) || (right.version == 2 && left.version == 1))) { return fail(errors.New("concurrent update changed version or failed Entity metadata")); }
+  leftRepository.remove(winner)?;
+  return ok();
+}
+
+function run(): Result<void> {
+  const kernel = createKernel(createApplication());
+  configureDatabase(kernel)?;
+  kernel.add(provideDocumentRepository(ormKey))?;
+  kernel.add(provideFolderRepository(ormKey))?;
+  kernel.add(provideNoteRepository(ormKey))?;
+  const app = kernel.start(contextpkg.Background(), 5 * time.Second)?;
+  const services = kernel.services().scope()?;
+  defer services.close();
+  const orm = services.get(ormKey)?;
+  const database = services.get(databaseSessionKey)?;
+  const documents = services.get(DocumentRepositoryKey)?;
+  const folders = services.get(FolderRepositoryKey)?;
+  const notes = services.get(NoteRepositoryKey)?;
+  let documentModel = models.Document {};
+  let folderModel = models.Folder {};
+  let noteModel = namespaceRecords.Note {};
+  adapter.AutoMigrateModel<models.Folder>(orm, &folderModel)?;
+  adapter.AutoMigrateModel<models.Document>(orm, &documentModel)?;
+  adapter.AutoMigrateModel<namespaceRecords.Note>(orm, &noteModel)?;
+  const [caseError] = verify(documents, folders, notes, database);
+  let workError: error = caseError;
+  if (workError == nil) { const [concurrentError] = verifyConcurrent(kernel); workError = concurrentError; }
+  const dropDocument = adapter.DropModelTable<models.Document>(orm, &documentModel);
+  const dropFolder = adapter.DropModelTable<models.Folder>(orm, &folderModel);
+  const dropNote = adapter.DropModelTable<namespaceRecords.Note>(orm, &noteModel);
+  const [shutdownError] = kernel.shutdown(contextpkg.Background());
+  const combined = errors.Join(workError, dropDocument, dropFolder, dropNote, shutdownError);
+  if (combined != nil) { return fail(combined); }
+  fmt.Println("optimistic Entity integration ok");
+  return ok();
+}
+function main(): void { const [err] = run(); if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); } }

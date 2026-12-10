@@ -1,0 +1,704 @@
+// Go projections intentionally carry no native generic proof. These concrete
+// source entry points test the real native path without inventing proof tokens.
+import go testtypes from "github.com/puffball1567/kranbelk/tests/native_support";
+struct TestEventStreamProgress {
+  public processed: int;
+  public note: string;
+}
+
+export function testSendEventProgress(stream: EventStream, name: bstring, id: bstring): Result<void> {
+  return stream.sendWithID<TestEventStreamProgress>(name, id,
+    TestEventStreamProgress { processed: 2, note: "完了\n\rid: fake" });
+}
+
+export function testSendEventText(stream: EventStream, name: bstring, value: bstring): Result<void> {
+  return stream.send<bstring>(name, value);
+}
+
+export function testSendEventRawJSON(stream: EventStream, value: encoding.RawMessage): Result<void> {
+  return stream.send<encoding.RawMessage>("", value);
+}
+
+export function testCreateLiveTextFeed(eventName: bstring, maxSubscribers: int): Result<LiveFeed<bstring>> {
+  return createLiveFeed<bstring>(eventName, maxSubscribers);
+}
+
+export function testPublishLiveText(feed: LiveFeed<bstring>, text: bstring): Result<void> {
+  return feed.publish(text);
+}
+
+export function testFinishLiveText(feed: LiveFeed<bstring>, text: bstring, id: bstring): Result<void> {
+  return feed.finish(text, id);
+}
+
+export function testCreateSharedLiveTextFeed(store: CacheStore, options: SharedLiveFeedOptions): Result<SharedLiveFeed<bstring>> {
+  return createSharedLiveFeed<bstring>(store, options);
+}
+
+export function testPublishSharedLiveText(feed: SharedLiveFeed<bstring>, context: contextpkg.Context, text: bstring): Result<void> {
+  return feed.publish(context, text);
+}
+
+export function testFinishSharedLiveText(feed: SharedLiveFeed<bstring>, context: contextpkg.Context, text: bstring): Result<void> {
+  return feed.finish(context, text);
+}
+
+export function testPublishSharedRawJSON(store: CacheStore, options: SharedLiveFeedOptions,
+    context: contextpkg.Context, value: encoding.RawMessage): Result<void> {
+  const feed = createSharedLiveFeed<encoding.RawMessage>(store, options)?;
+  defer feed.close();
+  return feed.publish(context, value);
+}
+
+export function testCreateLiveProgressFeed(maxSubscribers: int): Result<LiveFeed<BatchProgress>> {
+  return createLiveFeed<BatchProgress>("progress", maxSubscribers);
+}
+
+export function testResolveSQLBatchProgressFeed(services: ServiceResolver, key: ServiceKey<SQLBatchProgressFeed>): Result<SQLBatchProgressFeed> {
+  return services.get(key);
+}
+
+export function testResolveSQLBatchStatusesFeed(services: ServiceResolver, key: ServiceKey<SQLBatchStatusesFeed>): Result<SQLBatchStatusesFeed> {
+  return services.get(key);
+}
+
+export function testRunLiveIntBatch(context: contextpkg.Context, options: BatchOptions, read: BatchReadCallback<int>,
+    process: BatchProcessCallback<int>, feed: LiveFeed<BatchProgress>): Result<void> {
+  return runBatchWithProgress<int>(context, options, read, process, (progress: BatchProgress): Result<void> => {
+    return feed.publish(progress);
+  });
+}
+
+export function testRunIntBatchWithProgress(context: contextpkg.Context, options: BatchOptions,
+    read: BatchReadCallback<int> | null, process: BatchProcessCallback<int> | null,
+    observe: (progress: BatchProgress) => Result<void>): Result<void> {
+  return runBatchWithProgress<int>(context, options, read, process, observe);
+}
+
+export function testRunIntBatch(context: contextpkg.Context, options: BatchOptions,
+    read: BatchReadCallback<int> | null, process: BatchProcessCallback<int> | null): Result<void> {
+  return runBatch<int>(context, options, read, process);
+}
+
+export function testThrowingBatch(context: contextpkg.Context, readThrows: boolean, cause: error): Result<void> {
+  return runBatch<int>(context, BatchOptions { chunkSize: 1, parallelism: 2 },
+    (execution: contextpkg.Context, limit: int): Result<int[]> => {
+      if (readThrows) { throw cause; }
+      return ok([1]);
+    },
+    (execution: contextpkg.Context, chunk: int[]): Result<void> => { throw cause; });
+}
+
+export struct TestTypeOps<T> {
+  public singleton: (c: Container, k: ServiceKey<T>, deps: bstring[], f: ServiceFactory<T> | null) => Result<void>;
+  public scoped: (c: Container, k: ServiceKey<T>, deps: bstring[], f: ServiceFactory<T> | null) => Result<void>;
+  public register: (c: Container, k: ServiceKey<T>, d: ServiceRegistration<T>) => Result<void>;
+  public resolve: (c: Container, k: ServiceKey<T>, scope: ServiceScope | null, path: bstring[]) => Result<StoredValue>;
+  public get: (r: ServiceResolver, k: ServiceKey<T>) => Result<T>;
+  public unpack: (v: StoredValue | null) => Result<T>;
+  public appAuthenticate: (a: Application, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthenticationCallback<T> | null) => Result<void>;
+  public groupAuthenticate: (a: RouteGroup, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthenticationCallback<T> | null) => Result<void>;
+  public appAuthorize: (a: Application, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthorizationCallback<T> | null) => Result<void>;
+  public groupAuthorize: (a: RouteGroup, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthorizationCallback<T> | null) => Result<void>;
+  public appAbility: (a: Application, k: PrincipalKey<T>, o: AuthenticationOptions, p: PolicySet<T> | null, ability: bstring) => Result<void>;
+  public groupAbility: (a: RouteGroup, k: PrincipalKey<T>, o: AuthenticationOptions, p: PolicySet<T> | null, ability: bstring) => Result<void>;
+  public principal: (c: Context, k: PrincipalKey<T>) => Result<T>;
+  public actingAs: (c: TestClient, k: PrincipalKey<T>, value: T) => Result<TestClient>;
+  public testAuthenticator: (k: PrincipalKey<T>) => Result<NullableAuthenticationCallback<T>>;
+  public on: (d: EventDispatcher, k: EventKey<T>, f: EventListenerCallback<T> | null) => Result<void>;
+  public dispatch: (d: EventDispatcher, c: contextpkg.Context,k: EventKey<T>,v: T) => Result<void>;
+  public watch: (d: FakeEventDispatcher,k: EventKey<T>) => Result<void>;
+  public received: (d: FakeEventDispatcher,k: EventKey<T>) => Result<T[]>;
+  public failNext: (d: FakeEventDispatcher,k: EventKey<T>,e: error) => Result<void>;
+  public afterCommit: (s: SQLAfterCommitEvents,d: EventDispatcher | null,k: EventKey<T>,v: T) => Result<void>;
+}
+function testTypeOps<T>(): TestTypeOps<T> {
+  return TestTypeOps<T> {
+    singleton: (c: Container, k: ServiceKey<T>, deps: bstring[], f: ServiceFactory<T> | null): Result<void> => { return c.singleton<T>(k, deps, f); },
+    scoped: (c: Container, k: ServiceKey<T>, deps: bstring[], f: ServiceFactory<T> | null): Result<void> => { return c.scoped<T>(k, deps, f); },
+    register: (c: Container, k: ServiceKey<T>, d: ServiceRegistration<T>): Result<void> => { return c.register<T>(k,d); },
+    resolve: (c: Container, k: ServiceKey<T>, scope: ServiceScope | null, path: bstring[]): Result<StoredValue> => { return c.resolve<T>(k,scope,path); },
+    get: (r: ServiceResolver, k: ServiceKey<T>): Result<T> => { return r.get<T>(k); },
+    unpack: (v: StoredValue | null): Result<T> => { return serviceValue<T>(v); },
+    appAuthenticate: (a: Application, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthenticationCallback<T> | null): Result<void> => { return a.authenticate<T>(k,o,f); },
+    groupAuthenticate: (a: RouteGroup, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthenticationCallback<T> | null): Result<void> => { return a.authenticate<T>(k,o,f); },
+    appAuthorize: (a: Application, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthorizationCallback<T> | null): Result<void> => { return a.authorize<T>(k,o,f); },
+    groupAuthorize: (a: RouteGroup, k: PrincipalKey<T>, o: AuthenticationOptions, f: AuthorizationCallback<T> | null): Result<void> => { return a.authorize<T>(k,o,f); },
+    appAbility: (a: Application, k: PrincipalKey<T>, o: AuthenticationOptions, p: PolicySet<T> | null, ability: bstring): Result<void> => { return a.authorizeAbility<T>(k,o,p,ability); },
+    groupAbility: (a: RouteGroup, k: PrincipalKey<T>, o: AuthenticationOptions, p: PolicySet<T> | null, ability: bstring): Result<void> => { return a.authorizeAbility<T>(k,o,p,ability); },
+    principal: (c: Context, k: PrincipalKey<T>): Result<T> => { return c.principal<T>(k); },
+    actingAs: (c: TestClient, k: PrincipalKey<T>, value: T): Result<TestClient> => { return c.actingAs<T>(k, value); },
+    testAuthenticator: (k: PrincipalKey<T>): Result<NullableAuthenticationCallback<T>> => { return createTestAuthenticator<T>(k); },
+    on: (d: EventDispatcher, k: EventKey<T>, f: EventListenerCallback<T> | null): Result<void> => { return d.on<T>(k,f); },
+    dispatch: (d: EventDispatcher, c: contextpkg.Context,k: EventKey<T>,v: T): Result<void> => { return d.dispatch<T>(c,k,v); },
+    watch: (d: FakeEventDispatcher,k: EventKey<T>): Result<void> => { return d.watch<T>(k); },
+    received: (d: FakeEventDispatcher,k: EventKey<T>): Result<T[]> => { return d.received<T>(k); },
+    failNext: (d: FakeEventDispatcher,k: EventKey<T>,e: error): Result<void> => { return d.failNext<T>(k,e); },
+    afterCommit: (s: SQLAfterCommitEvents,d: EventDispatcher | null,k: EventKey<T>,v: T): Result<void> => { return s.dispatch<T>(d,k,v); },
+  };
+}
+export function testStringOps(): TestTypeOps<bstring> { return testTypeOps<bstring>(); }
+export function testIntOps(): TestTypeOps<int> { return testTypeOps<int>(); }
+export function testServiceOps(): TestTypeOps<*testtypes.DIService> { return testTypeOps<*testtypes.DIService>(); }
+export function testUserOps(): TestTypeOps<*testtypes.AuthUser> { return testTypeOps<*testtypes.AuthUser>(); }
+export function testEventOps(): TestTypeOps<testtypes.EventRecord> { return testTypeOps<testtypes.EventRecord>(); }
+export function testEventPointerOps(): TestTypeOps<*testtypes.EventRecord> { return testTypeOps<*testtypes.EventRecord>(); }
+export function testDatabaseOps(): TestTypeOps<SQLDatabase> { return testTypeOps<SQLDatabase>(); }
+export function testSessionOps(): TestTypeOps<Session> { return testTypeOps<Session>(); }
+export function testCloserOps(): TestTypeOps<io.Closer> { return testTypeOps<io.Closer>(); }
+export function testAnyOps(): TestTypeOps<testtypes.Any> { return testTypeOps<testtypes.Any>(); }
+
+export function testSourceContracts(): Result<void> {
+  let work = 0;
+  const passwords = PasswordHasher {
+    hash: (value: bstring): Result<bstring> => { work++; return ok("unused"); },
+    verify: (value: bstring, encoded: bstring): Result<boolean> => { work++; return ok(true); },
+    needsRehash: (encoded: bstring): Result<boolean> => { work++; return ok(false); },
+  };
+  const validate = (password: bstring): Result<void> => { work++; return ok(); };
+  const clock = (): time.Time => { work++; return time.Now(); };
+  const load = (subject: bstring): Result<PasswordCredential | null> => { return ok(null); };
+  const changeStore = PasswordChangeStore {
+    load: load,
+    replace: (expected: PasswordCredential, replacement: bstring): Result<boolean> => { work++; return ok(true); },
+  };
+  const [_, missingPolicy] = createPasswordChanger(passwords, changeStore, null);
+  if (missingPolicy == nil) { return fail(errors.New("missing password policy was accepted")); }
+  const changer = createPasswordChanger(passwords, changeStore, validate)?;
+  const [change] = changer.change("Alice", "old", "new");
+  if (change == nil || change.Error() != "credential store returned an invalid record") { return fail(errors.New("absent change credential lost its error")); }
+  const resetStore = PasswordResetStore {
+    load: load,
+    save: (expected: PasswordCredential, digest: bstring, expires: time.Time): Result<boolean> => { work++; return ok(true); },
+    find: (subject: bstring): Result<PasswordResetChallenge | null> => { return ok(null); },
+    replace: (expected: PasswordResetChallenge, replacement: bstring): Result<boolean> => { work++; return ok(true); },
+  };
+  const [_, missingClock] = createPasswordResetBrokerWithClock(passwords, resetStore, validate, defaultPasswordResetOptions(), null);
+  if (missingClock == nil) { return fail(errors.New("missing reset clock was accepted")); }
+  const broker = createPasswordResetBrokerWithClock(passwords, resetStore, validate, defaultPasswordResetOptions(), clock)?;
+  const ticket = broker.issue("Alice")?;
+  if (ticket != null) { return fail(errors.New("absent account issued a reset ticket")); }
+  const token = strings.Repeat("A", 43);
+  const [reset] = broker.reset("Alice", token, "new");
+  if (!errors.Is(reset, passwordResetRejected())) { return fail(errors.New("absent reset challenge lost its rejection")); }
+  const addressStore = RecoveryAddressStore {
+    load: load,
+    save: (expected: PasswordCredential, address: bstring, digest: bstring, expires: time.Time): Result<boolean> => { work++; return ok(true); },
+    find: (subject: bstring): Result<RecoveryAddressChallenge | null> => { return ok(null); },
+    replace: (expected: RecoveryAddressChallenge): Result<boolean> => { work++; return ok(true); },
+  };
+  const verification = createRecoveryAddressBrokerWithClock(addressStore, defaultRecoveryAddressOptions(), clock)?;
+  const [_, issue] = verification.issue("Alice", "alice@example.test", "v1");
+  if (!errors.Is(issue, credentialsChanged())) { return fail(errors.New("absent address credential lost its rejection")); }
+  const [confirm] = verification.confirm("Alice", token, "v1");
+  if (!errors.Is(confirm, recoveryAddressRejected())) { return fail(errors.New("absent address challenge lost its rejection")); }
+  const roleStore = AccountRoleStore {
+    load: (subject: bstring): Result<AccountRole | null> => { return ok(null); },
+    replace: (expected: AccountRole, replacement: bstring): Result<boolean> => { work++; return ok(true); },
+  };
+  const authorization = (expected: AccountRole, replacement: bstring): Result<boolean> => { work++; return ok(true); };
+  const [_, missingAuthorization] = createAccountRoleChanger(roleStore, null, validate);
+  if (missingAuthorization == nil) { return fail(errors.New("missing role authorization was accepted")); }
+  const roleChanger = createAccountRoleChanger(roleStore, authorization, validate)?;
+  const [roleChange] = roleChanger.change("Alice", "writer");
+  if (roleChange == nil || roleChange.Error() != "account role store returned an invalid record") { return fail(errors.New("absent role reached authorization or replacement")); }
+  const factors = TOTPStore {
+    load: (subject: bstring): Result<TOTPFactor | null> => { return ok(null); },
+    consume: (expected: TOTPFactor, counter: int64): Result<boolean> => { work++; return ok(true); },
+  };
+  const [_, missingTOTPClock] = createTOTPVerifierWithClock(factors, defaultTOTPOptions(), null);
+  if (missingTOTPClock == nil) { return fail(errors.New("missing TOTP clock was accepted")); }
+  const totp = createTOTPVerifierWithClock(factors, defaultTOTPOptions(), clock)?;
+  const [_, absentFactor] = totp.verify("Alice", "123456");
+  if (!errors.Is(absentFactor, authenticationRequired())) { return fail(errors.New("absent TOTP factor lost its rejection")); }
+  const sessionStore = createMemorySessionStore(8)?;
+  defer sessionStore.close();
+  const manager = createSessionManager(defaultSessionOptions(), sessionStore.adapter())?;
+  const attributes = SessionAttributeStore {
+    put: (context: contextpkg.Context, id: bstring, key: bstring, value: bstring): Result<void> => { work++; return ok(); },
+    get: (context: contextpkg.Context, id: bstring, key: bstring): Result<SessionAttributeRead | null> => { return ok(null); },
+    remove: (context: contextpkg.Context, id: bstring, key: bstring): Result<void> => { work++; return ok(); },
+  };
+  const version = (context: contextpkg.Context, subject: bstring): Result<bstring> => { work++; return ok("v1"); };
+  const [_, missingManager] = createCredentialSessions(null, attributes, version);
+  const [_, missingVersion] = createCredentialSessions(manager, attributes, null);
+  if (missingManager == nil || missingVersion == nil) { return fail(errors.New("missing credential-session configuration was accepted")); }
+  const sessions = createCredentialSessions(manager, attributes, version)?;
+  const [_, missingRotateContext] = sessions.rotate(null, "Alice", "v1");
+  if (missingRotateContext == nil) { return fail(errors.New("credential session accepted a missing rotation context")); }
+  const secret = strings.Repeat("s", 32);
+  const [_, missingCredentials] = createRecentAuthentication(null, attributes, defaultRecentAuthenticationOptions(), secret);
+  if (missingCredentials == nil) { return fail(errors.New("recent authentication accepted missing credentials")); }
+  const recent = createRecentAuthentication(sessions, attributes, defaultRecentAuthenticationOptions(), secret)?;
+  const [recentAllowed, missingRecentContext] = recent.allow(null);
+  const [_, missingRecentRotation] = recent.rotate(null, "Alice", "v1");
+  if (recentAllowed || missingRecentContext == nil || missingRecentRotation == nil) { return fail(errors.New("recent authentication accepted a missing context")); }
+  const missingAttribute = attributes.get(contextpkg.Background(), "unused", "unused")?;
+  if (missingAttribute != null) { return fail(errors.New("absent attribute result changed")); }
+  const [_, missingSessionLookup] = manager.current(null);
+  const [_, missingSessionStart] = manager.start(null, "Alice");
+  const [_, missingSessionRotation] = manager.rotate(null, "Alice");
+  const [missingSessionLogout] = manager.logout(null);
+  if (missingSessionLookup == nil || missingSessionStart == nil || missingSessionRotation == nil || missingSessionLogout == nil) { return fail(errors.New("session mutation accepted a missing context")); }
+  const revocation = SessionRevocationStore { revokeSubject: (context: contextpkg.Context, subject: bstring): Result<int64> => { work++; return ok(int64(0)); } };
+  const [_, missingRevocationManager] = createSessionRevoker(null, sessions, revocation);
+  const [_, missingRevocationCredentials] = createSessionRevoker(manager, null, revocation);
+  if (missingRevocationManager == nil || missingRevocationCredentials == nil) { return fail(errors.New("revoker accepted missing authentication configuration")); }
+  const revoker = createSessionRevoker(manager, sessions, revocation)?;
+  const [_, missingRevocationContext] = revoker.logoutAll(null);
+  if (missingRevocationContext == nil) { return fail(errors.New("revoker accepted a missing context")); }
+  if (work != 0) { return fail(errors.New("absent credentials or proofs reached password, clock or write callbacks")); }
+
+  const missingStore = SessionStore {
+    create: (context: contextpkg.Context, subject: bstring, lifetime: SessionLifetime): Result<Session | null> => { return ok(null); },
+    load: (context: contextpkg.Context, id: bstring): Result<Session | null> => { return ok(null); },
+    rotate: (context: contextpkg.Context, id: bstring, subject: bstring): Result<Session | null> => { return ok(null); },
+    revoke: (context: contextpkg.Context, id: bstring): Result<void> => { return ok(); },
+  };
+  const missingSessions = createSessionManager(defaultSessionOptions(), missingStore)?;
+  const missingApp = createApplication();
+  let resultFailures = 0;
+  missingApp.onError((context: Context, failure: error): void => {
+    if (failure.Error() == "session store returned a nil session") { resultFailures++; }
+    context.status(503);
+  });
+  missingApp.getResult("/create", (context: Context): Result<void> => { const session = missingSessions.start(context, "Alice")?; return ok(); });
+  missingApp.getResult("/load", (context: Context): Result<void> => { const session = missingSessions.current(context)?; return ok(); });
+  missingApp.getResult("/rotate", (context: Context): Result<void> => { const session = missingSessions.rotate(context, "Alice")?; return ok(); });
+  const missingClient = missingApp.testClient();
+  const sessionHeaders = makeMap[bstring, bstring]();
+  sessionHeaders["Cookie"] = defaultSessionOptions().cookieName + "=" + createCSRFToken();
+  for (const path of ["/create", "/load", "/rotate"]) {
+    const response = missingClient.request(http.MethodGet, path, "", sessionHeaders)?;
+    if (response.status() != 503 || response.header("Set-Cookie") != "") { return fail(errors.New("missing session result bypassed Result errors or issued a cookie")); }
+  }
+  if (resultFailures != 3) { return fail(errors.New("missing session result lost its existing error")); }
+
+  const absentCache = CacheStore {
+    get: (context: contextpkg.Context, namespace: bstring, key: bstring): Result<CacheRead | null> => { return ok(null); },
+    put: (context: contextpkg.Context, namespace: bstring, key: bstring, value: bstring, ttl: time.Duration): Result<void> => { work++; return ok(); },
+    remove: (context: contextpkg.Context, namespace: bstring, key: bstring): Result<void> => { work++; return ok(); },
+  };
+  const decodeCache = (payload: byte[]): Result<bstring> => { work++; return ok(bstring(payload)); };
+  const [_, missingCacheDecoder] = getCachedJSON<bstring>(absentCache, contextpkg.Background(), "source", "key", "fallback", null);
+  const [_, missingCacheResult] = getCachedJSON<bstring>(absentCache, contextpkg.Background(), "source", "key", "fallback", decodeCache);
+  if (missingCacheDecoder == nil || missingCacheDecoder.Error() != "cache decoder must not be nil" || missingCacheResult == nil || missingCacheResult.Error() != "cache store returned no result") { return fail(errors.New("invalid cache configuration or result became a miss")); }
+  const memoryCache = createMemoryCacheStore(1)?;
+  defer memoryCache.close();
+  const [missingCacheClock] = memoryCache.useClock(null);
+  const [_, missingCacheDatabase] = createSQLiteCacheStoreWithClock(null, 1, clock);
+  const [_, missingQuotaDatabase] = createSQLiteRateLimitStoreWithClock(null, 1, secret, clock);
+  if (missingCacheClock == nil || missingCacheDatabase == nil || missingQuotaDatabase == nil) { return fail(errors.New("cache/quota accepted missing constructor configuration")); }
+  const missingDecision = RateLimitStore { consume: (context: contextpkg.Context, options: RateLimitOptions, key: bstring): Result<RateLimitDecision | null> => { return ok(null); } };
+  const quota = RateLimitOptions { namespace: "source", limit: 1, window: time.Minute };
+  const quotaApp = createApplication();
+  const [missingQuotaKey] = quotaApp.rateLimit(quota, null, missingDecision);
+  if (missingQuotaKey == nil) { return fail(errors.New("rate limit accepted a missing key callback")); }
+  let quotaFailures = 0;
+  quotaApp.onError((context: Context, failure: error): void => {
+    if (failure.Error() == "rate limit store returned an invalid decision") { quotaFailures++; }
+    context.status(503);
+  });
+  quotaApp.rateLimit(quota, (context: Context): Result<bstring> => { return ok("key"); }, missingDecision)?;
+  quotaApp.get("/", (context: Context): void => { work++; context.status(204); });
+  const quotaResponse = quotaApp.testClient().get("/")?;
+  if (quotaResponse.status() != 503 || quotaResponse.header("Retry-After") != "" || quotaFailures != 1) { return fail(errors.New("invalid quota decision bypassed Result errors or admitted the route")); }
+  const authBudget = createAuthenticationLimiter(defaultAuthenticationLimitOptions("source-auth"), missingDecision, secret)?;
+  const [_, missingAuthBudgetContext] = authBudget.allow(null, "Alice");
+  const mailBudget = createMailDeliveryLimiter(defaultMailDeliveryLimitOptions("source-mail"), missingDecision, secret)?;
+  const [_, missingMailDecision] = mailBudget.consume(contextpkg.Background(), "Alice", "alice@example.test");
+  if (missingAuthBudgetContext == nil || missingMailDecision == nil) { return fail(errors.New("authentication/mail budget accepted missing input or decision")); }
+  if (work != 0) { return fail(errors.New("invalid cache or quota inputs invoked downstream work")); }
+
+  let takes = 0;
+  const queue = JobQueue {
+    enqueue: (context: contextpkg.Context, job: Job): Result<void> => { work++; return ok(); },
+    take: (context: contextpkg.Context): Result<Job | null> => { takes++; return ok(null); },
+  };
+  const [missingQueuedJob] = enqueueJob(queue, contextpkg.Background(), null);
+  const after = new SQLAfterCommitEvents();
+  const [missingCommittedJob] = after.enqueueJob(queue, null);
+  if (missingQueuedJob == nil || missingCommittedJob == nil) { return fail(errors.New("queue or after-commit scope accepted a missing job")); }
+  const worker = createJobWorkerWithRetry(queue, JobRetryOptions { maxAttempts: 3, initialDelay: time.Millisecond, maxDelay: time.Second }, FailedJobSink {
+    record: (context: contextpkg.Context, failure: FailedJob): Result<void> => { work++; return ok(); },
+  })?;
+  const [missingHandler] = worker.handle("source", null);
+  if (missingHandler == nil) { return fail(errors.New("worker accepted a missing handler")); }
+  worker.handle("source", (context: contextpkg.Context, payload: bstring): Result<void> => { work++; return ok(); })?;
+  const [missingTakenJob] = worker.runOne(contextpkg.Background());
+  if (missingTakenJob == nil || missingTakenJob.Error() != "job must not be nil" || takes != 1 || work != 0) { return fail(errors.New("absent taken job reached handling, retry or recording")); }
+  const failedJobs = createMemoryFailedJobStore(1)?;
+  defer failedJobs.close();
+  const [missingFailure] = failedJobs.record(contextpkg.Background(), null);
+  if (missingFailure == nil || len(failedJobs.all()) != 0) { return fail(errors.New("failure store accepted a missing record")); }
+  const fakeJobs = createFakeJobQueue(1)?;
+  defer fakeJobs.close();
+  const [missingFakeJob] = fakeJobs.enqueue(contextpkg.Background(), null);
+  const [missingMatcher] = fakeJobs.assertEnqueued(null, 0);
+  if (missingFakeJob == nil || missingMatcher == nil || len(fakeJobs.enqueued()) != 0) { return fail(errors.New("fake queue accepted missing input or mutated history")); }
+  const scheduler = createTaskScheduler();
+  defer scheduler.close();
+  const [missingScheduleClock] = scheduler.useClock(null);
+  let scheduleTime = time.Unix(0, 0);
+  let samples = 0;
+  let executions = 0;
+  scheduler.useClock((): time.Time => { samples++; return scheduleTime; })?;
+  const [missingTask] = scheduler.every("source", time.Second, null);
+  if (missingScheduleClock == nil || missingTask == nil || samples != 0 || len(scheduler.snapshot()) != 0) { return fail(errors.New("invalid scheduled task sampled clock or reserved name")); }
+  scheduler.every("source", time.Second, (context: contextpkg.Context): Result<void> => { executions++; return ok(); })?;
+  const schedules = scheduler.snapshot();
+  if (samples != 1 || executions != 0 || len(schedules) != 1) { return fail(errors.New("schedule metadata invoked a task")); }
+  scheduleTime = scheduleTime.Add(time.Second);
+  const due = scheduler.runDue(contextpkg.Background())?;
+  if (due != 1 || executions != 1) { return fail(errors.New("valid task failed after rejected registration")); }
+
+  const mailTransport = MailTransport { send: (context: contextpkg.Context, message: MailMessage | null): Result<void> => { work++; return ok(); } };
+  const [missingMail] = sendMail(mailTransport, contextpkg.Background(), null);
+  const mailMessage = new MailMessage("sender@example.test", ["alice@example.test"], "Subject", "Body");
+  const mailAttachment = createMailAttachment("report.txt", "text/plain", [])?;
+  mailMessage.attach(mailAttachment)?;
+  const [missingAttachment] = mailMessage.attach(null);
+  if (missingAttachment == nil || len(mailMessage.attachments) != 1) { return fail(errors.New("missing attachment mutated an existing message")); }
+  mailMessage.attachments = [mailAttachment, null];
+  const [invalidMail] = sendMail(mailTransport, contextpkg.Background(), mailMessage);
+  const [_, missingRecipient] = createMemoryPasswordResetRecipients([new PasswordResetRecipient("Alice", "alice@example.test", "v1"), null]);
+  if (missingMail == nil || invalidMail == nil || missingRecipient == nil || work != 0) { return fail(errors.New("missing mail input reached delivery or registry construction")); }
+  const mailFake = createFakeMailTransport(); defer mailFake.close();
+  const [missingMailMatcher] = mailFake.assertSent(null, 0);
+  const [missingAdapterMail] = mailFake.adapter().send(contextpkg.Background(), null);
+  if (missingAdapterMail == nil || len(mailFake.messages()) != 0) { return fail(errors.New("mail adapter accepted a missing message")); }
+  const mailOptions = PasswordResetMailOptions { sender: "sender@example.test", resetURL: "https://example.test/reset" };
+  const mailRecipients = PasswordResetRecipients { load: (subject: bstring): Result<PasswordResetRecipient | null> => { work++; return ok(null); } };
+  const missingBrokerMailer = new PasswordResetMailer(null, mailRecipients, mailTransport, mailOptions);
+  const [missingMailBroker] = missingBrokerMailer.send(contextpkg.Background(), "Alice");
+  const addressMailOptions = RecoveryAddressMailOptions { sender: "sender@example.test", confirmationURL: "https://example.test/confirm" };
+  const missingAddressBrokerMailer = new RecoveryAddressMailer(null, mailTransport, addressMailOptions);
+  const [missingAddressMailBroker] = missingAddressBrokerMailer.send(contextpkg.Background(), "Alice", "alice@example.test", "v1");
+  if (missingMailMatcher == nil || missingMailBroker == nil || missingAddressMailBroker == nil || work != 0) { return fail(errors.New("missing mail configuration reached destination lookup or proof issuance")); }
+  const notifications = createNotificationDispatcher(); defer notifications.close();
+  const notificationChannel = NotificationChannel { send: (context: contextpkg.Context, notification: Notification | null): Result<void> => { work++; return ok(); } };
+  const [missingNotification] = sendNotification(notificationChannel, contextpkg.Background(), null);
+  const [missingDispatch] = notifications.sendVia(["mail"], contextpkg.Background(), null);
+  notifications.register("mail", notificationChannel)?;
+  const [_, missingNotificationJob] = notificationDeliveryJob(["mail"], null);
+  const [missingNotificationWorker] = registerNotificationJobHandler(null, notifications);
+  const [missingNotificationDispatcher] = registerNotificationJobHandler(worker, null);
+  const [missingDeliveryDispatcher] = deliverNotificationJob(contextpkg.Background(), null, "{}");
+  const [_, missingHTMLTemplate] = htmlMailNotificationChannel(mailTransport, "sender@example.test", null);
+  const notificationFake = createFakeNotificationChannel(); defer notificationFake.close();
+  const [missingNotificationMatcher] = notificationFake.assertSent(null, 0);
+  const [missingAdapterNotification] = notificationFake.adapter().send(contextpkg.Background(), null);
+  if (missingAdapterNotification == nil || len(notificationFake.notifications()) != 0) { return fail(errors.New("notification adapter accepted a missing message")); }
+  if (missingNotification == nil || missingDispatch == nil || missingNotificationJob == nil || missingNotificationWorker == nil || missingNotificationDispatcher == nil || missingDeliveryDispatcher == nil || missingHTMLTemplate == nil || missingNotificationMatcher == nil || work != 0) { return fail(errors.New("missing notification configuration reached delivery or froze registration")); }
+
+  const outboxDatabase = new SQLDatabase(nil);
+  const [_, missingOutboxDatabase] = createSQLiteJobOutbox(null, defaultOutboxOptions());
+  const [_, missingOutboxClock] = createSQLiteJobOutboxWithClock(outboxDatabase, defaultOutboxOptions(), null);
+  const outbox = createSQLiteJobOutboxWithClock(outboxDatabase, defaultOutboxOptions(), clock)?;
+  const [missingOutboxAck] = outbox.acknowledge(contextpkg.Background(), null);
+  const [missingOutboxRetry] = outbox.retry(contextpkg.Background(), null);
+  const [_, missingOutboxRenewal] = outbox.renew(contextpkg.Background(), null);
+  const [_, missingOutboxDelivery] = outbox.deliverOne(contextpkg.Background(), null);
+  const [missingOutboxRunner] = outbox.run(contextpkg.Background(), time.Second, null);
+  if (missingOutboxDatabase == nil || missingOutboxClock == nil || missingOutboxAck == nil || missingOutboxRetry == nil || missingOutboxRenewal == nil || missingOutboxDelivery == nil || missingOutboxRunner == nil || work != 0) { return fail(errors.New("missing outbox input sampled the clock or reached storage")); }
+  if (missingOutboxAck.Error() != "outbox lease is invalid" || missingOutboxRetry.Error() != "outbox lease is invalid" || missingOutboxRenewal.Error() != "outbox lease is invalid" || missingOutboxDelivery.Error() != "outbox delivery callback must not be nil") { return fail(errors.New("outbox storage access preceded input rejection")); }
+  const outboxIdentity = strings.Repeat("A", 26);
+  const ownerOnlyLease = new OutboxLease(outboxIdentity, null, outboxIdentity, 1, time.Now());
+  if (ownerOnlyLease.job() != null) { return fail(errors.New("outbox lease manufactured a missing job")); }
+  const originalOutboxJob = new Job("source", "original");
+  const outboxSnapshot = new OutboxLease(outboxIdentity, originalOutboxJob, outboxIdentity, 1, time.Now());
+  originalOutboxJob.payload = "changed";
+  const savedOutboxJob = outboxSnapshot.job();
+  if (savedOutboxJob == null || savedOutboxJob.payload != "original") { return fail(errors.New("outbox lease retained mutable constructor input")); }
+  savedOutboxJob.payload = "changed again";
+  const retainedOutboxJob = outboxSnapshot.job();
+  if (retainedOutboxJob == null || retainedOutboxJob.payload != "original") { return fail(errors.New("outbox lease exposed its stored job")); }
+
+  const sqlDatabase = new SQLDatabase(nil);
+  const [missingSQLWork] = sqlDatabase.withTransaction(contextpkg.Background(), nil, null);
+  const [missingSQLRollbackWork] = sqlDatabase.withRollbackTransaction(contextpkg.Background(), nil, null);
+  const [missingSQLEventsWork] = sqlDatabase.withTransactionEvents(contextpkg.Background(), nil, null);
+  const sqlEventScope = new SQLAfterCommitEvents();
+  const sqlEventWork = (transaction: *sql.Tx, events: SQLAfterCommitEvents): Result<void> => { work++; return ok(); };
+  const [missingSQLDatabase] = sqlEventScope.executeTransaction(null, contextpkg.Background(), nil, sqlEventWork);
+  const [missingSQLScopeWork] = sqlEventScope.executeTransaction(sqlDatabase, contextpkg.Background(), nil, null);
+  const sqlEventKey = EventKey<bstring> { name: "source.sql" };
+  const [missingSQLDispatcher] = sqlEventScope.dispatch<bstring>(null, sqlEventKey, "payload");
+  const [missingSQLKernel] = installSQLDatabase(null, "database", ServiceKey<SQLDatabase> { name: "database" }, "unused", "");
+  if (missingSQLWork == nil || missingSQLRollbackWork == nil || missingSQLEventsWork == nil || missingSQLDatabase == nil || missingSQLScopeWork == nil || missingSQLDispatcher == nil || missingSQLKernel == nil || work != 0) { return fail(errors.New("missing SQL configuration reached work or registration")); }
+  if (missingSQLWork.Error() != "SQL transaction callback must not be nil" || missingSQLRollbackWork.Error() != "SQL transaction callback must not be nil" || missingSQLScopeWork.Error() != "after-commit event callback must not be nil") { return fail(errors.New("SQL storage access preceded callback validation")); }
+  sqlEventScope.enqueueJob(queue, new Job("source", "payload"))?;
+  sqlEventScope.dispatch<bstring>(createEventDispatcher(), sqlEventKey, "payload")?;
+  if (work != 0) { return fail(errors.New("after-commit validation rejection ran pending work")); }
+
+  const [missingSeedDatabase] = runSQLSeeds(null, contextpkg.Background(), []);
+  const [missingEnvironmentSeedDatabase] = runSQLSeedsForEnvironment(null, contextpkg.Background(), "test", []);
+  const verifiedFactory = SQLFactory<string> {
+    make: (index: int): Result<string> => { return ok("日本語"); },
+    persist: (context: contextpkg.Context, transaction: *sql.Tx, value: string): Result<void> => { work++; return ok(); },
+  };
+  const inspectVerifiedRows = (context: contextpkg.Context, transaction: *sql.Tx, values: string[]): Result<void> => { work++; return ok(); };
+  const [missingFixtureDatabase] = withSQLTestFactory<string>(null, contextpkg.Background(), nil, 1, verifiedFactory, inspectVerifiedRows);
+  const [missingFixtureInspection] = withSQLTestFactory<string>(sqlDatabase, contextpkg.Background(), nil, 1, verifiedFactory, null);
+  const incompleteFactory = SQLFactory<string> { make: null, persist: verifiedFactory.persist };
+  const [_, missingFixtureMake] = insertSQLFactory<string>(contextpkg.Background(), nil, 0, incompleteFactory);
+  const [missingFixturePersist] = withSQLTestFactory<string>(sqlDatabase, contextpkg.Background(), nil, 0,
+    SQLFactory<string> { make: verifiedFactory.make, persist: null }, inspectVerifiedRows);
+  if (missingSeedDatabase == nil || missingEnvironmentSeedDatabase == nil || missingFixtureDatabase == nil || missingFixtureInspection == nil || missingFixtureMake == nil || missingFixturePersist == nil || work != 0) { return fail(errors.New("missing fixture configuration reached row generation or inspection")); }
+  if (missingFixtureMake.Error() != "SQL factory requires make and persist callbacks" || missingFixturePersist.Error() != "SQL factory requires make and persist callbacks") { return fail(errors.New("fixture validation accessed storage or skipped empty-count configuration")); }
+  const verifiedFixture = createSQLiteTestDatabase(contextpkg.Background(), "sqlite", [SQLTestMigration {
+    name: "verified_rows",
+    up: (context: contextpkg.Context, transaction: *sql.Tx): Result<void> => {
+      const [_, failure] = transaction.ExecContext(context, "CREATE TABLE verified_rows (value TEXT NOT NULL)");
+      if (failure != nil) { return fail(failure); }
+      return ok();
+    },
+  }])?;
+  defer ((): void => { const [_] = verifiedFixture.close(); })();
+  const verifiedDatabase = verifiedFixture.database()?;
+  const storedVerifiedFactory = SQLFactory<string> {
+    make: verifiedFactory.make,
+    persist: (context: contextpkg.Context, transaction: *sql.Tx, value: string): Result<void> => {
+      const [_, failure] = transaction.ExecContext(context, "INSERT INTO verified_rows (value) VALUES (?)", bstring(value));
+      if (failure != nil) { return fail(failure); }
+      return ok();
+    },
+  };
+  withSQLTestFactory<string>(verifiedDatabase, contextpkg.Background(), nil, 2, storedVerifiedFactory,
+    (context: contextpkg.Context, transaction: *sql.Tx, values: string[]): Result<void> => {
+      if (len(values) != 2 || values[0] != "日本語" || values[1] != "日本語") { return fail(errors.New("factory changed verified row values")); }
+      let rows: int = -1;
+      const failure = transaction.QueryRowContext(context, "SELECT COUNT(*) FROM verified_rows WHERE value=?", b"日本語").Scan(&rows);
+      if (failure != nil) { return fail(failure); }
+      if (rows != 2) { return fail(errors.New("factory inspection lost its transaction")); }
+      return ok();
+    })?;
+  const verifiedPool = verifiedDatabase.native()?;
+  let remainingVerifiedRows: int = -1;
+  const fixtureRollbackError = verifiedPool.QueryRowContext(contextpkg.Background(), "SELECT COUNT(*) FROM verified_rows").Scan(&remainingVerifiedRows);
+  if (fixtureRollbackError != nil) { return fail(fixtureRollbackError); }
+  if (remainingVerifiedRows != 0 || work != 0) { return fail(errors.New("factory fixture escaped rollback or invoked rejected configuration")); }
+  verifiedFixture.close()?;
+
+  const idempotencyInput = IdempotencyRequest { operation: "source.once", subject: "Alice", key: "opaque-source-operation", input: "canonical" };
+  const idempotencyTransaction = IdempotencyTransaction {
+    run: (callback: () => Result<void>): Result<void> => { work++; return callback(); },
+    committed: (failure: error): boolean => { work++; return false; },
+  };
+  const idempotencyStore = IdempotencyStore<string> {
+    operation: "source.once",
+    claim: (subject: bstring, key: bstring, input: bstring): Result<boolean> => { work++; return ok(true); },
+    load: (subject: bstring, key: bstring): Result<string> => { work++; return ok("日本語"); },
+    complete: (subject: bstring, key: bstring, value: string): Result<void> => { work++; return ok(); },
+  };
+  const [_, missingIdempotencyWork] = runIdempotent<string>(idempotencyInput, idempotencyStore, idempotencyTransaction, null);
+  const [_, missingIdempotencyLoad] = runIdempotent<string>(idempotencyInput,
+    IdempotencyStore<string> { operation: "source.once", claim: idempotencyStore.claim, load: null, complete: idempotencyStore.complete },
+    idempotencyTransaction, (): Result<string> => { work++; return ok("日本語"); });
+  if (missingIdempotencyWork == nil || missingIdempotencyLoad == nil || work != 0) { return fail(errors.New("missing idempotency configuration reached transaction or storage")); }
+
+  let rejectedInputCalls = 0;
+  const configuredInput = RequestInput<string> { read: (source: InputSource): Result<string> => { rejectedInputCalls++; return ok("日本語"); } };
+  const absentInput = RequestInput<string> { read: null };
+  const configuredRules = (context: Context, value: string): Result<bstring[]> => { rejectedInputCalls++; return ok([]); };
+  const configuredHandler = (context: Context, value: string): Result<void> => { rejectedInputCalls++; return ok(); };
+  const configuredInvalid = (context: Context, value: string, issues: bstring[]): Result<void> => { rejectedInputCalls++; context.status(422); return ok(); };
+  const uploadRules = (context: Context, value: string, contents: byte[]): Result<bstring[]> => { rejectedInputCalls++; return ok([]); };
+  const uploadHandler = (context: Context, value: string, contents: byte[]): Result<void> => { rejectedInputCalls++; return ok(); };
+  const [_, rejectedJSONInput] = validatedJSONRequest<string, bstring>(absentInput, configuredRules, configuredHandler);
+  const [_, rejectedJSONRules] = validatedJSONRequest<string, bstring>(configuredInput, null, configuredHandler);
+  const [_, rejectedJSONHandler] = validatedJSONRequest<string, bstring>(configuredInput, configuredRules, null);
+  const [_, rejectedQueryInput] = validatedQueryRequest<string, bstring>(absentInput, configuredRules, configuredHandler);
+  const [_, rejectedQueryRules] = validatedQueryRequest<string, bstring>(configuredInput, null, configuredHandler);
+  const [_, rejectedQueryHandler] = validatedQueryRequest<string, bstring>(configuredInput, configuredRules, null);
+  const [_, rejectedURIInput] = validatedURIRequest<string, bstring>(absentInput, configuredRules, configuredHandler);
+  const [_, rejectedURIRules] = validatedURIRequest<string, bstring>(configuredInput, null, configuredHandler);
+  const [_, rejectedURIHandler] = validatedURIRequest<string, bstring>(configuredInput, configuredRules, null);
+  const [_, rejectedFormInput] = validatedFormRequest<string, bstring>(absentInput, configuredRules, configuredInvalid, configuredHandler);
+  const [_, rejectedFormRules] = validatedFormRequest<string, bstring>(configuredInput, null, configuredInvalid, configuredHandler);
+  const [_, rejectedFormInvalid] = validatedFormRequest<string, bstring>(configuredInput, configuredRules, null, configuredHandler);
+  const [_, rejectedFormHandler] = validatedFormRequest<string, bstring>(configuredInput, configuredRules, configuredInvalid, null);
+  const [_, rejectedUploadInput] = validatedUploadRequest<string, bstring>(absentInput, "file", 1024, uploadRules, configuredInvalid, uploadHandler);
+  const [_, rejectedUploadRules] = validatedUploadRequest<string, bstring>(configuredInput, "file", 1024, null, configuredInvalid, uploadHandler);
+  const [_, rejectedUploadInvalid] = validatedUploadRequest<string, bstring>(configuredInput, "file", 1024, uploadRules, null, uploadHandler);
+  const [_, rejectedUploadHandler] = validatedUploadRequest<string, bstring>(configuredInput, "file", 1024, uploadRules, configuredInvalid, null);
+  if (rejectedJSONInput == nil || rejectedJSONRules == nil || rejectedJSONHandler == nil || rejectedQueryInput == nil || rejectedQueryRules == nil || rejectedQueryHandler == nil || rejectedURIInput == nil || rejectedURIRules == nil || rejectedURIHandler == nil || rejectedFormInput == nil || rejectedFormRules == nil || rejectedFormInvalid == nil || rejectedFormHandler == nil || rejectedUploadInput == nil || rejectedUploadRules == nil || rejectedUploadInvalid == nil || rejectedUploadHandler == nil || rejectedInputCalls != 0) { return fail(errors.New("missing validated request configuration invoked application callbacks")); }
+  const rejectedInputApp = createApplication();
+  const missingReader = createRequestInput<string, string>(null, (value: string): Result<string> => { rejectedInputCalls++; return ok(value); });
+  const missingConstructor = createRequestInput<string, string>((source: InputSource): Result<string> => { rejectedInputCalls++; return ok("日本語"); }, null);
+  const readerRoute = validatedJSONRequest<string, bstring>(missingReader, configuredRules, configuredHandler)?;
+  const constructorRoute = validatedJSONRequest<string, bstring>(missingConstructor, configuredRules, configuredHandler)?;
+  rejectedInputApp.postResult("/reader", readerRoute);
+  rejectedInputApp.postResult("/constructor", constructorRoute);
+  const rejectedReaderResponse = rejectedInputApp.testClient().postJSON("/reader", "{}")?;
+  const rejectedConstructorResponse = rejectedInputApp.testClient().postJSON("/constructor", "{}")?;
+  if (rejectedReaderResponse.status() != 400 || rejectedConstructorResponse.status() != 400 || rejectedInputCalls != 0) { return fail(errors.New("incomplete staged input reached reader, constructor, rules, or handler")); }
+
+  const sourceAuthApp = createApplication();
+  const sourceAuthGroup = sourceAuthApp.group("/source");
+  const sourceAuthKey = PrincipalKey<string> { name: "source.auth" };
+  const sourceAuthOptions = AuthenticationOptions { challenge: "Test" };
+  const sourcePolicies = createPolicySet<string>();
+  const [missingSourceVerifier] = sourceAuthApp.authenticate<string>(sourceAuthKey, sourceAuthOptions, null);
+  const [missingSourceCheck] = sourceAuthApp.authorize<string>(sourceAuthKey, sourceAuthOptions, null);
+  const [missingSourcePolicies] = sourceAuthApp.authorizeAbility<string>(sourceAuthKey, sourceAuthOptions, null, "source.read");
+  const [missingSourceGroupVerifier] = sourceAuthGroup.authenticate<string>(sourceAuthKey, sourceAuthOptions, null);
+  const [missingSourceGroupCheck] = sourceAuthGroup.authorize<string>(sourceAuthKey, sourceAuthOptions, null);
+  const [missingSourceGroupPolicies] = sourceAuthGroup.authorizeAbility<string>(sourceAuthKey, sourceAuthOptions, null, "source.read");
+  const [missingSourceRule] = sourcePolicies.define("source.read", null);
+  const [_, missingSourcePolicyContext] = sourcePolicies.allows(null, "source.read", "日本語");
+  if (missingSourceVerifier == nil || missingSourceCheck == nil || missingSourcePolicies == nil || missingSourceGroupVerifier == nil || missingSourceGroupCheck == nil || missingSourceGroupPolicies == nil || missingSourceRule == nil || missingSourcePolicyContext == nil) { return fail(errors.New("missing authentication or policy configuration was accepted")); }
+  let sourceVerifyCalls = 0; let sourcePolicyCalls = 0;
+  sourcePolicies.define("source.read", (context: Context, principal: string): Result<boolean> => {
+    sourcePolicyCalls++; return ok(principal == "日本語");
+  })?;
+  sourceAuthGroup.authenticate<string>(sourceAuthKey, sourceAuthOptions, (context: Context): Result<string> => {
+    sourceVerifyCalls++; return ok("日本語");
+  })?;
+  sourceAuthGroup.authorizeAbility<string>(sourceAuthKey, sourceAuthOptions, sourcePolicies, "source.read")?;
+  sourceAuthGroup.getResult("/protected", (context: Context): Result<void> => { context.text(200, "allowed"); return ok(); });
+  const sourceAuthResponse = sourceAuthApp.testClient().get("/source/protected")?;
+  if (sourceAuthResponse.status() != 200 || sourceVerifyCalls != 1 || sourcePolicyCalls != 1) { return fail(errors.New("rejected authentication registration mutated the middleware or policy catalog")); }
+
+  const registrationBus = createEventDispatcher(); defer registrationBus.close();
+  const rejectedEventKey = EventKey<string> { name: "source.rejected" };
+  const [missingEventListener] = registrationBus.on<string>(rejectedEventKey, null);
+  let correctedEventCalls = 0;
+  const correctedEventKey = EventKey<int> { name: "source.rejected" };
+  registrationBus.on<int>(correctedEventKey, (context: contextpkg.Context, payload: int): Result<void> => {
+    correctedEventCalls++; if (payload != 42) { return fail(errors.New("corrected event payload changed")); } return ok();
+  })?;
+  registrationBus.dispatch<int>(contextpkg.Background(), correctedEventKey, 42)?;
+  if (missingEventListener == nil || correctedEventCalls != 1) { return fail(errors.New("missing listener reserved its name/type or changed corrected delivery")); }
+  const auditStore = SecurityEventStore { append: (event: SecurityEvent): Result<void> => { work++; return ok(); } };
+  const [_, missingAuditClock] = createSecurityAuditorWithClock(auditStore, strings.Repeat("k", 32), null);
+  if (missingAuditClock == nil || work != 0) { return fail(errors.New("missing audit clock reached event storage")); }
+
+  const serverTestOptions = SQLServerTestOptions {
+    backend: "postgres", administrator: null, driverName: "unused",
+    sourceFor: (name: bstring): Result<bstring> => { work++; return ok(name); },
+    migrationURLFor: (name: bstring): Result<bstring> => { work++; return ok("postgres://unused/" + name); },
+    projectDirectory: "unused", command: "unused",
+  };
+  const [_, missingFixtureAdministrator] = createSQLServerTestDatabase(contextpkg.Background(), serverTestOptions);
+  const migrationCallback = (schema: MigrationBlueprint): Result<void> => { work++; return ok(); };
+  const [missingMigrationUp] = writeMigrationBlueprint("unused-migration-spec.json", null, migrationCallback);
+  const [missingMigrationDown] = writeMigrationBlueprint("unused-migration-spec.json", migrationCallback, null);
+  if (missingFixtureAdministrator == nil || missingMigrationUp == nil || missingMigrationDown == nil || work != 0) { return fail(errors.New("missing database setup configuration reached builders or migration callbacks")); }
+  if (missingFixtureAdministrator.Error() != "SQL server test administrator and source callbacks are required") { return fail(errors.New("fixture filesystem access preceded administrator validation")); }
+
+  const callbackApp = createApplication();
+  let requestAdapterCalls = 0;
+  const nullableRequest = (context: Context | null): Result<void> => {
+    if (context == null) { return fail(errors.New("missing request")); }
+    requestAdapterCalls++; context.text(200, "adapted"); return ok();
+  };
+  callbackApp.getResult("/adapted", createRequestHandler(nullableRequest));
+  const adaptedResponse = callbackApp.testClient().get("/adapted")?;
+  if (adaptedResponse.status() != 200 || adaptedResponse.body() != "adapted" || requestAdapterCalls != 1) { return fail(errors.New("request callback adapter changed context or delivery")); }
+
+  const container = new Container();
+  const key = ServiceKey<string> { name: "verified" };
+  const [missingFactory] = container.singleton<string>(key, [], null);
+  if (missingFactory == nil) { return fail(errors.New("missing service factory was accepted")); }
+  const configured = ServiceKey<string> { name: "configured" };
+  const factory = (r: ServiceResolver): Result<string> => { return ok("日本語"); };
+  const [mixedRegistration] = container.register<string>(configured, ServiceRegistration<string> {
+    scope: Scope.TRANSIENT, dependencies: [], factory: factory, value: serviceInstance("unexpected"),
+  });
+  if (mixedRegistration == nil) { return fail(errors.New("factory registration accepted an instance value")); }
+  container.register<string>(configured, ServiceRegistration<string> {
+    scope: Scope.TRANSIENT, dependencies: [], factory: factory, value: null,
+  })?;
+  let factoryCalls = 0;
+  container.singleton<string>(key, [], (r: ServiceResolver): Result<string> => { factoryCalls++; return ok("日本語"); })?;
+  const root = container.resolver()?;
+  const [_, wrongService] = root.get<bstring>(ServiceKey<bstring> { name: "verified" });
+  if (wrongService == nil || factoryCalls != 0) { return fail(errors.New("raw key reached verified service factory")); }
+  const value = root.get<string>(key)?;
+  if (value != "日本語") { return fail(errors.New("verified service changed")); }
+  const configuredValue = root.get<string>(configured)?;
+  if (configuredValue != "日本語") { return fail(errors.New("configured verified service changed")); }
+  const events = createEventDispatcher();
+  const event = EventKey<string> { name: "verified" };
+  events.on<string>(event, (context: contextpkg.Context, value: string): Result<void> => { return ok(); })?;
+  const [wrongRegistration] = events.on<bstring>(EventKey<bstring> { name: "verified" }, (context: contextpkg.Context, value: bstring): Result<void> => { return ok(); });
+  if (wrongRegistration == nil) { return fail(errors.New("raw listener joined verified registration")); }
+  events.dispatch<string>(contextpkg.Background(), event, "日本語")?;
+  const [wrongEvent] = events.dispatch<bstring>(contextpkg.Background(), EventKey<bstring> { name: "verified" }, b"raw");
+  if (wrongEvent == nil) { return fail(errors.New("raw payload reached verified listener")); }
+  const fake = createFakeEventDispatcher();
+  fake.watch<string>(event)?;
+  const rawEvent = EventKey<bstring> { name: "verified" };
+  const [_, wrongEmptyCapture] = fake.received<bstring>(rawEvent);
+  const [wrongFailure] = fake.failNext<bstring>(rawEvent, errors.New("must not inject"));
+  if (wrongEmptyCapture == nil || wrongFailure == nil) { return fail(errors.New("raw key matched empty verified capture")); }
+  fake.dispatcher().dispatch<string>(contextpkg.Background(), event, "日本語")?;
+  const [_, wrongCapture] = fake.received<bstring>(EventKey<bstring> { name: "verified" });
+  if (wrongCapture == nil) { return fail(errors.New("raw key extracted verified event history")); }
+  const app = createApplication();
+  app.onRequestLog(null);
+  app.onError(null);
+  const userKey = PrincipalKey<string> { name: "verified" };
+  const testVerify = createTestAuthenticator<string>(userKey)?;
+  const verify = createAuthenticationCallback<string>(testVerify);
+  app.authenticate<string>(userKey, AuthenticationOptions { challenge: "Test" }, verify)?;
+  app.getResult("/", (context: Context): Result<void> => {
+    const principal = context.principal<string>(userKey)?;
+    context.text(200, bstring(principal));
+    return ok();
+  });
+  const client = app.testClient();
+  const selected = client.actingAs<string>(userKey, "日本語")?;
+  const allowed = selected.get("/")?;
+  if (allowed.status() != 200 || allowed.body() != "日本語") { return fail(errors.New("verified test principal changed")); }
+  const rawClient = client.actingAs<bstring>(PrincipalKey<bstring> { name: "verified" }, b"raw")?;
+  const rejected = rawClient.get("/")?;
+  if (rejected.status() != 500) { return fail(errors.New("raw test principal satisfied verified authentication")); }
+  return ok();
+}
+
+struct NativeRawInput { public name: bstring; public count: int; }
+class NativeCheckedInput { constructor(public name: string, public count: int) {} }
+const nativeConstructionCount = atomic.Int64 {};
+export function testConstructionCount(): int64 { return nativeConstructionCount.Load(); }
+export function testStagedInputApplication(): Application {
+  nativeConstructionCount.Store(0);
+  const input = createRequestInput<NativeRawInput, NativeCheckedInput>((source: InputSource): Result<NativeRawInput> => {
+    let raw = NativeRawInput { name: b"", count: 0 };
+    if (source.kind() == "json") {
+      const decoder = source.jsonDecoder()?;
+      const err = decoder.Decode(&raw);
+      if (err != nil) { return fail(err); }
+    } else if (source.kind() == "query") { raw.name = source.request().URL.Query().Get("name"); }
+    else if (source.kind() == "uri") { raw.name = source.uriValues()["name"][0]; }
+    else { const err = source.binder().Bind(source.request(), &raw); if (err != nil) { return fail(err); } }
+    return ok(raw);
+  }, (raw: NativeRawInput): Result<NativeCheckedInput> => {
+    nativeConstructionCount.Add(1);
+    const name = string(raw.name)?;
+    return ok(new NativeCheckedInput(name, raw.count));
+  });
+  const app = createApplication();
+  app.post("/json", (context: Context): void => {
+    const [value, err] = context.bindJSONStrict(input);
+    if (err != nil) { context.text(400, "invalid"); return; }
+    context.json(201, value);
+  });
+  app.get("/query", (context: Context): void => {
+    const [value, err] = context.bindQuery(input);
+    if (err != nil) { context.text(400, "invalid"); return; }
+    context.text(200, value.name);
+  });
+  app.get("/uri/:name", (context: Context): void => {
+    const [value, err] = context.bindURI(input);
+    if (err != nil) { context.text(400, "invalid"); return; }
+    context.text(200, value.name);
+  });
+  app.post("/form", (context: Context): void => {
+    const [value, err] = context.bindForm(input);
+    if (err != nil) { context.text(400, "invalid"); return; }
+    context.text(200, value.name);
+  });
+  return app;
+}

@@ -1,0 +1,241 @@
+import go sha256 from "crypto/sha256";
+import go errors from "errors";
+import go fmt from "fmt";
+import go io from "io";
+import go fs from "io/fs";
+import go os from "os";
+import go exec from "os/exec";
+import go signal from "os/signal";
+import go filepath from "path/filepath";
+import go strings from "strings";
+import go syscall from "syscall";
+import go time from "time";
+
+// Go errors.Join ignores absent inputs. Narrow optional values before crossing
+// its native variadic error boundary; keep all present errors and their identity.
+export function joinProcessErrors(first: error | null, second: error | null): error | null {
+  if (first == null) {
+    if (second == null) { return null; }
+    return errors.Join(second);
+  }
+  if (second == null) { return errors.Join(first); }
+  return errors.Join(first, second);
+}
+
+struct ProcessExit { public finished: boolean; public failure: error | null; }
+
+// The closures own their wait channel; all poll/stop calls belong to one loop.
+class DevelopmentProcess {
+  public poll: () => ProcessExit;
+  public signal: (received: os.Signal) => void;
+  public stop: (received: os.Signal, grace: time.Duration) => error | null;
+  constructor(poll: () => ProcessExit, send: (received: os.Signal) => void, stop: (received: os.Signal, grace: time.Duration) => error | null) {
+    this.poll = poll; this.signal = send; this.stop = stop;
+  }
+}
+
+function startProcess(command: *exec.Cmd, interrupted: () => boolean): Result<DevelopmentProcess> {
+  command.Stdin = os.Stdin; command.Stdout = os.Stdout; command.Stderr = os.Stderr;
+  const startError = command.Start();
+  if (startError != nil) { return fail(startError); }
+  const finished = goChannel[error | null](1);
+  const wait = (): void => { finished <- command.Wait(); };
+  go wait();
+  let exited = false;
+  let failure: error | null = null;
+  let signaled = false;
+  let signalError: error | null = null;
+  const poll = (): ProcessExit => {
+    if (!exited) {
+      select {
+        case const result = <-finished { exited = true; failure = result; }
+        default {}
+      }
+    }
+    return ProcessExit { finished: exited, failure: failure };
+  };
+  const send = (received: os.Signal): void => {
+    if (poll().finished || signaled) { return; }
+    signaled = true;
+    const forwardError = command.Process.Signal(received);
+    if (forwardError != nil && !errors.Is(forwardError, os.ErrProcessDone)) {
+      signalError = errors.Join(errors.New("watch could not forward a shutdown signal"), forwardError);
+      command.Process.Kill();
+    }
+  };
+  const stop = (received: os.Signal, grace: time.Duration): error | null => {
+    send(received);
+    if (poll().finished) { return joinProcessErrors(signalError, failure); }
+    const timer = time.NewTimer(grace); defer timer.Stop();
+    const ticker = time.NewTicker(25 * time.Millisecond); defer ticker.Stop();
+    while (true) {
+      select {
+        case const result = <-finished { return joinProcessErrors(signalError, result); }
+        case <-timer.C {
+          command.Process.Kill();
+          return joinProcessErrors(joinProcessErrors(signalError, errors.New("watch process exceeded shutdown grace")), <-finished);
+        }
+        case <-ticker.C {
+          if (interrupted()) {
+            command.Process.Kill();
+            return joinProcessErrors(joinProcessErrors(signalError, errors.New("watch process forced to stop after a second signal")), <-finished);
+          }
+        }
+      }
+    }
+    return null;
+  };
+  return ok(new DevelopmentProcess(poll, send, stop));
+}
+
+function watchedFile(path: bstring): boolean {
+  const name = filepath.Base(path);
+  if (name == "go.mod" || name == "go.sum" || name == "go.work" || name == "go.work.sum" || name == "kinmokusei.toml" || name == "kinmokusei.lock" || name == ".env" || strings.HasPrefix(name, ".env.")) { return true; }
+  const extension = filepath.Ext(name);
+  return extension == ".km" || extension == ".go" || extension == ".html" || extension == ".tmpl";
+}
+
+function projectSnapshot(): Result<bstring> {
+  const digest = sha256.New();
+  let files = 0; let total = 0;
+  const walkError = filepath.WalkDir(".", (path: bstring, entry: fs.DirEntry, failure: error): error => {
+    if (failure != nil) { return failure; }
+    if (entry == nil) { return errors.New("watch source entry is unavailable"); }
+    if (entry.IsDir()) {
+      const name = entry.Name();
+      if (path != "." && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "build" || name == "dist" || name == "coverage" || path == "frontend" || path == "storage" || path == "tmp")) { return fs.SkipDir; }
+      return nil;
+    }
+    if (!watchedFile(path) || !entry.Type().IsRegular()) { return nil; }
+    files++;
+    if (files > 8192) { return errors.New("watch source file count exceeds 8192"); }
+    const [file, openError] = os.Open(path);
+    if (openError != nil) { return openError; }
+    const [contents, readError] = io.ReadAll(io.LimitReader(file, 8388609));
+    const closeError = file.Close();
+    if (readError != nil || closeError != nil) { return errors.Join(readError, closeError); }
+    if (len(contents) > 8388608 || len(contents) > 67108864 - total) { return errors.New("watch source exceeds 8 MiB per file or 64 MiB in total"); }
+    total += len(contents);
+    fmt.Fprintf(digest, "%q:%d:", path, len(contents));
+    digest.Write(contents);
+    return nil;
+  });
+  if (walkError != nil) { return fail(walkError); }
+  return ok(fmt.Sprintf("%x", digest.Sum(nil)));
+}
+
+export function runDevelopmentWatch(environment: bstring[], grace: time.Duration): Result<void> {
+  return runDevelopmentServers(environment, grace, true, nil);
+}
+
+export function runDevelopmentServers(environment: bstring[], grace: time.Duration, watch: boolean, frontendCommand: *exec.Cmd): Result<void> {
+  let label = b"serve";
+  if (watch) { label = "watch"; }
+  const [entrypoint, entryError] = os.Lstat("app/main.km");
+  if (entryError != nil || !entrypoint.Mode().IsRegular()) { return fail(errors.New(label + " requires a regular app/main.km entrypoint")); }
+  let snapshot = b"";
+  if (watch) { const initial = projectSnapshot()?; snapshot = initial; }
+  const [directory, directoryError] = os.MkdirTemp("", "kranbelk-watch-");
+  if (directoryError != nil) { return fail(directoryError); }
+  defer os.RemoveAll(directory);
+  const executable = filepath.Join(directory, "application.exe");
+  const signals = goChannel[os.Signal](2);
+  signal.Notify(signals, os.Interrupt, syscall.SIGTERM); defer signal.Stop(signals);
+  let forced = false;
+  const interrupted = (): boolean => {
+    select { case <-signals { forced = true; } default {} }
+    return forced;
+  };
+  let build: DevelopmentProcess | null = null;
+  let server: DevelopmentProcess | null = null;
+  let frontend: DevelopmentProcess | null = null;
+  const finish = (reason: error | null, received: os.Signal): Result<void> => {
+    let failure = reason;
+    const started = time.Now();
+    const currentBuild = build;
+    const currentServer = server;
+    const currentFrontend = frontend;
+    if (currentBuild != null) { currentBuild.signal(received); }
+    if (currentServer != null) { currentServer.signal(received); }
+    if (currentFrontend != null) { currentFrontend.signal(received); }
+    if (currentBuild != null) { failure = joinProcessErrors(failure, currentBuild.stop(received, grace - time.Since(started))); build = null; }
+    if (currentServer != null) { failure = joinProcessErrors(failure, currentServer.stop(received, grace - time.Since(started))); server = null; }
+    if (currentFrontend != null) { failure = joinProcessErrors(failure, currentFrontend.stop(received, grace - time.Since(started))); frontend = null; }
+    if (failure != null) { return fail(failure); }
+    return ok();
+  };
+  if (frontendCommand != nil) {
+    select { case <-signals { return ok(); } default {} }
+    const [started, failure] = startProcess(frontendCommand, interrupted);
+    if (failure != nil) { return fail(failure); }
+    frontend = started;
+  }
+  let pending = true;
+  let changed = time.Now().Add(-time.Second);
+  let scanFailed = false;
+  const ticker = time.NewTicker(250 * time.Millisecond); defer ticker.Stop();
+  while (true) {
+    const activeFrontend = frontend;
+    if (activeFrontend != null) {
+      const result = activeFrontend.poll();
+      if (result.finished) { frontend = null; return finish(result.failure, os.Interrupt); }
+    }
+    const activeServer = server;
+    if (activeServer != null) {
+      const result = activeServer.poll();
+      if (result.finished) { server = null; return finish(result.failure, os.Interrupt); }
+    }
+    const activeBuild = build;
+    if (activeBuild != null) {
+      const result = activeBuild.poll();
+      if (result.finished) {
+        build = null;
+        if (result.failure != null) {
+          if (!watch) { return finish(result.failure, os.Interrupt); }
+          fmt.Fprintln(os.Stderr, "watch: build failed; waiting for source changes");
+        }
+        else if (!pending) {
+          const command = exec.Command(executable);
+          command.Env = append(os.Environ(), environment...);
+          const [started, failure] = startProcess(command, interrupted);
+          if (failure != nil) { return finish(failure, os.Interrupt); }
+          server = started;
+          fmt.Fprintln(os.Stderr, label + ": application started");
+        }
+      }
+    }
+    if (pending && build == null && !scanFailed && time.Since(changed) >= 300 * time.Millisecond) {
+      const runningServer = server;
+      if (runningServer != null) {
+        const failure = runningServer.stop(os.Interrupt, grace); server = null;
+        if (failure != null) { return finish(failure, os.Interrupt); }
+      }
+      let compiler = os.Getenv("KEIKA"); if (compiler == "") { compiler = "keika"; }
+      const command = exec.Command(compiler, "build", "-o", executable, "app/main.km");
+      const [started, failure] = startProcess(command, interrupted);
+      if (failure != nil) { return finish(failure, os.Interrupt); }
+      build = started; pending = false;
+      fmt.Fprintln(os.Stderr, label + ": building application");
+    }
+    select {
+      case const received = <-signals {
+        const shutdownSignal: os.Signal | null = received;
+        if (shutdownSignal == null) { return finish(errors.New("watch signal channel closed"), os.Interrupt); }
+        return finish(null, shutdownSignal);
+      }
+      case <-ticker.C {
+        if (watch) {
+          const [current, failure] = projectSnapshot();
+          if (failure != nil) {
+            if (!scanFailed) { fmt.Fprintln(os.Stderr, "watch: source scan failed; waiting for recovery"); }
+            scanFailed = true;
+          } else {
+            scanFailed = false;
+            if (current != snapshot) { snapshot = current; pending = true; changed = time.Now(); }
+          }
+        }
+      }
+    }
+  }
+  return ok();
+}

@@ -1,0 +1,9 @@
+{{define "body"}}<h1>Create report</h1>
+<form method="post" action="{{.action}}">
+  <input type="hidden" name="_token" value="{{.token}}">
+  <input type="hidden" name="submissionKey" value="{{.key}}">
+  <label for="report-title">Title</label>
+  <input id="report-title" name="title" value="{{.oldTitle}}" aria-describedby="title-error" required>
+  {{if .error}}<p id="title-error" role="alert">{{.error}}</p>{{end}}
+  <button type="submit">Create report</button>
+</form>{{end}}

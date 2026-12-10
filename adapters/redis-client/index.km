@@ -1,0 +1,20 @@
+// Shared bounded, authenticated Redis transport for optional adapters.
+import go errors from "errors";
+import go urlpkg from "net/url";
+import go redis from "github.com/redis/go-redis/v9";
+import go time from "time";
+
+export function createRedisClient(urlText: bstring, allowInsecureTransport: boolean): Result<*redis.Client> {
+  const [url, urlFailure] = urlpkg.Parse(urlText);
+  if (urlFailure != nil || url == nil) { return fail(errors.New("invalid Redis URL")); }
+  if ((url.Scheme != "redis" && url.Scheme != "rediss") || url.Hostname() == "" || url.RawQuery != "" || url.Fragment != "" || url.Opaque != "") { return fail(errors.New("Redis requires a redis/rediss URL without query or fragment options")); }
+  if (url.Scheme != "rediss" && !allowInsecureTransport) { return fail(errors.New("Redis requires TLS unless insecure transport is explicitly enabled")); }
+  const [clientOptions, parseFailure] = redis.ParseURL(urlText);
+  if (parseFailure != nil || clientOptions == nil || clientOptions.DB < 0) { return fail(errors.New("invalid Redis connection configuration")); }
+  clientOptions.ContextTimeoutEnabled = true;
+  clientOptions.MaxRetries = -1; clientOptions.DialerRetries = 1;
+  clientOptions.DialTimeout = 3 * time.Second; clientOptions.ReadTimeout = 3 * time.Second; clientOptions.WriteTimeout = 3 * time.Second;
+  clientOptions.PoolTimeout = 3 * time.Second; clientOptions.PoolSize = 8; clientOptions.MaxActiveConns = 8; clientOptions.MaxConcurrentDials = 2;
+  clientOptions.Protocol = 2; clientOptions.DisableIdentity = true;
+  return ok(redis.NewClient(clientOptions));
+}

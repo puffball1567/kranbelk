@@ -1,0 +1,104 @@
+import { Application, Context, createApplication, defaultServerOptions } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+import go strings from "strings";
+
+function buildApplication(): Result<Application> {
+  const app = createApplication();
+  app.getNamed("home", "/", (context: Context): void => { context.text(200, "home"); })?;
+  app.getNamed("routes.current", "/route-name", (context: Context): void => { context.text(200, context.routeName()); })?;
+  // This demonstrates path capture only; it does not expose a filesystem.
+  app.getNamed("assets.show", "/assets/*path", (context: Context): void => { context.text(200, context.param("path")); })?;
+  app.getResult("/asset-link", (context: Context): Result<void> => {
+    const values = makeMap[bstring, bstring](); values["path"] = "manuals/金木犀 ?#%.txt";
+    const query = makeMap[bstring, bstring[]](); query["download"] = ["1"];
+    const destination = app.urlForQuery("assets.show", values, query)?;
+    context.redirect(303, destination);
+    return ok();
+  });
+  const notes = app.group("/notes");
+  notes.getNamedResult("notes.show", "/:id", (context: Context): Result<void> => {
+    context.text(200, context.param("id"));
+    return ok();
+  })?;
+  notes.getNamed("notes.search", "/search", (context: Context): void => {
+    context.json(200, { page: context.queryOr("page", "1"), tags: context.queryAll("tag") });
+  })?;
+  app.getResult("/search-link", (context: Context): Result<void> => {
+    const query = makeMap[bstring, bstring[]]();
+    query["page"] = ["2"];
+    query["q"] = ["paper&ink=#?"];
+    query["tag"] = ["Go + Gin", "金木犀"];
+    const destination = app.urlForQuery("notes.search", nil, query)?;
+    context.redirect(303, destination);
+    return ok();
+  });
+  app.getNamedResult("notes.link", "/link/:id", (context: Context): Result<void> => {
+    let values = makeMap[bstring, bstring]();
+    values["id"] = context.param("id");
+    const destination = app.urlFor("notes.show", values)?;
+    context.redirect(303, destination);
+    return ok();
+  })?;
+  return ok(app);
+}
+
+function run(): Result<void> {
+  const app = buildApplication()?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    let named = false;
+    for (const route of app.routes()) {
+      if (route.method == "GET" && route.path == "/route-name") { named = route.name == "routes.current" && route.handler != ""; }
+    }
+    const current = app.testClient().get("/route-name?route_name=forged")?;
+    if (!named || current.status() != 200 || current.body() != "routes.current") { return fail(errors.New("named-route metadata did not match the registered handler")); }
+    let values = makeMap[bstring, bstring]();
+    values["id"] = "金木犀 ?#";
+    const path = app.urlFor("notes.show", values)?;
+    const note = app.testClient().get(path)?;
+    if (note.status() != 200 || note.body() != values["id"]) {
+      return fail(errors.New("named note URL did not reach its route"));
+    }
+    const redirect = app.testClient().get("/link/42")?;
+    if (redirect.status() != 303 || redirect.header("Location") != "/notes/42") {
+      return fail(errors.New("named redirect returned the wrong destination"));
+    }
+    const searchLink = app.testClient().get("/search-link")?;
+    if (searchLink.status() != 303 || searchLink.header("Location") != "/notes/search?page=2&q=paper%26ink%3D%23%3F&tag=Go+%2B+Gin&tag=%E9%87%91%E6%9C%A8%E7%8A%80") {
+      return fail(errors.New("query redirect did not escape or retain repeated values"));
+    }
+    const search = app.testClient().get(searchLink.header("Location"))?;
+    if (search.status() != 200 || !strings.Contains(search.body(), "\"page\":\"2\"") || !strings.Contains(search.body(), "\"tags\":[\"Go + Gin\",\"金木犀\"]")) {
+      return fail(errors.New("query URL did not reach its handler with repeated values"));
+    }
+    const assetLink = app.testClient().get("/asset-link")?;
+    if (assetLink.status() != 303 || assetLink.header("Location") != "/assets/manuals/%E9%87%91%E6%9C%A8%E7%8A%80%20%3F%23%25.txt?download=1") {
+      return fail(errors.New("catch-all link did not preserve hierarchy and escaping"));
+    }
+    const asset = app.testClient().get(assetLink.header("Location"))?;
+    if (asset.status() != 200 || asset.body() != "/manuals/金木犀 ?#%.txt") { return fail(errors.New("catch-all link did not roundtrip")); }
+    const nativeValues = makeMap[bstring, bstring](); nativeValues["path"] = asset.body();
+    const nativePath = app.urlFor("assets.show", nativeValues)?;
+    if (nativePath + "?download=1" != assetLink.header("Location")) { return fail(errors.New("native catch-all value could not regenerate its link")); }
+    const rootValues = makeMap[bstring, bstring](); rootValues["path"] = "";
+    const assetRoot = app.urlFor("assets.show", rootValues)?;
+    const directory = app.testClient().get(assetRoot)?;
+    if (assetRoot != "/assets/" || directory.status() != 200 || directory.body() != "/") { return fail(errors.New("empty catch-all did not reach its directory root")); }
+    fmt.Println("kranbelk named routes integration ok");
+    return ok();
+  }
+  const server = app.server(defaultServerOptions("127.0.0.1:8080"))?;
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return server.runUntil(context, 10 * time.Second);
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

@@ -1,0 +1,54 @@
+import go inputjson from "encoding/json";
+import { EventKey, Job, createFakeCacheStore, createFakeEventDispatcher, createFakeJobQueue, createFakeStorageStore, enqueueJob, getCachedJSON, putCachedJSON } from "../../kranbelk";
+import go bytes from "bytes";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+function run(): Result<void> {
+  const context = contextpkg.Background();
+  const cache = createFakeCacheStore(2, time.Unix(0, 0))?;
+  defer cache.close();
+  const cached = cache.adapter();
+  putCachedJSON<string>(cached, context, "tests", "name", "saved", time.Minute)?;
+  const before = getCachedJSON<string>(cached, context, "tests", "name", "missing", decodeText)?;
+  if (before != "saved") { return fail(fmt.Errorf("fake cache did not return stored value")); }
+  cache.advance(time.Minute)?;
+  const after = getCachedJSON<string>(cached, context, "tests", "name", "missing", decodeText)?;
+  if (after != "missing") { return fail(fmt.Errorf("fake cache did not expire value")); }
+
+  const storage = createFakeStorageStore("/uploads")?;
+  const files = storage.adapter();
+  files.put(context, "notes/example.txt", bytes.NewBufferString("ok").Bytes())?;
+  const file = files.get(context, "notes/example.txt")?;
+  if (!file.found() || bstring(file.bytes()) != "ok") { return fail(fmt.Errorf("fake storage did not return stored file")); }
+
+  const events = createFakeEventDispatcher();
+  defer events.close();
+  const created = EventKey<string> { name: "notes.created" };
+  events.watch<string>(created)?;
+  events.dispatcher().dispatch<string>(context, created, "saved")?;
+  const received = events.received<string>(created)?;
+  if (len(received) != 1 || received[0] != "saved") { return fail(fmt.Errorf("fake event dispatcher did not record event")); }
+  const jobs = createFakeJobQueue(2)?;
+  defer jobs.close();
+  enqueueJob(jobs.adapter(), context, new Job("notes.notify", "42"))?;
+  const queued = jobs.enqueued();
+  if (len(queued) != 1 || queued[0].payload != "42") { return fail(fmt.Errorf("fake job queue did not record enqueue")); }
+  storage.close()?;
+  fmt.Println("kranbelk fakes integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}
+
+function decodeText(payload: byte[]): Result<string> {
+  let raw = b"";
+  const err = inputjson.Unmarshal(payload, &raw);
+  if (err != nil) { return fail(err); }
+  return string(raw);
+}

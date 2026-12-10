@@ -1,0 +1,46 @@
+import { SQLTestMigration, createSQLiteTestDatabase } from "kranbelk";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go filepath from "path/filepath";
+import go sqliteDriver from "modernc.org/sqlite";
+
+function main(): void {
+  const [runError] = run();
+  if (runError != nil) { fmt.Fprintln(os.Stderr, runError.Error()); os.Exit(1); }
+}
+
+function run(): Result<void> {
+  let driver = sqliteDriver.Driver {};
+  sql.Register("kranbelk-test-sqlite", &driver);
+  const context = contextpkg.Background();
+  const migrations = [SQLTestMigration {
+    name: "create_accounts",
+    up: (request: contextpkg.Context, transaction: *sql.Tx): Result<void> => {
+      const [_, err] = transaction.ExecContext(request, "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+      if (err != nil) { return fail(err); }
+      return ok();
+    },
+  }];
+  const first = createSQLiteTestDatabase(context, "kranbelk-test-sqlite", migrations)?;
+  const second = createSQLiteTestDatabase(context, "kranbelk-test-sqlite", migrations)?;
+  const firstDatabase = first.database()?;
+  const firstPool = firstDatabase.native()?;
+  const [_, insertError] = firstPool.ExecContext(context, "INSERT INTO accounts (id, name) VALUES (1, 'first')");
+  if (insertError != nil) { return fail(insertError); }
+  const secondDatabase = second.database()?;
+  const secondPool = secondDatabase.native()?;
+  let count: int64 = -1;
+  const countError = secondPool.QueryRowContext(context, "SELECT COUNT(*) FROM accounts").Scan(&count);
+  if (countError != nil) { return fail(countError); }
+  if (count != 0) { return fail(errors.New("disposable test databases share rows")); }
+  const firstPath = first.source();
+  first.close()?;
+  const [_, statError] = os.Stat(filepath.Dir(firstPath));
+  if (!errors.Is(statError, os.ErrNotExist)) { return fail(errors.New("first test directory was not removed")); }
+  second.close()?;
+  fmt.Println("kranbelk disposable SQLite test database ok");
+  return ok();
+}

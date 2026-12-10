@@ -1,0 +1,86 @@
+import { Application, Context, createApplication, createViewSet, defaultCSPOptions, defaultServerOptions } from "../../kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go strings from "strings";
+import go syscall from "syscall";
+import go time from "time";
+
+struct GreetingViewData {
+  public title: bstring;
+  public name: bstring;
+  public selfPath: bstring;
+  public nonce: bstring;
+}
+
+function buildApplication(): Result<Application> {
+  const root = os.Getenv("KRANBELK_VIEWS_ROOT");
+  if (root == "") { return fail(errors.New("KRANBELK_VIEWS_ROOT must point to examples/views")); }
+  const views = createViewSet();
+  views.addPage("greeting", os.DirFS(root),
+    "templates/shared/*.html", "templates/pages/greeting.html", "layout")?;
+  const app = createApplication();
+  let policy = defaultCSPOptions();
+  policy.nonceDirectives = ["script-src"];
+  app.csp(policy)?;
+  let observation = defaultCSPOptions();
+  observation.reportOnly = true;
+  observation.nonceDirectives = ["script-src"];
+  observation.directives["script-src"] = ["'strict-dynamic'"];
+  app.csp(observation)?;
+  app.getNamedResult("greeting.show", "/hello/:name", (context: Context): Result<void> => {
+    let values = makeMap[bstring, bstring]();
+    values["name"] = context.param("name");
+    const selfPath = app.urlFor("greeting.show", values)?;
+    const nonce = context.cspNonce()?;
+    return views.render(context, 200, "greeting", GreetingViewData {
+      title: "Kranbelk views",
+      name: context.param("name"),
+      selfPath: selfPath,
+      nonce: nonce,
+    });
+  })?;
+  return ok(app);
+}
+
+function run(): Result<void> {
+  const app = buildApplication()?;
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    let values = makeMap[bstring, bstring]();
+    values["name"] = "<script>";
+    const path = app.urlFor("greeting.show", values)?;
+    const response = app.testClient().get(path)?;
+    if (response.status() != 200 || !strings.Contains(response.header("Content-Type"), "text/html") ||
+        !strings.Contains(response.body(), "&lt;script&gt;") || strings.Contains(response.body(), "<script>")) {
+      return fail(errors.New("HTML view was not rendered and escaped"));
+    }
+    const policy = response.header("Content-Security-Policy");
+    const marker = "'nonce-";
+    const start = strings.Index(policy, marker);
+    if (start < 0) { return fail(errors.New("view CSP nonce is missing")); }
+    const tail = policy[start + len(marker):];
+    const end = strings.Index(tail, "'");
+    if (end < 0) { return fail(errors.New("view CSP nonce is malformed")); }
+    const nonce = tail[:end];
+    const next = app.testClient().get(path)?;
+    if (!strings.Contains(response.body(), "<script nonce=\"" + nonce + "\">") ||
+        !strings.Contains(response.header("Content-Security-Policy-Report-Only"), marker + nonce + "'") ||
+        response.header("Cache-Control") != "no-store" ||
+        strings.Contains(next.header("Content-Security-Policy"), marker + nonce + "'")) {
+      return fail(errors.New("view nonce/header binding or request isolation failed"));
+    }
+    fmt.Println("kranbelk views integration ok");
+    return ok();
+  }
+  const server = app.server(defaultServerOptions("127.0.0.1:8080"))?;
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return server.runUntil(context, 10 * time.Second);
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

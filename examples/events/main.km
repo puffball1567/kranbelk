@@ -1,0 +1,25 @@
+import { EventKey, createEventDispatcher } from "../../kranbelk";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+
+struct NoteCreated { public id: int; }
+
+function run(): Result<void> {
+  const events = createEventDispatcher();
+  defer events.close();
+  const created = EventKey<NoteCreated> { name: "notes.created" };
+  events.on<NoteCreated>(created, (context: contextpkg.Context, note: NoteCreated): Result<void> => {
+    const err = context.Err();
+    if (err != nil) { return fail(err); }
+    fmt.Printf("note %d created\n", note.id);
+    return ok();
+  })?;
+  events.dispatch<NoteCreated>(contextpkg.Background(), created, NoteCreated { id: 42 })?;
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

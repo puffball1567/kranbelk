@@ -1,0 +1,20 @@
+import go fmt from "fmt";
+import go io from "io";
+import go os from "os";
+import go strings from "strings";
+
+function isNil<T>(value: T): boolean { return inspectNil(value); }
+function render<T>(value: T): bstring { return fmt.Sprintf("%#v", value); }
+
+struct ObservedRecord { public name: string; }
+
+function main(): void {
+  let pointer: *os.File = nil;
+  const reader: io.Reader = pointer;
+  let values: string[] = nil;
+  if (!isNil(pointer) || !isNil(reader) || !isNil(values)) { os.Exit(1); }
+  if (isNil(0) || isNil("日本語") || isNil(makeMap<string, string>())) { os.Exit(2); }
+  const value = ObservedRecord { name: "Alice" };
+  if (!strings.Contains(render(value), "Alice")) { os.Exit(3); }
+  if (!inspectSameType(value, value) || inspectKind(value) != "struct") { os.Exit(4); }
+}

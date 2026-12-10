@@ -1,0 +1,18 @@
+import go math from "math";
+import go os from "os";
+import go strings from "strings";
+
+struct SnapshotRecord { public name: string; }
+
+function snapshot<T>(value: T): Result<byte[]> {
+  return jsonSnapshot(value);
+}
+
+function main(): void {
+  const [payload, err] = snapshot(SnapshotRecord { name: "日本語" });
+  if (err != nil || !strings.Contains(bstring(payload), "日本語")) { os.Exit(1); }
+  const [pretty, prettyError] = jsonSnapshot(SnapshotRecord { name: "Alice" }, "", "  ");
+  if (prettyError != nil || !strings.Contains(bstring(pretty), "\n  ")) { os.Exit(2); }
+  const [_, invalidError] = snapshot(math.NaN());
+  if (invalidError == nil || !strings.Contains(invalidError.Error(), "unsupported value")) { os.Exit(3); }
+}

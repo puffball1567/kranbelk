@@ -1,0 +1,44 @@
+import { Application, Context, createApplication } from "kranbelk";
+import go fmt from "fmt";
+import go strings from "strings";
+
+class HealthController {
+  public function show(context: Context): void {
+    context.json(200, { status: "ok" });
+  }
+}
+
+function main(): void {
+  const app: Application = createApplication();
+  const health = new HealthController();
+  app.use((context: Context): void => {
+    const [setError] = context.setRequestString("user.id", "alice");
+    if (setError != nil) {
+      context.abortWithStatus(500);
+    }
+  });
+  app.get("/health", health.show);
+  app.get("/profile", (context: Context): void => {
+    const [user, readError] = context.requestString("user.id");
+    if (readError != nil) {
+      context.status(500);
+      return;
+    }
+    context.text(200, user);
+  });
+  if (app.native() == nil) {
+    fmt.Println("invalid application");
+    return;
+  }
+  const [response, requestError] = app.testClient().get("/health");
+  if (requestError != nil || response.status() != 200 || !strings.Contains(response.body(), "\"status\":\"ok\"")) {
+    fmt.Println("invalid test client response");
+    return;
+  }
+  const [profile, profileError] = app.testClient().get("/profile");
+  if (profileError != nil || profile.status() != 200 || profile.body() != "alice") {
+    fmt.Println("invalid request value response");
+    return;
+  }
+  fmt.Println("kranbelk external consumer ok");
+}

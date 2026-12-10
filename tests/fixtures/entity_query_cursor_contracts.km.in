@@ -1,0 +1,189 @@
+
+import { MemberCursorPage } from "../app/repositories/member_repository";
+
+function verifyCursorQueries(teams: TeamRepository, members: MemberRepository, records: NullableRecordRepository, database: Database): Result<void> {
+  const owner = teams.createValues(TeamValues { name: "Cursor owner" })?;
+  const a = members.createValues(MemberValues { name: "Cursor 金木犀' OR 1=1 --", nickname: nullable<bstring>("original"), teamID: nullable<uint64>(owner.id) })?;
+  const b = members.createValues(MemberValues { name: "Cursor B", nickname: nullable<bstring>("Duplicate"), teamID: nullable<uint64>(owner.id) })?;
+  const c = members.createValues(MemberValues { name: "Cursor C", nickname: nullable<bstring>("Duplicate"), teamID: nullable<uint64>(owner.id) })?;
+  const d = members.createValues(MemberValues { name: "Cursor D", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const base = members.query().join("team").where("team.id", owner.id).has("team").with("team");
+  const first: MemberCursorPage = base.cursorPage(2, "")?;
+  if (len(first.items) != 2 || first.items[0].id != a.id || first.items[1].id != b.id || !first.hasMore || len(first.nextCursor) != 56) { return fail(errors.New("initial cursor page lost items or lookahead")); }
+  const team = first.items[0].team;
+  if (team == null || team.id != owner.id || team.name != owner.name || first.items[0].name != a.name) { return fail(errors.New("cursor join/preload overwrote root class")); }
+  const last = base.cursorPage(2, first.nextCursor)?;
+  if (len(last.items) != 2 || last.items[0].id != c.id || last.items[1].id != d.id || last.hasMore || last.nextCursor != "") { return fail(errors.New("exact final cursor page advertised another page")); }
+  const all = base.cursorPage(100, "")?; const total = base.count()?;
+  const explicitAsc = base.orderBy("id", "asc").cursorPage(1, "")?;
+  if (len(all.items) != 4 || all.hasMore || all.nextCursor != "" || total != 4 || explicitAsc.items[0].id != a.id) { return fail(errors.New("cursor terminal mutated query or initial bounds")); }
+  const descending = base.orderBy("id", "desc");
+  const reverse = descending.cursorPage(2, "")?; const reverseLast = descending.cursorPage(2, reverse.nextCursor)?;
+  if (reverse.items[0].id != d.id || reverse.items[1].id != c.id || !reverse.hasMore || reverseLast.items[0].id != b.id || reverseLast.items[1].id != a.id || reverseLast.hasMore || reverseLast.nextCursor != "") { return fail(errors.New("descending cursor seek/order failed")); }
+  const byNickname = base.orderBy("nickname", "asc");
+  const nickFirst = byNickname.cursorPage(1, "")?;
+  const nickSecond = byNickname.cursorPage(1, nickFirst.nextCursor)?;
+  const nickLast = byNickname.cursorPage(2, nickSecond.nextCursor)?;
+  if (len(nickFirst.items) != 1 || len(nickSecond.items) != 1 || len(nickLast.items) != 2 || nickFirst.items[0].id != b.id || nickSecond.items[0].id != c.id || nickLast.items[0].id != a.id || nickLast.items[1].id != d.id || nickLast.hasMore) { return fail(errors.New("nullable text cursor skipped a tie or NULL")); }
+  const nickDesc = base.orderBy("nickname", "desc");
+  const nickReverse = nickDesc.cursorPage(2, "")?; const nickReverseLast = nickDesc.cursorPage(2, nickReverse.nextCursor)?;
+  if (len(nickReverse.items) != 2 || len(nickReverseLast.items) != 2 || nickReverse.items[0].id != a.id || nickReverse.items[1].id != c.id || nickReverseLast.items[0].id != b.id || nickReverseLast.items[1].id != d.id) { return fail(errors.New("descending text cursor lost tie or NULL order")); }
+  const [_, wrongSortColumn] = base.orderBy("name", "asc").cursorPage(1, nickFirst.nextCursor);
+  const [_, wrongSortDirection] = nickDesc.cursorPage(1, nickFirst.nextCursor);
+  const [_, wrongSortVersion] = byNickname.cursorPage(1, first.nextCursor);
+  if (wrongSortColumn == nil || wrongSortDirection == nil || wrongSortVersion == nil) { return fail(errors.New("ordered cursor accepted a different sort")); }
+  const alternatives = members.query().where("id", a.id).orWhere("id", c.id);
+  const alternativeFirst = alternatives.cursorPage(1, "")?;
+  const alternativeLast = alternatives.cursorPage(1, alternativeFirst.nextCursor)?;
+  if (alternativeFirst.items[0].id != a.id || alternativeLast.items[0].id != c.id || alternativeLast.hasMore) { return fail(errors.New("root OR bypassed cursor seek guard")); }
+  const scoped = database.session(nil, database.context())?;
+  const restricted = new MemberRepository(scoped.Where("id = ?", a.id).Or("id = ?", c.id)); restricted.useDatabase(database)?;
+  const restrictedFirst = restricted.query().cursorPage(1, "")?;
+  const restrictedLast = restricted.query().cursorPage(1, restrictedFirst.nextCursor)?;
+  if (restrictedFirst.items[0].id != a.id || restrictedLast.items[0].id != c.id || restrictedLast.hasMore) { return fail(errors.New("existing ORM OR bypassed seek restriction")); }
+  const app = createApplication(); app.get("/cursor", (response: Context): void => { response.json(200, first); });
+  const response = app.testClient().get("/cursor")?;
+  if (response.status() != 200 || !strings.Contains(response.body(), "\"items\":[") || !strings.Contains(response.body(), "\"nextCursor\":\"" + first.nextCursor + "\"") || !strings.Contains(response.body(), "\"hasMore\":true")) { return fail(errors.New("Source cursor page JSON lost typed fields: " + response.body())); }
+  first.items[0].name = "Cursor saved"; const saved = members.save(first.items[0])?;
+  const reloaded = members.findByID(a.id)?; const nickname = reloaded.nickname;
+  if (reloaded.name != "Cursor saved" || nickname == null || nickname.value != "original" || first.items[0].relationLoaded("team")) { return fail(errors.New("cursor class save lost scalar data or stale relation state")); }
+  const [_, zeroLimit] = base.cursorPage(0, ""); const [_, largeLimit] = base.cursorPage(101, "");
+  const [_, malformed] = base.cursorPage(2, "not a cursor"); const [_, padded] = base.cursorPage(2, first.nextCursor + "=");
+  const [_, wrongDirection] = descending.cursorPage(2, first.nextCursor);
+  const [_, wrongEntity] = teams.query().cursorPage(2, first.nextCursor);
+  const [_, wrongOrder] = members.query().orderBy("team.name", "asc").cursorPage(2, "");
+  const [_, extraOrder] = base.orderBy("id", "asc").orderBy("id", "asc").cursorPage(2, "");
+  const [_, wrongField] = base.where("missing", true).cursorPage(2, "");
+  const [_, wrongPath] = base.with("missing").cursorPage(2, "");
+  if (zeroLimit == nil || largeLimit == nil || malformed == nil || padded == nil || wrongDirection == nil || wrongEntity == nil || wrongOrder == nil || extraOrder == nil || wrongField == nil || wrongPath == nil) { return fail(errors.New("invalid cursor/order/field was ignored")); }
+  let wide = members.query(); for (let index = 0; index < 63; index++) { wide = wide.whereNotNull("name"); }
+  const bounded = wide.cursorPage(1, "")?;
+  const [_, tooWide] = wide.whereNotNull("name").cursorPage(1, "");
+  if (len(bounded.items) != 1 || tooWide == nil) { return fail(errors.New("cursor seek bypassed shared node bounds")); }
+  const [canceledContext, cancel] = contextpkg.WithCancel(database.context()); cancel();
+  const canceled = new MemberRepository(scoped.WithContext(canceledContext));
+  const [_, canceledError] = canceled.query().cursorPage(1, "");
+  if (!errors.Is(canceledError, contextpkg.Canceled)) { return fail(errors.New("cursor ignored execution cancellation")); }
+  const transient = members.query().join("team").where("team.id", owner.id).where("name", "Cursor transient").with("team").orderBy("name", "asc");
+  const rollback = errors.New("cursor rollback"); let transactionCursor: bstring = "";
+  const [failure] = database.transaction((): Result<void> => {
+    const temporary = members.createValues(MemberValues { name: "Cursor transient", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+    const another = members.createValues(MemberValues { name: "Cursor transient", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+    const inside = transient.cursorPage(1, "")?; transactionCursor = inside.nextCursor;
+    if (len(inside.items) != 1 || inside.items[0].id != temporary.id || !inside.hasMore || inside.items[0].team == null) { return fail(errors.New("cursor query/preload escaped current transaction")); }
+    return fail(rollback);
+  });
+  const after = transient.cursorPage(1, transactionCursor)?;
+  if (!errors.Is(failure, rollback) || len(after.items) != 0 || after.hasMore || after.nextCursor != "") { return fail(errors.New("cursor plan retained rolled-back transaction")); }
+  members.deleteByID(a.id)?; members.deleteByID(b.id)?;
+  const e = members.createValues(MemberValues { name: "Cursor E", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const afterDeletion = base.cursorPage(2, first.nextCursor)?;
+  const added = base.cursorPage(2, afterDeletion.nextCursor)?;
+  if (len(afterDeletion.items) != 2 || afterDeletion.items[0].id != c.id || afterDeletion.items[1].id != d.id || !afterDeletion.hasMore || len(added.items) != 1 || added.items[0].id != e.id || added.hasMore || added.nextCursor != "") { return fail(errors.New("deleted cursor row or inserted row caused offset-style skipping")); }
+  const afterOrderedDeletion = byNickname.cursorPage(2, nickFirst.nextCursor)?;
+  const afterNull = byNickname.cursorPage(2, afterOrderedDeletion.nextCursor)?;
+  if (len(afterOrderedDeletion.items) != 2 || afterOrderedDeletion.items[0].id != c.id || afterOrderedDeletion.items[1].id != d.id || len(afterNull.items) != 1 || afterNull.items[0].id != e.id || afterNull.hasMore) { return fail(errors.New("ordered cursor skipped a deleted boundary or NULL tie")); }
+  const empty = base.where("id", 0).cursorPage(1, first.nextCursor)?;
+  if (len(empty.items) != 0 || empty.hasMore || empty.nextCursor != "") { return fail(errors.New("empty cursor page metadata failed")); }
+  members.deleteByID(c.id)?; members.deleteByID(d.id)?; members.deleteByID(e.id)?; teams.deleteByID(owner.id)?;
+  verifyScalarCursors(records)?;
+  verifyCompositeCursors(records)?;
+  verifyJoinedCursors(teams, members, database)?;
+  return ok();
+}
+
+function verifyJoinedCursors(teams: TeamRepository, members: MemberRepository, database: Database): Result<void> {
+  const alpha = teams.createValues(TeamValues { name: "Cursor Alpha" })?;
+  const zulu = teams.createValues(TeamValues { name: "Cursor Zulu" })?;
+  const a = members.createValues(MemberValues { name: "Z", nickname: null, teamID: nullable<uint64>(zulu.id) })?;
+  const b = members.createValues(MemberValues { name: "A1", nickname: nullable<bstring>("same"), teamID: nullable<uint64>(alpha.id) })?;
+  const c = members.createValues(MemberValues { name: "A2", nickname: nullable<bstring>("same"), teamID: nullable<uint64>(alpha.id) })?;
+  const d = members.createValues(MemberValues { name: "Orphan D", nickname: nullable<bstring>("beta"), teamID: null })?;
+  const e = members.createValues(MemberValues { name: "Orphan E", nickname: nullable<bstring>("gamma"), teamID: null })?;
+  const filtered = members.query().whereIn("id", [a.id, b.id, c.id, d.id, e.id]);
+  const base = filtered.leftJoin("team");
+  const byTeam = base.orderBy("team.name", "asc").orderBy("nickname", "desc");
+  const initial = byTeam.cursorPage(1, "")?;
+  if (len(initial.items) != 1 || initial.items[0].id != c.id || !initial.hasMore || initial.items[0].relationLoaded("team") || initial.items[0].team != null) { return fail(errors.New("joined sort changed root rows or implicitly loaded the association")); }
+  const [_, unjoinedToken] = filtered.orderBy("team.name", "asc").orderBy("nickname", "desc").cursorPage(1, initial.nextCursor);
+  const [_, changedJoinKey] = base.orderBy("team.id", "asc").orderBy("nickname", "desc").cursorPage(1, initial.nextCursor);
+  if (unjoinedToken == nil || changedJoinKey == nil) { return fail(errors.New("joined cursor accepted a missing join or different column")); }
+  members.deleteByID(c.id)?;
+  const second = base.with("team.members").orderBy("Team.name", "asc").orderBy("nickname", "desc").cursorPage(2, initial.nextCursor)?;
+  if (len(second.items) != 2 || second.items[0].id != b.id || second.items[1].id != a.id || !second.hasMore) { return fail(errors.New("joined cursor missed a tie after deleting the boundary")); }
+  const loaded = second.items[0].team;
+  if (loaded == null || loaded.id != alpha.id || loaded.name != "Cursor Alpha" || !second.items[0].relationLoaded("team")) { return fail(errors.New("joined cursor interfered with eager loading")); }
+  const missing = byTeam.cursorPage(1, second.nextCursor)?;
+  const finalPage = byTeam.cursorPage(1, missing.nextCursor)?;
+  if (len(missing.items) != 1 || len(finalPage.items) != 1 || missing.items[0].id != e.id || finalPage.items[0].id != d.id || finalPage.hasMore) { return fail(errors.New("joined cursor lost rows without a related entity")); }
+  const transactionCursor = errors.New("joined cursor rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const insideMember = members.createValues(MemberValues { name: "Joined cursor transient", nickname: null, teamID: nullable<uint64>(alpha.id) })?;
+    const query = members.query().join("team").where("team.id", alpha.id).orderBy("team.id", "desc");
+    const inside = query.cursorPage(1, "")?;
+    const insideNext = query.cursorPage(1, inside.nextCursor)?;
+    if (len(inside.items) != 1 || len(insideNext.items) != 1 || inside.items[0].id != insideMember.id || insideNext.items[0].id != b.id || insideNext.hasMore) { return fail(errors.New("joined integer cursor escaped the transaction or rounded the key")); }
+    return fail(transactionCursor);
+  });
+  const rolledBack = members.query().where("name", "Joined cursor transient").count()?;
+  if (!errors.Is(failure, transactionCursor) || rolledBack != 0) { return fail(errors.New("joined cursor lost the transaction result")); }
+  members.deleteByID(a.id)?; members.deleteByID(b.id)?; members.deleteByID(d.id)?; members.deleteByID(e.id)?;
+  teams.deleteByID(alpha.id)?; teams.deleteByID(zulu.id)?;
+  return ok();
+}
+
+function verifyScalarCursors(records: NullableRecordRepository): Result<void> {
+  const older = new NullableRecord(); older.balance = nullable<int64>(-5); older.total = nullable<uint64>(9007199254740992); older.occurredAt = nullable<time.Time>(time.Unix(1700000000, 0).UTC());
+  const newer = new NullableRecord(); newer.balance = nullable<int64>(5); newer.total = nullable<uint64>(9007199254740993); newer.occurredAt = nullable<time.Time>(time.Unix(1700000001, 0).UTC());
+  const a = records.create(older)?; const b = records.create(newer)?; const c = records.create(new NullableRecord())?;
+  const base = records.query().whereIn("id", [a.id, b.id, c.id]);
+  const dates = base.orderBy("occurredAt", "asc"); const dateStart = dates.cursorPage(1, "")?;
+  const dateEnd = base.orderBy("occurred_at", "asc").cursorPage(2, dateStart.nextCursor)?;
+  if (len(dateEnd.items) != 2 || dateStart.items[0].id != a.id || dateEnd.items[0].id != b.id || dateEnd.items[1].id != c.id || dateEnd.hasMore) { return fail(errors.New("timestamp cursor lost an alias, value or NULL")); }
+  const balances = base.orderBy("balance", "desc"); const balanceStart = balances.cursorPage(1, "")?;
+  const balanceEnd = balances.cursorPage(2, balanceStart.nextCursor)?;
+  if (len(balanceEnd.items) != 2 || balanceStart.items[0].id != b.id || balanceEnd.items[0].id != a.id || balanceEnd.items[1].id != c.id) { return fail(errors.New("signed cursor lost numerical order")); }
+  const totals = base.orderBy("total", "asc"); const totalStart = totals.cursorPage(1, "")?;
+  const totalEnd = totals.cursorPage(2, totalStart.nextCursor)?;
+  if (len(totalEnd.items) != 2 || totalStart.items[0].id != a.id || totalEnd.items[0].id != b.id || totalEnd.items[1].id != c.id) { return fail(errors.New("unsigned cursor rounded its boundary")); }
+  const [_, unsupportedSort] = base.orderBy("payload", "asc").cursorPage(1, "");
+  if (unsupportedSort == nil) { return fail(errors.New("cursor accepted a binary sort key")); }
+  records.deleteByID(a.id)?; records.deleteByID(b.id)?; records.deleteByID(c.id)?;
+  return ok();
+}
+
+function verifyCompositeCursors(records: NullableRecordRepository): Result<void> {
+  const firstTie = new NullableRecord(); firstTie.balance = nullable<int64>(10); firstTie.title = nullable<bstring>("same");
+  const secondTie = new NullableRecord(); secondTie.balance = nullable<int64>(10); secondTie.title = nullable<bstring>("same");
+  const leading = new NullableRecord(); leading.balance = nullable<int64>(10); leading.title = nullable<bstring>("alpha");
+  const nullTitle = new NullableRecord(); nullTitle.balance = nullable<int64>(10);
+  const lower = new NullableRecord(); lower.balance = nullable<int64>(9); lower.title = nullable<bstring>("last");
+  const nullBalance = new NullableRecord(); nullBalance.title = nullable<bstring>("first");
+  const a = records.create(firstTie)?; const b = records.create(secondTie)?; const c = records.create(leading)?;
+  const d = records.create(nullTitle)?; const e = records.create(lower)?; const f = records.create(nullBalance)?;
+  const g = records.create(new NullableRecord())?; const h = records.create(new NullableRecord())?;
+  const base = records.query().whereIn("id", [a.id, b.id, c.id, d.id, e.id, f.id, g.id, h.id]);
+  const ordered = base.orderBy("balance", "desc").orderBy("title", "asc");
+  const implicit = ordered.cursorPage(2, "")?;
+  const implicitNext = ordered.cursorPage(2, implicit.nextCursor)?;
+  if (len(implicit.items) != 2 || len(implicitNext.items) != 2 || implicit.items[0].id != c.id || implicit.items[1].id != a.id || implicitNext.items[0].id != b.id || implicitNext.items[1].id != d.id) { return fail(errors.New("implicit ID did not follow the last sort direction")); }
+  const explicit = ordered.orderBy("id", "desc");
+  const page = explicit.cursorPage(2, "")?;
+  if (len(page.items) != 2 || page.items[0].id != c.id || page.items[1].id != b.id || !page.hasMore) { return fail(errors.New("mixed sort did not use the explicit ID direction")); }
+  const [_, changedDirection] = base.orderBy("balance", "asc").orderBy("title", "asc").orderBy("id", "desc").cursorPage(2, page.nextCursor);
+  const [_, changedColumns] = base.orderBy("title", "asc").orderBy("balance", "desc").orderBy("id", "desc").cursorPage(2, page.nextCursor);
+  const [_, changedID] = ordered.cursorPage(2, page.nextCursor);
+  const [_, repeatedColumn] = base.orderBy("createdAt", "asc").orderBy("created_at", "desc").cursorPage(2, "");
+  const [_, earlyID] = base.orderBy("id", "desc").orderBy("title", "asc").cursorPage(2, "");
+  if (changedDirection == nil || changedColumns == nil || changedID == nil || repeatedColumn == nil || earlyID == nil) { return fail(errors.New("composite cursor accepted a different or invalid sort order")); }
+  records.deleteByID(b.id)?;
+  const afterDelete = explicit.cursorPage(2, page.nextCursor)?;
+  const afterNullTitle = explicit.cursorPage(2, afterDelete.nextCursor)?;
+  const afterNullBalance = explicit.cursorPage(1, afterNullTitle.nextCursor)?;
+  const last = explicit.cursorPage(2, afterNullBalance.nextCursor)?;
+  if (len(afterDelete.items) != 2 || len(afterNullTitle.items) != 2 || len(afterNullBalance.items) != 1 || len(last.items) != 1) { return fail(errors.New("composite cursor repeated or skipped a row")); }
+  if (afterDelete.items[0].id != a.id || afterDelete.items[1].id != d.id || afterNullTitle.items[0].id != e.id || afterNullTitle.items[1].id != f.id || afterNullBalance.items[0].id != h.id || last.items[0].id != g.id || last.hasMore || last.nextCursor != "") { return fail(errors.New("mixed sort mishandled a deleted boundary or a NULL prefix")); }
+  records.deleteByID(a.id)?; records.deleteByID(c.id)?; records.deleteByID(d.id)?; records.deleteByID(e.id)?;
+  records.deleteByID(f.id)?; records.deleteByID(g.id)?; records.deleteByID(h.id)?;
+  return ok();
+}

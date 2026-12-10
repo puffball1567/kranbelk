@@ -1,0 +1,19 @@
+import go os from "os";
+import go strings from "strings";
+
+export function applySubmissionRetention(execute: (statement: bstring) => Result<void>): Result<void> {
+  const migration = os.ReadFile("resources/sql/report_submissions_retention.sql")?;
+  // This fixture runs the two fixed migration statements separately so each
+  // driver can keep its default settings for multi-statement execution.
+  for (const part of strings.Split(bstring(migration), ";")) {
+    const statement = strings.TrimSpace(part);
+    if (statement != "") { execute(statement)?; }
+  }
+  return ok();
+}
+
+export function seedLegacySubmission(execute: (statement: bstring) => Result<void>): Result<void> {
+  execute("INSERT INTO workflow_reports (id, owner_id, title, recipient) VALUES (10000, 'alice', 'private-legacy-report', 'private-alice@example.test')")?;
+  execute("INSERT INTO workflow_report_audits (id, report_id, title) VALUES (10000, 10000, 'private-legacy-report')")?;
+  return execute("INSERT INTO workflow_report_submissions (owner_id, operation_key, title, report_id) VALUES ('alice', 'private-legacy-submission', 'private-legacy-report', 10000)");
+}

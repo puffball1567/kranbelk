@@ -1,0 +1,84 @@
+import { Context, createApplication, defaultCORSOptions, defaultOriginProtectionOptions, defaultSecurityHeadersOptions, defaultHSTSOptions, defaultRuntimeOptions } from "../../kranbelk";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go signal from "os/signal";
+import go syscall from "syscall";
+import go time from "time";
+
+function run(): Result<void> {
+  const app = createApplication();
+  // Public/ingress authorities, including the explicit local development port.
+  app.allowedHosts(["example.com", "127.0.0.1:8080", "localhost:8080"])?;
+  // Behind a proxy, replace nil with its exact IP addresses or CIDR ranges.
+  app.trustedProxies(nil)?;
+  app.requestIDs(false);
+  app.securityHeaders(defaultSecurityHeadersOptions())?;
+  // Opt-in HSTS: direct TLS only. Set its separate trustedProxies for TLS termination.
+  app.hsts(defaultHSTSOptions())?;
+  const api = app.group("/api");
+  let cors = defaultCORSOptions(["https://web.example"]);
+  cors.maxAge = 10 * time.Minute;
+  api.cors(cors)?;
+  // Include each actual trusted frontend/own origin; never derive this from Host.
+  api.originProtection(defaultOriginProtectionOptions(["https://web.example"]))?;
+  api.get("/items", (context: Context): void => {
+    context.json(200, { items: ["Kinmokusei"], clientIP: context.clientIP() });
+  });
+  api.post("/items", (context: Context): void => { context.status(201); });
+  // Group middleware runs only after a route matches, including OPTIONS.
+  api.options("/items", (context: Context): void => { context.status(204); });
+  app.get("/host-check/", (context: Context): void => { context.status(204); });
+  if (os.Getenv("KRANBELK_EXAMPLE_TEST") == "1") {
+    const canonicalClient = app.testClient().forHost("EXAMPLE.COM.")?;
+    const canonical = canonicalClient.get("/host-check")?;
+    if (canonical.status() != 301 || canonical.header("Location") != "http://example.com/host-check/") { return fail(fmt.Errorf("allowed host redirect failed")); }
+    const deniedClient = app.testClient().forHost("evil.example")?;
+    const badHost = deniedClient.get("/host-check")?;
+    if (badHost.status() != 400 || badHost.body() != "{\"error\":\"host_forbidden\"}" || badHost.header("Cache-Control") != "no-store" || badHost.header("Location") != "") {
+      return fail(fmt.Errorf("untrusted host reached router redirect"));
+    }
+    const headers = makeMap[bstring, bstring]();
+    headers["Origin"] = "https://web.example";
+    headers["Access-Control-Request-Method"] = "GET";
+    headers["Access-Control-Request-Headers"] = "authorization";
+    const response = app.testClient().request("OPTIONS", "/api/items", "", headers)?;
+    if (response.status() != 204 || response.header("Access-Control-Allow-Origin") != "https://web.example" || response.header("Access-Control-Max-Age") != "600" || response.header("X-Content-Type-Options") != "nosniff" || response.header("Strict-Transport-Security") != "") {
+      return fail(fmt.Errorf("unexpected preflight response"));
+    }
+    headers["Origin"] = "https://denied.example";
+    const denied = app.testClient().request("GET", "/api/items", "", headers)?;
+    if (denied.status() != 403) { return fail(fmt.Errorf("untrusted origin was accepted")); }
+    headers["Origin"] = "https://web.example"; headers["X-Forwarded-Proto"] = "https";
+    const spoofed = app.testClient().request("GET", "/api/items", "", headers)?;
+    if (spoofed.status() != 200 || spoofed.header("Strict-Transport-Security") != "") { return fail(fmt.Errorf("HTTP forwarded scheme was trusted implicitly")); }
+    headers["Sec-Fetch-Site"] = "cross-site";
+    const trusted = app.testClient().request("POST", "/api/items", "", headers)?;
+    if (trusted.status() != 201) { return fail(fmt.Errorf("explicit trusted frontend was refused")); }
+    const external = makeMap[bstring, bstring]();
+    external["Sec-Fetch-Site"] = "cross-site";
+    external["X-Forwarded-Host"] = "web.example";
+    const refused = app.testClient().request("POST", "/api/items", "", external)?;
+    if (refused.status() != 403 || refused.body() != "{\"error\":\"origin_forbidden\"}" || refused.header("Cache-Control") != "no-store") {
+      return fail(fmt.Errorf("origin protection did not refuse an unverified sender"));
+    }
+    const legacy = makeMap[bstring, bstring]();
+    legacy["Referer"] = "https://web.example/forms/new?source=demo";
+    const fallback = app.testClient().request("POST", "/api/items", "", legacy)?;
+    if (fallback.status() != 201) { return fail(fmt.Errorf("trusted Referer fallback failed")); }
+    const missing = app.testClient().request("POST", "/api/items", "", nil)?;
+    if (missing.status() != 403) { return fail(fmt.Errorf("missing origin evidence was trusted implicitly")); }
+    fmt.Println("kranbelk HTTP policy integration ok");
+    return ok();
+  }
+  const options = defaultRuntimeOptions();
+  const server = app.server(options.server)?;
+  const [context, stop] = signal.NotifyContext(contextpkg.Background(), os.Interrupt, syscall.SIGTERM);
+  defer stop();
+  return server.runUntil(context, options.shutdownGrace);
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

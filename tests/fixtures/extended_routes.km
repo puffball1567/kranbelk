@@ -1,0 +1,19 @@
+import { Application, Context } from "kranbelk";
+import { HomeController } from "./controllers/home_controller";
+import go os from "os";
+
+export function registerRoutes(app: Application): void {
+  const scenario = os.Getenv("KRANBELK_SMOKE_SCENARIO");
+  app.get("/aaa", (context: Context): void => { context.text(200, "additional route"); });
+  app.get("/missing", (context: Context): void => { context.text(200, "a real application route"); });
+  app.post("/api/items", (context: Context): void => { context.json(201, { status: "created" }); });
+  if (scenario != "missing-home") {
+    const home = new HomeController();
+    app.get("/", home.index);
+  }
+  if (scenario == "wrong-health-method") {
+    app.post("/health", (context: Context): void => { context.json(200, { status: "ok" }); });
+  } else if (scenario != "missing-health") {
+    app.get("/health", (context: Context): void => { context.json(200, { status: "ok" }); });
+  }
+}

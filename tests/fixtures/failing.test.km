@@ -1,0 +1,9 @@
+import { Suite, expectEqual, runSuiteAndExit } from "vasest";
+
+function main(): void {
+  runSuiteAndExit("intentional failure", (suite: Suite): void => {
+    suite.test("must fail", (): void => {
+      expectEqual(1, 2);
+    });
+  });
+}

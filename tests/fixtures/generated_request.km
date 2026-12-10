@@ -1,0 +1,67 @@
+import { Context, createApplication, validatedJSONRequest, validatedQueryRequest } from "kranbelk";
+import { CreateRequest, inputCreateRequest } from "../app/requests/reports/create_request";
+import { CountersRequest, inputCountersRequest } from "../app/requests/counters_request";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+function run(): Result<void> {
+  const app = createApplication();
+  app.limitBody(512)?;
+  let ruleCalls = 0; let handled = 0;
+  const input = inputCreateRequest();
+  const rules = (context: Context, value: CreateRequest): Result<bstring[]> => {
+    ruleCalls++;
+    if (len(value.title) == 0) { return ok(["title_required"]); }
+    if (value.count < 0) { return ok(["count_nonnegative"]); }
+    return ok([]);
+  };
+  const accepted = (context: Context, value: CreateRequest): Result<void> => {
+    handled++;
+    context.json(200, value);
+    return ok();
+  };
+  const handler = validatedJSONRequest<CreateRequest, bstring>(input, rules, accepted)?;
+  app.postResult("/reports", handler);
+  const wrongSource = validatedQueryRequest<CreateRequest, bstring>(input, rules, accepted)?;
+  app.getResult("/wrong-source", wrongSource);
+  const counters = validatedJSONRequest<CountersRequest, bstring>(inputCountersRequest(),
+    (context: Context, value: CountersRequest): Result<bstring[]> => { return ok([]); },
+    (context: Context, value: CountersRequest): Result<void> => { context.json(200, value); return ok(); })?;
+  app.postResult("/counters", counters);
+  const client = app.testClient();
+  const valid = client.postJSON("/reports", "{\"title\":\"Alice\",\"count\":7,\"total\":-9223372036854775808,\"id\":18446744073709551615,\"score\":2.5,\"active\":true}")?;
+  if (valid.status() != 200 || !strings.Contains(valid.body(), "\"title\":\"Alice\"") || !strings.Contains(valid.body(), "\"total\":-9223372036854775808") || !strings.Contains(valid.body(), "\"id\":18446744073709551615") || !strings.Contains(valid.body(), "\"score\":2.5") || !strings.Contains(valid.body(), "\"active\":true")) {
+    return fail(errors.New("generated request lost scalar types or values"));
+  }
+  const fresh = client.postJSON("/reports", "{\"title\":\"Bob\"}")?;
+  if (fresh.status() != 200 || !strings.Contains(fresh.body(), "\"count\":0") || !strings.Contains(fresh.body(), "\"total\":0") || !strings.Contains(fresh.body(), "\"id\":0") || !strings.Contains(fresh.body(), "\"active\":false") || strings.Contains(fresh.body(), "Alice")) {
+    return fail(errors.New("request raw storage was shared between calls"));
+  }
+  const exact = client.postJSON("/reports", "{\"title\":\"  keep spaces  \"}")?;
+  if (exact.status() != 200 || !strings.Contains(exact.body(), "  keep spaces  ")) { return fail(errors.New("request generator silently normalized input")); }
+  for (const body of ["{", "[]", "{\"title\":\"private-title\",\"owner\":\"private-owner\"}", "{\"title\":\"x\"} {}", "{\"title\":\"x\",\"count\":\"7\"}", "{\"title\":\"x\",\"count\":1.5}", "{\"title\":\"x\",\"id\":-1}", "{\"title\":\"x\",\"id\":18446744073709551616}", "{\"title\":\"x\",\"total\":9223372036854775808}", "{\"title\":\"x\",\"active\":\"true\"}", "{\"title\":\"x\",\"score\":true}"]) {
+    const response = client.postJSON("/reports", body)?;
+    if (response.status() != 400 || strings.Contains(response.body(), "private-")) { return fail(errors.New("strict generated request accepted invalid transport data")); }
+  }
+  const tooLarge = client.postJSON("/reports", "{\"title\":\"" + strings.Repeat("x", 600) + "\"}")?;
+  const sourceMismatch = client.get("/wrong-source?title=x")?;
+  if (tooLarge.status() != 413 || sourceMismatch.status() != 400 || ruleCalls != 3 || handled != 3) {
+    return fail(errors.New("invalid transport reached rules or handler"));
+  }
+  for (const body of ["{}", "{\"title\":\"x\",\"count\":-1}"]) {
+    const response = client.postJSON("/reports", body)?;
+    if (response.status() != 422) { return fail(errors.New("application rules were bypassed")); }
+  }
+  if (ruleCalls != 5 || handled != 3) { return fail(errors.New("invalid domain input reached handler")); }
+  const onlyNumbers = client.postJSON("/counters", "{\"count\":12}")?;
+  if (onlyNumbers.status() != 200 || !strings.Contains(onlyNumbers.body(), "\"count\":12")) { return fail(errors.New("request without text fields was not usable")); }
+  fmt.Println("kranbelk generated request integration ok");
+  return ok();
+}
+
+function main(): void {
+  const [err] = run();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

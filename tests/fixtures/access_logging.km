@@ -1,0 +1,54 @@
+import { configureLogging } from "../app/logging";
+import { Context, createApplication } from "kranbelk";
+import go bytes from "bytes";
+import go encoding from "encoding/json";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+import go strings from "strings";
+
+function check(): Result<void> {
+  const app = createApplication();
+  app.requestIDs(false);
+  let output = bytes.Buffer {};
+  configureLogging(app, &output)?;
+  app.getNamed("users.show", "/users/:id", (context: Context): void => { context.text(200, "ok"); })?;
+  app.getNamedResult("users.error", "/error", (context: Context): Result<void> => { return fail(errors.New("private-business-error")); })?;
+  const client = app.testClient();
+  const success = client.get("/users/private-user?token=private-query")?;
+  const failure = client.get("/error")?;
+  const missing = client.get("/private-missing")?;
+  const records = strings.Split(strings.TrimSpace(output.String()), "\n");
+  if (len(records) != 3 || strings.Contains(output.String(), "private-")) {
+    return fail(errors.New("access logs leaked data or recorded the wrong request count"));
+  }
+  const statuses = ["200", "500", "404"];
+  const levels = ["\"INFO\"", "\"ERROR\"", "\"WARN\""];
+  const routes = ["\"/users/:id\"", "\"/error\"", "\"\""];
+  const routeNames = ["\"users.show\"", "\"users.error\"", "\"\""];
+  const responses = [success, failure, missing];
+  for (let index = 0; index < len(records); index++) {
+    let record = makeMap[bstring, encoding.RawMessage]();
+    const decodeError = encoding.Unmarshal(bytes.NewBufferString(records[index]).Bytes(), &record);
+    if (decodeError != nil) { return fail(decodeError); }
+    let fields = makeMap[bstring, encoding.RawMessage]();
+    const fieldsError = encoding.Unmarshal(record["fields"], &fields);
+    if (fieldsError != nil) { return fail(fieldsError); }
+    const expectedID = encoding.Marshal(responses[index].header("X-Request-ID"))?;
+    if (bstring(fields["status"]) != statuses[index] || bstring(record["level"]) != levels[index] || bstring(fields["route"]) != routes[index] || bstring(fields["route_name"]) != routeNames[index] || responses[index].header("X-Request-ID") == "" || bstring(fields["request_id"]) != bstring(expectedID)) {
+      return fail(errors.New("structured access log did not match the completed response"));
+    }
+    if (index == 1 && bstring(fields["error_count"]) != "1") { return fail(errors.New("Result error count was not logged")); }
+  }
+  const [nilWriterError] = configureLogging(app, nil);
+  if (nilWriterError == nil) { return fail(errors.New("nil log writer was accepted")); }
+  const [nilAppError] = configureLogging(null, &output);
+  if (nilAppError == nil) { return fail(errors.New("nil log application was accepted")); }
+  return ok();
+}
+
+function main(): void {
+  const [err] = check();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err); os.Exit(1); }
+  fmt.Println("structured access logging integration ok");
+}

@@ -1,0 +1,66 @@
+import { IdempotencyRequest, IdempotencyStore, IdempotencyTransaction, idempotencyConflict, runIdempotent } from "../../kranbelk";
+import go errors from "errors";
+import go fmt from "fmt";
+import go os from "os";
+
+class SavedUser {
+  constructor(public id: uint64, public name: string) {}
+}
+struct QuotedPrice { public amount: int; public currency: string; }
+
+function run(): Result<void> {
+  let saved: SavedUser | null = null;
+  let canonical = b"";
+  let writes = 0;
+  const transaction = IdempotencyTransaction {
+    run: (work: () => Result<void>): Result<void> => { return work(); },
+    committed: (failure: error): boolean => { return false; },
+  };
+  const users = IdempotencyStore<SavedUser> {
+    operation: "users.create",
+    claim: (subject: bstring, key: bstring, input: bstring): Result<boolean> => {
+      if (saved == null) { return ok(true); }
+      if (canonical != input) { return fail(idempotencyConflict()); }
+      return ok(false);
+    },
+    load: (subject: bstring, key: bstring): Result<SavedUser> => {
+      const existing = saved;
+      if (existing == null) { return fail(errors.New("receipt is unavailable")); }
+      return ok(new SavedUser(existing.id, existing.name));
+    },
+    complete: (subject: bstring, key: bstring, value: SavedUser): Result<void> => {
+      saved = new SavedUser(value.id, value.name);
+      canonical = "Alice";
+      return ok();
+    },
+  };
+  let request = IdempotencyRequest { operation: "users.create", subject: "alice", key: "opaque-user-operation", input: "Alice" };
+  const work = (): Result<SavedUser> => { writes++; return ok(new SavedUser(42, "Alice")); };
+  const first = runIdempotent<SavedUser>(request, users, transaction, work)?;
+  if (first.replayed || first.value.id != 42 || first.afterCommitError != nil) { return fail(errors.New("typed creation result was lost")); }
+  first.value.name = "Changed by caller";
+  const replay = runIdempotent<SavedUser>(request, users, transaction, work)?;
+  if (!replay.replayed || replay.value.name != "Alice" || writes != 1) { return fail(errors.New("class receipt replay repeated work or shared mutable storage")); }
+  request.input = "Bob";
+  const [_, conflict] = runIdempotent<SavedUser>(request, users, transaction, work);
+  if (!errors.Is(conflict, idempotencyConflict()) || writes != 1) { return fail(errors.New("typed conflict executed business work")); }
+
+  const prices = IdempotencyStore<QuotedPrice> {
+    operation: "prices.quote",
+    claim: (subject: bstring, key: bstring, input: bstring): Result<boolean> => {
+      return ok(false);
+    },
+    load: (subject: bstring, key: bstring): Result<QuotedPrice> => { return ok(QuotedPrice { amount: 0, currency: "JPY" }); },
+    complete: (subject: bstring, key: bstring, value: QuotedPrice): Result<void> => { return fail(errors.New("replay completed again")); },
+  };
+  const quote = runIdempotent<QuotedPrice>(IdempotencyRequest {
+    operation: "prices.quote", subject: "alice", key: "opaque-price-operation", input: "JPY",
+  }, prices, transaction, (): Result<QuotedPrice> => { return fail(errors.New("replay executed quote work")); })?;
+  if (!quote.replayed || quote.value.amount != 0 || quote.value.currency != "JPY") { return fail(errors.New("value struct receipt was lost")); }
+  fmt.Println("kranbelk typed idempotency integration ok");
+  return ok();
+}
+function main(): void {
+  const [failure] = run();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure); os.Exit(1); }
+}

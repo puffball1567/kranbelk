@@ -1,0 +1,106 @@
+import { TimeSource, CacheStore, CacheRead } from "github.com/puffball1567/kranbelk";
+import go contextpkg from "context";
+import go errors from "errors";
+import { createRedisClient } from "github.com/puffball1567/kranbelk/adapters/redis-client";
+import go redis from "github.com/redis/go-redis/v9";
+import go regexp from "regexp";
+import go strconv from "strconv";
+import go strings from "strings";
+import go sync from "sync";
+import go time from "time";
+
+const namespacePattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9._-]{0,127}$");
+const prefixPattern = regexp.MustCompile("^[A-Za-z][A-Za-z0-9._:-]{0,127}$");
+const controlPattern = regexp.MustCompile("[[:cntrl:]]");
+const recordPrefix = "kranbelk.cache.v1:";
+// Bound the returned value before GET can transfer an oversized entry to the client.
+const readScript = "if redis.call('STRLEN',KEYS[1]) > 65580 then return redis.error_reply('cache entry exceeds its size limit') end return redis.call('GET',KEYS[1])";
+export struct RedisCacheOptions {
+  public url: bstring;
+  public prefix: bstring;
+  public allowInsecureTransport: boolean;
+}
+export function defaultRedisCacheOptions(url: bstring, prefix: bstring): RedisCacheOptions { return RedisCacheOptions { url: url, prefix: prefix, allowInsecureTransport: false }; }
+function validateKey(namespace: bstring, key: bstring): Result<void> {
+  if (!namespacePattern.MatchString(namespace) || len(key) < 1 || len(key) > 512 || strings.TrimSpace(key) != key || controlPattern.MatchString(key)) { return fail(errors.New("Redis cache requires a valid namespace and bounded key without surrounding whitespace or control characters")); }
+  return ok();
+}
+export class RedisCacheStore {
+  private client: *redis.Client;
+  private prefix: bstring;
+  private clock: () => time.Time;
+  private mutex: sync.RWMutex;
+  private closed: boolean;
+  constructor(client: *redis.Client, prefix: bstring, clock: () => time.Time) { this.client = client; this.prefix = prefix; this.clock = clock; }
+  public function adapter(): CacheStore { return CacheStore {
+    get: (context: contextpkg.Context, namespace: bstring, key: bstring): Result<CacheRead | null> => { const value = this.get(context, namespace, key)?; return ok(value); }, put: this.put, remove: this.remove,
+  }; }
+  private function active(context: contextpkg.Context): Result<void> {
+    if (inspectNil(context)) { return fail(errors.New("Redis cache context must not be nil")); }
+    const canceled = context.Err(); if (canceled != nil) { return fail(canceled); }
+    if (this.closed) { return fail(errors.New("Redis cache is closed")); }
+    return ok();
+  }
+  private function finish(context: contextpkg.Context, failure: error): Result<void> {
+    const canceled = context.Err(); if (canceled != nil) { return fail(errors.Join(canceled, failure)); }
+    if (failure != nil) { return fail(failure); }
+    return ok();
+  }
+  private function key(namespace: bstring, key: bstring): bstring { return "kranbelk.cache.v1:" + strconv.Itoa(len(this.prefix)) + ":" + this.prefix + ":" + strconv.Itoa(len(namespace)) + ":" + namespace + key; }
+  private function now(ttl: time.Duration): Result<int64> {
+    const at = this.clock();
+    if (at.Before(time.Unix(0, 0)) || at.After(time.Unix(0, 9223372036854775807))) { return fail(errors.New("Redis cache clock is outside the nanosecond range")); }
+    const now = at.UnixNano(); if (int64(ttl) > 9223372036854775807 - now) { return fail(errors.New("Redis cache expiry overflows the nanosecond range")); }
+    return ok(now);
+  }
+  public function configure(context: contextpkg.Context): Result<void> {
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    return this.finish(context, this.client.Ping(context).Err());
+  }
+  public function get(context: contextpkg.Context, namespace: bstring, key: bstring): Result<CacheRead> {
+    validateKey(namespace, key)?;
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    const [payload, failure] = this.client.EvalRO(context, readScript, [this.key(namespace, key)]).Text();
+    if (errors.Is(failure, redis.Nil)) { this.finish(context, nil)?; return ok(new CacheRead("", false)); }
+    this.finish(context, failure)?;
+    if (!strings.HasPrefix(payload, recordPrefix)) { return fail(errors.New("Redis cache returned an invalid record")); }
+    const parts = strings.SplitN(strings.TrimPrefix(payload, recordPrefix), "\n", 2);
+    if (len(parts) != 2 || len(parts[1]) > 65536) { return fail(errors.New("Redis cache returned an invalid record")); }
+    const [expires, invalid] = strconv.ParseInt(parts[0], 10, 64);
+    if (invalid != nil || expires <= 0 || strconv.FormatInt(expires, 10) != parts[0]) { return fail(errors.New("Redis cache returned an invalid expiry")); }
+    const now = this.now(0)?; this.finish(context, nil)?;
+    if (expires <= now) { return ok(new CacheRead("", false)); }
+    return ok(new CacheRead(parts[1], true));
+  }
+  public function put(context: contextpkg.Context, namespace: bstring, key: bstring, value: bstring, ttl: time.Duration): Result<void> {
+    validateKey(namespace, key)?;
+    if (len(value) > 65536 || ttl <= 0) { return fail(errors.New("Redis cache requires a value of at most 65536 bytes and a positive TTL")); }
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    const now = this.now(ttl)?; this.finish(context, nil)?;
+    const payload = recordPrefix + strconv.FormatInt(now + int64(ttl), 10) + "\n" + value;
+    // Ceiling milliseconds without converting the rounded result back to Duration.
+    let milliseconds = int64(ttl / time.Millisecond);
+    if (ttl % time.Millisecond != 0) { milliseconds++; }
+    const failure = this.client.Do(context, "SET", this.key(namespace, key), payload, "PX", milliseconds).Err();
+    return this.finish(context, failure);
+  }
+  public function remove(context: contextpkg.Context, namespace: bstring, key: bstring): Result<void> {
+    validateKey(namespace, key)?;
+    this.mutex.RLock(); defer this.mutex.RUnlock(); this.active(context)?;
+    return this.finish(context, this.client.Del(context, this.key(namespace, key)).Err());
+  }
+  // Own the client connection pool, but retain all server-side keys.
+  public function close(): Result<void> {
+    this.mutex.Lock(); defer this.mutex.Unlock();
+    if (this.closed) { return ok(); }
+    this.closed = true; const failure = this.client.Close();
+    if (failure != nil) { return fail(failure); }
+    return ok();
+  }
+}
+export function createRedisCacheStoreWithClock(options: RedisCacheOptions, clock: TimeSource | null): Result<RedisCacheStore> {
+  if (clock == null || !prefixPattern.MatchString(options.prefix)) { return fail(errors.New("Redis cache requires a clock and a bounded prefix")); }
+  const client = createRedisClient(options.url, options.allowInsecureTransport)?;
+  return ok(new RedisCacheStore(client, options.prefix, clock));
+}
+export function createRedisCacheStore(options: RedisCacheOptions): Result<RedisCacheStore> { return createRedisCacheStoreWithClock(options, (): time.Time => { return time.Now(); }); }

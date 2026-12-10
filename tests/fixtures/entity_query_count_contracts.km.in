@@ -1,0 +1,61 @@
+
+function verifyColumnCounts(records: NullableRecordRepository, teams: TeamRepository, members: MemberRepository, database: Database): Result<void> {
+  const a = new NullableRecord(); a.title = nullable<bstring>("Count 金木犀' OR 1=1 --"); a.enabled = nullable<boolean>(false); a.quantity = nullable<int>(0); a.balance = nullable<int64>(-3); a.total = nullable<uint64>(11); a.ratio = nullable<float64>(1.25); a.occurredAt = nullable<time.Time>(time.Unix(1700000000, 0).UTC()); let bytes: byte[] = [65, 0, 66]; a.payload = nullable<byte[]>(bytes); const insertedA = records.create(a)?;
+  const b = new NullableRecord(); b.title = nullable<bstring>("Count 金木犀' OR 1=1 --"); b.enabled = nullable<boolean>(false); b.quantity = nullable<int>(0); b.balance = nullable<int64>(-3); b.total = nullable<uint64>(11); b.ratio = nullable<float64>(1.25); b.occurredAt = nullable<time.Time>(time.Unix(1700000000, 0).UTC()); b.payload = nullable<byte[]>(bytes); const insertedB = records.create(b)?;
+  const c = new NullableRecord(); c.title = nullable<bstring>(""); c.enabled = nullable<boolean>(true); c.quantity = nullable<int>(2); c.balance = nullable<int64>(5); c.total = nullable<uint64>(12); c.ratio = nullable<float64>(2.5); let emptyBytes: byte[] = []; c.payload = nullable<byte[]>(emptyBytes); const insertedC = records.create(c)?;
+  const d = records.create(new NullableRecord())?;
+  const base = records.query().whereIn("id", [a.id, b.id, c.id, d.id]);
+  const rows = base.count()?; const titles = base.countNotNull("title")?; const names = base.countDistinct("title")?;
+  const quantities = base.countDistinct("quantity")?; const flags = base.countDistinct("enabled")?; const totals = base.countDistinct("total")?;
+  const balances = base.countDistinct("balance")?; const ratios = base.countDistinct("ratio")?;
+  const payloads = base.countNotNull("payload")?; const differentBytes = base.countDistinct("payload")?;
+  const times = base.countNotNull("occurred_at")?; const differentTimes = base.countDistinct("occurredAt")?;
+  if (rows != 4 || titles != 3 || names != 2 || quantities != 2 || flags != 2 || totals != 2 || balances != 2 || ratios != 2 || payloads != 3 || differentBytes != 2 || times != 2 || differentTimes != 1) { return fail(errors.New("column counts lost NULL, duplicate, empty or zero values")); }
+  const allNull = base.whereNull("title").countDistinct("title")?; const noRows = base.where("id", 0).countNotNull("id")?;
+  const ordered = base.orderBy("title", "desc").countDistinct("title")?;
+  const grouped = base.whereGroup((q) => q.where("quantity", 0).orWhere("enabled", true)).countDistinct("title")?;
+  if (allNull != 0 || noRows != 0 || ordered != 2 || grouped != 2) { return fail(errors.New("empty/ordered/grouped aggregate semantics failed")); }
+  const restored = base.findByID(a.id)?; const total = restored.total;
+  if (restored.id != a.id || restored.title == null || total == null || total.value != 11) { return fail(errors.New("aggregate projection contaminated later Entity reads")); }
+  const saved = records.save(restored)?;
+  const owner = teams.createValues(TeamValues { name: "Count owner" })?; const peer = teams.createValues(TeamValues { name: "Count peer" })?;
+  const first = members.createValues(MemberValues { name: "Count first", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const second = members.createValues(MemberValues { name: "Count second", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+  const third = members.createValues(MemberValues { name: "Count third", nickname: null, teamID: nullable<uint64>(peer.id) })?;
+  const orphan = members.createValues(MemberValues { name: "Count orphan", nickname: null, teamID: null })?;
+  const individuals = members.query().whereIn("id", [first.id, second.id, third.id, orphan.id]);
+  const linked = individuals.leftJoin("team").with("team.members");
+  const references = individuals.countNotNull("teamID")?; const owners = linked.orderBy("team.name", "desc").countDistinct("Team.id")?;
+  const ownerNames = linked.countDistinct("team.name")?; const linkedRows = linked.countNotNull("team.id")?;
+  const matching = linked.whereHas("team.members", (q) => q.where("name", first.name)).countDistinct("team.id")?;
+  if (references != 3 || owners != 2 || ownerNames != 2 || linkedRows != 3 || matching != 1) { return fail(errors.New("JOIN/with/EXISTS column counts failed")); }
+  const scoped = database.session(nil, database.context())?;
+  const restricted = new MemberRepository(scoped.Where("id = ?", first.id).Or("id = ?", orphan.id)); restricted.useDatabase(database)?;
+  const restrictedTotal = restricted.query().count()?; const restrictedValues = restricted.query().countNotNull("teamID")?;
+  const restrictedNull = restricted.query().where("name", orphan.name).countDistinct("teamID")?;
+  if (restrictedTotal != 2 || restrictedValues != 1 || restrictedNull != 0) { return fail(errors.New("ORM OR bypassed column-count restrictions")); }
+  const [_, wildcard] = base.countDistinct("*"); const [_, rawSQL] = base.countNotNull("COUNT(*)");
+  const [_, unknown] = base.where("id", 0).countDistinct("missing"); const [_, injection] = base.countDistinct("title;DROP TABLE users");
+  const [_, unjoined] = individuals.countDistinct("team.name"); const [_, relationField] = linked.countDistinct("team");
+  const [_, invalidOrder] = base.orderBy("missing", "asc").countDistinct("title");
+  const [_, invalidWith] = individuals.with("missing").countNotNull("id");
+  if (wildcard == nil || rawSQL == nil || unknown == nil || injection == nil || unjoined == nil || relationField == nil || invalidOrder == nil || invalidWith == nil) { return fail(errors.New("invalid aggregate field/order/association was ignored")); }
+  const transient = members.query().where("name", "Count transient"); const rollback = errors.New("column-count rollback");
+  const [failure] = database.transaction((): Result<void> => {
+    const temporary = members.createValues(MemberValues { name: "Count transient", nickname: null, teamID: nullable<uint64>(owner.id) })?;
+    const missing = members.createValues(MemberValues { name: "Count transient", nickname: null, teamID: null })?;
+    const inside = transient.countDistinct("teamID")?; const present = transient.countNotNull("teamID")?;
+    if (inside != 1 || present != 1) { return fail(errors.New("column count escaped live transaction")); }
+    return fail(rollback);
+  });
+  const after = transient.countDistinct("teamID")?;
+  if (!errors.Is(failure, rollback) || after != 0) { return fail(errors.New("aggregate query retained rolled-back transaction")); }
+  const [canceledContext, cancel] = contextpkg.WithCancel(database.context()); cancel();
+  const canceled = new MemberRepository(scoped.WithContext(canceledContext));
+  const [_, canceledError] = canceled.query().countDistinct("name");
+  if (!errors.Is(canceledError, contextpkg.Canceled)) { return fail(errors.New("column-count cancellation identity lost")); }
+  records.deleteByID(a.id)?; records.deleteByID(b.id)?; records.deleteByID(c.id)?; records.deleteByID(d.id)?;
+  members.deleteByID(first.id)?; members.deleteByID(second.id)?; members.deleteByID(third.id)?; members.deleteByID(orphan.id)?;
+  teams.deleteByID(owner.id)?; teams.deleteByID(peer.id)?;
+  return ok();
+}

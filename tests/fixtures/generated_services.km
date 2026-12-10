@@ -1,0 +1,46 @@
+import { createApplication, createKernel } from "kranbelk";
+import { configureProviders } from "../app/providers";
+import { UserControllerKey, provideUserController } from "../app/controllers/admin/user_controller";
+import { BillingServiceKey, provideBillingService } from "../app/services/billing_service";
+import go contextpkg from "context";
+import go fmt from "fmt";
+import go os from "os";
+import go time from "time";
+
+function check(): Result<void> {
+  const kernel = createKernel(createApplication());
+  configureProviders(kernel)?;
+  kernel.add(provideBillingService())?;
+  kernel.add(provideUserController())?;
+  const app = kernel.start(contextpkg.Background(), time.Second)?;
+  const services = kernel.services().resolver()?;
+  const first = services.get(BillingServiceKey)?;
+  const second = services.get(BillingServiceKey)?;
+  if (first != second) { return fail(fmt.Errorf("generated service is not a singleton")); }
+  const response = app.testClient().get("/")?;
+  if (response.status() != 200 || response.header("X-Content-Type-Options") != "nosniff" || response.header("X-Frame-Options") != "DENY" || response.header("Referrer-Policy") != "strict-origin-when-cross-origin") { return fail(fmt.Errorf("generated provider did not boot routes")); }
+  const firstScope = kernel.services().scope()?;
+  const secondScope = kernel.services().scope()?;
+  const firstController = firstScope.get(UserControllerKey)?;
+  const sameController = firstScope.get(UserControllerKey)?;
+  const secondController = secondScope.get(UserControllerKey)?;
+  if (firstController != sameController) {
+    return fail(fmt.Errorf("generated controller scope is incorrect"));
+  }
+  const [unscopedController, scopeError] = services.get(UserControllerKey);
+  if (scopeError == nil) { return fail(fmt.Errorf("generated controller resolved without a scope")); }
+  app.get("/generated-controller", secondController.index);
+  const controllerResponse = app.testClient().get("/generated-controller")?;
+  if (controllerResponse.status() != 200) { return fail(fmt.Errorf("generated controller failed")); }
+  firstScope.close();
+  secondScope.close();
+  kernel.shutdown(contextpkg.Background())?;
+  const [closedValue, closedError] = services.get(BillingServiceKey);
+  if (closedError == nil) { return fail(fmt.Errorf("stopped kernel resolved a service")); }
+  return ok();
+}
+
+function main(): void {
+  const [err] = check();
+  if (err != nil) { fmt.Fprintln(os.Stderr, err.Error()); os.Exit(1); }
+}

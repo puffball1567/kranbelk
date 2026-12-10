@@ -1,0 +1,10 @@
+import go os from "os";
+
+function main(): void {
+  const raw: bstring = "日本語";
+  const [text, decodeError] = string(raw);
+  if (decodeError != nil || text != "日本語") { os.Exit(1); }
+  const invalid: byte[] = [255];
+  const [_, invalidError] = string(bstring(invalid));
+  if (invalidError == nil) { os.Exit(2); }
+}

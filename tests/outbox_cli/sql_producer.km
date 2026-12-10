@@ -1,0 +1,29 @@
+import { createApplication, createKernel, defaultOutboxOptions, Job } from "kranbelk";
+import { createSQLJobOutbox } from "github.com/puffball1567/kranbelk/adapters/sql-outbox";
+import { configureDatabase, databaseKey } from "../app/database";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go time from "time";
+import go os from "os";
+import go fmt from "fmt";
+import go errors from "errors";
+
+function stage(): Result<void> {
+  if (len(os.Args) != 3) { return fail(errors.New("producer requires a name and payload")); }
+  const context = contextpkg.Background();
+  const kernel = createKernel(createApplication());
+  configureDatabase(kernel)?; const app = kernel.start(context, time.Second)?;
+  const services = kernel.services().resolver()?; const database = services.get(databaseKey)?;
+  const outbox = createSQLJobOutbox(database, "sqlite", defaultOutboxOptions())?;
+  outbox.configure(context)?;
+  let id: bstring = "";
+  database.withTransaction(context, nil, (transaction: *sql.Tx): Result<void> => {
+    const saved = outbox.stage(context, transaction, new Job(os.Args[1], os.Args[2]))?;
+    id = saved; return ok();
+  })?;
+  kernel.shutdown(context)?; fmt.Println(id); return ok();
+}
+function main(): void {
+  const [failure] = stage();
+  if (failure != nil) { fmt.Fprintln(os.Stderr, failure.Error()); os.Exit(1); }
+}

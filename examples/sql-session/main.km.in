@@ -1,0 +1,370 @@
+import { Context, Session, createApplication, createSessionManager, createCredentialSessions, defaultSessionOptions, AuthenticationOptions, PrincipalKey, SQLDatabase, SessionLifetime, authenticationRequired, openSQLDatabase } from "kranbelk";
+import { SQLSessionStore, createSQLSessionStore } from "github.com/puffball1567/kranbelk/adapters/sql-session";
+import go contextpkg from "context";
+import go sql from "database/sql";
+import go errors from "errors";
+import go fmt from "fmt";
+import go mysqldriver from "github.com/go-sql-driver/mysql";
+import go pgxstdlib from "github.com/jackc/pgx/v5/stdlib";
+import go os from "os";
+import go strings from "strings";
+import go sqliteDriver from "modernc.org/sqlite";
+import go time from "time";
+
+function main(): void {
+  const [runError] = run();
+  if (runError != nil) { fmt.Fprintln(os.Stderr, runError.Error()); os.Exit(1); }
+}
+
+function run(): Result<void> {
+  let backend = os.Getenv("KRANBELK_SQL_BACKEND");
+  if (backend == "") { backend = "sqlite"; }
+  let dsn = os.Getenv("KRANBELK_SQL_DSN");
+  let driver: bstring = "kranbelk-session-sqlite";
+  if (backend == "sqlite") {
+    dsn = os.Getenv("KRANBELK_SESSION_DB");
+    if (dsn == "") { return fail(errors.New("KRANBELK_SESSION_DB must be set")); }
+    let sqliteBackend = sqliteDriver.Driver {};
+    sql.Register(driver, &sqliteBackend);
+  } else if (backend == "postgres") {
+    driver = "kranbelk-session-postgres";
+    sql.Register(driver, pgxstdlib.GetDefaultDriver());
+  } else if (backend == "mariadb" || backend == "mysql") {
+    driver = "kranbelk-session-mysql";
+    sql.Register(driver, mysqldriver.MySQLDriver {});
+  } else { return fail(errors.New("unsupported SQL session backend")); }
+  if (dsn == "") { return fail(errors.New("KRANBELK_SQL_DSN must be set")); }
+  const context = contextpkg.Background();
+  const database = openSQLDatabase(context, driver, dsn)?;
+  const [exerciseError] = exercise(database, context, backend, driver, dsn);
+  const [closeError] = database.close();
+  if (exerciseError != nil) { return fail(exerciseError); }
+  if (closeError != nil) { return fail(closeError); }
+  return ok();
+}
+
+function applyMigration(pool: *sql.DB, context: contextpkg.Context, name: bstring): Result<void> {
+  const [contents, readError] = os.ReadFile(os.Getenv("KRANBELK_SESSION_MIGRATIONS") + "/" + name);
+  if (readError != nil) { return fail(readError); }
+  for (const statement of strings.Split(bstring(contents), ";")) {
+    const sqlText = strings.TrimSpace(statement);
+    if (sqlText == "") { continue; }
+    const [_, executeError] = pool.ExecContext(context, sqlText);
+    if (executeError != nil) { return fail(executeError); }
+  }
+  return ok();
+}
+
+function verifyCredentialBindings(first: SQLSessionStore, second: SQLSessionStore): Result<void> {
+  let version: bstring = "1";
+  let options = defaultSessionOptions();
+  options.cookieName = "sql-credential-check";
+  options.secure = false;
+  const manager = createSessionManager(options, first.adapter())?;
+  const otherManager = createSessionManager(options, second.adapter())?;
+  const readVersion = (context: contextpkg.Context, subject: bstring): Result<bstring> => { return ok(version); };
+  const binding = createCredentialSessions(manager, first.attributeAdapter(), readVersion)?;
+  const verifier = createCredentialSessions(otherManager, second.attributeAdapter(), readVersion)?;
+  const app = createApplication();
+  app.getResult("/bootstrap", (context: Context): Result<void> => { const session = manager.start(context, "")?; context.status(204); return ok(); });
+  app.postResult("/login", (context: Context): Result<void> => { const session = binding.rotate(context, "alice", version)?; context.status(204); return ok(); });
+  const guarded = app.group("/protected");
+  guarded.authenticate<Session>(PrincipalKey<Session> { name: "sql.bound" }, AuthenticationOptions { challenge: "Session" }, verifier.authenticate)?;
+  guarded.getResult("", (context: Context): Result<void> => { context.status(204); return ok(); });
+  const client = app.testClient();
+  const started = client.get("/bootstrap")?;
+  const loggedIn = client.request("POST", "/login", "", makeMap[bstring, bstring]())?;
+  const accepted = client.get("/protected")?;
+  version = "2";
+  const stale = client.get("/protected")?;
+  if (started.status() != 204 || loggedIn.status() != 204 || accepted.status() != 204 || stale.status() != 401) { return fail(errors.New("credential binding did not survive SQL connection boundaries or version changes")); }
+  return ok();
+}
+
+function verifySQLSubjectRevocation(first: SQLSessionStore, second: SQLSessionStore, context: contextpkg.Context): Result<void> {
+  const lifetime = SessionLifetime { idleTimeout: time.Minute, absoluteTimeout: time.Hour };
+  const one = first.create(context, "bulk/Alice", lifetime)?;
+  const two = second.create(context, "bulk/Alice", lifetime)?;
+  first.flashAdapter().put(context, one.id(), "notice", "private")?;
+  first.attributeAdapter().put(context, one.id(), "binding", "private")?;
+  const retainedSubjects: bstring[] = ["", "bulk/alice", "bulk/ALICE", "bulk/Café", "bulk/Cafe", "bulk/é", "bulk/é", "bulk/Alice/あ", "bulk/quote' OR 1=1 --"];
+  let retained: Session[] = [];
+  for (const subject of retainedSubjects) { const session = first.create(context, subject, lifetime)?; retained = append(retained, session); }
+  const removed = second.revocationAdapter().revokeSubject(context, "bulk/Alice")?;
+  const again = first.revokeSubject(context, "bulk/Alice")?;
+  if (removed != 2 || again != 0) { return fail(errors.New("SQL subject revocation lost count or idempotence")); }
+  for (const id of [one.id(), two.id()]) {
+    const [_, failure] = first.load(context, id);
+    if (!errors.Is(failure, authenticationRequired())) { return fail(errors.New("revoked SQL session survived")); }
+  }
+  const [_, flashFailure] = second.flashAdapter().take(context, one.id(), "notice");
+  const [_, attributeFailure] = second.attributeAdapter().get(context, one.id(), "binding");
+  if (!errors.Is(flashFailure, authenticationRequired()) || !errors.Is(attributeFailure, authenticationRequired())) { return fail(errors.New("revoked SQL metadata survived")); }
+  for (const session of retained) { const loaded = second.load(context, session.id())?; if (loaded.subject() != session.subject()) { return fail(errors.New("revocation touched another subject")); } }
+  for (const subject of ["bulk/Café", "bulk/é", "bulk/quote' OR 1=1 --"]) {
+    const count = first.revokeSubject(context, subject)?;
+    if (count != 1) { return fail(errors.New("SQL revocation used collation folding or unbound subject data")); }
+  }
+  const cafe = second.load(context, retained[4].id())?;
+  const composed = second.load(context, retained[6].id())?;
+  if (cafe.subject() != "bulk/Cafe" || composed.subject() != "bulk/é") { return fail(errors.New("accent/normalization distinction was lost")); }
+  for (let index = 0; index < 8; index++) { const session = first.create(context, "bulk/race", lifetime)?; }
+  const outcomes = goChannel[int64](8);
+  const revokeFirst = (): void => { const [count, failure] = first.revokeSubject(context, "bulk/race"); if (failure != nil) { outcomes <- -1; } else { outcomes <- count; } };
+  const revokeSecond = (): void => { const [count, failure] = second.revokeSubject(context, "bulk/race"); if (failure != nil) { outcomes <- -1; } else { outcomes <- count; } };
+  for (let index = 0; index < 4; index++) { go revokeFirst(); go revokeSecond(); }
+  let total: int64 = 0;
+  for (let index = 0; index < 8; index++) { const count = <-outcomes; if (count < 0) { return fail(errors.New("concurrent SQL session revocation failed")); } total += count; }
+  if (total != 8) { return fail(errors.New("concurrent SQL session revocation was not atomic")); }
+  const invalid: bstring[] = ["", " leading", "trailing ", strings.Repeat("x", 513)];
+  for (const subject of invalid) { const [_, failure] = first.revokeSubject(context, subject); if (failure == nil) { return fail(errors.New("invalid revocation subject was accepted")); } }
+  const [_, nilFailure] = first.revokeSubject(nil, "bulk/Alice");
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [_, canceledFailure] = first.revokeSubject(canceled, "bulk/Alice");
+  if (nilFailure == nil || !errors.Is(canceledFailure, contextpkg.Canceled)) { return fail(errors.New("SQL revocation context failure was lost")); }
+  const [_, emptyFailure] = second.load(context, retained[0].id());
+  if (emptyFailure != nil) { return fail(errors.New("anonymous SQL session was revoked")); }
+  return ok();
+}
+function verifySQLiteSubjectCollation(driver: bstring): Result<void> {
+  const context = contextpkg.Background();
+  const database = openSQLDatabase(context, driver, ":memory:")?;
+  const pool = database.native()?; pool.SetMaxOpenConns(1);
+  const [_, invalid] = pool.Exec("CREATE TABLE kranbelk_sessions (id TEXT PRIMARY KEY, subject TEXT COLLATE NOCASE NOT NULL, csrf_token TEXT NOT NULL, created_ns BIGINT NOT NULL, expires_ns BIGINT NOT NULL, absolute_ns BIGINT NOT NULL, idle_ns BIGINT NOT NULL)");
+  if (invalid != nil) { return fail(invalid); }
+  const store = createSQLSessionStore(database, "sqlite")?;
+  const lifetime = SessionLifetime { idleTimeout: time.Minute, absoluteTimeout: time.Hour };
+  const one = store.create(context, "Alice", lifetime)?; const other = store.create(context, "alice", lifetime)?;
+  const removed = store.revokeSubject(context, "Alice")?;
+  const retained = store.load(context, other.id())?;
+  if (removed != 1 || retained.subject() != "alice") { return fail(errors.New("SQLite NOCASE column revoked a distinct subject")); }
+  return database.close();
+}
+
+function verifySQLPruneBatch(first: SQLSessionStore, second: SQLSessionStore, database: SQLDatabase, context: contextpkg.Context, backend: bstring): Result<void> {
+  const active = first.create(context, "prune/active", SessionLifetime { idleTimeout: time.Hour, absoluteTimeout: time.Hour })?;
+  let expired: Session[] = [];
+  for (let index = 0; index < 6; index++) { const session = first.create(context, "prune/expired", SessionLifetime { idleTimeout: time.Nanosecond, absoluteTimeout: time.Nanosecond })?; expired = append(expired, session); }
+  const pool = database.native()?; let marker: bstring = "?"; if (backend == "postgres") { marker = "$1"; }
+  const [_, corrupt] = pool.ExecContext(context, "UPDATE kranbelk_sessions SET flash_json='{',attributes_json='{' WHERE id=" + marker, expired[0].id());
+  if (corrupt != nil) { return fail(corrupt); }
+  for (const limit of [0, -1, 1001]) { const [_, failure] = first.pruneBatch(context, limit); if (failure == nil) { return fail(errors.New("invalid prune batch limit accepted")); } }
+  const [_, nilFailure] = first.pruneBatch(nil, 2);
+  const [canceled, cancel] = contextpkg.WithCancel(context); cancel();
+  const [_, canceledFailure] = first.pruneBatch(canceled, 2);
+  if (nilFailure == nil || !errors.Is(canceledFailure, contextpkg.Canceled)) { return fail(errors.New("prune batch context failure was lost")); }
+  const one = first.pruneBatch(context, 2)?; const two = second.pruneBatch(context, 2)?; const three = first.pruneBatch(context, 2)?; const empty = second.pruneBatch(context, 2)?;
+  if (one != 2 || two != 2 || three != 2 || empty != 0) { return fail(errors.New("SQL prune batch was not bounded/idempotent")); }
+  const retained = second.load(context, active.id())?; if (retained.subject() != "prune/active") { return fail(errors.New("batch pruning removed an active session")); }
+  const absolute = first.create(context, "prune/absolute", SessionLifetime { idleTimeout: time.Hour, absoluteTimeout: time.Hour })?;
+  const [_, forced] = pool.ExecContext(context, "UPDATE kranbelk_sessions SET absolute_ns=1 WHERE id=" + marker, absolute.id()); if (forced != nil) { return fail(forced); }
+  const maximum = second.pruneBatch(context, 1000)?; if (maximum != 1) { return fail(errors.New("maximum batch/absolute expiry was not supported")); }
+  for (let index = 0; index < 32; index++) { const session = first.create(context, "prune/race", SessionLifetime { idleTimeout: time.Nanosecond, absoluteTimeout: time.Nanosecond })?; }
+  const outcomes = goChannel[int64](8);
+  const pruneFirst = (): void => { const [removed, failure] = first.pruneBatch(context, 3); if (failure != nil) { fmt.Fprintln(os.Stderr, failure); outcomes <- -1; } else { outcomes <- removed; } };
+  const pruneSecond = (): void => { const [removed, failure] = second.pruneBatch(context, 3); if (failure != nil) { fmt.Fprintln(os.Stderr, failure); outcomes <- -1; } else { outcomes <- removed; } };
+  for (let index = 0; index < 4; index++) { go pruneFirst(); go pruneSecond(); }
+  let total: int64 = 0;
+  for (let index = 0; index < 8; index++) { const removed = <-outcomes; if (removed < 0 || removed > 3) { return fail(errors.New("concurrent prune failed or exceeded its limit")); } total += removed; }
+  for (let index = 0; index < 33; index++) { const removed = first.pruneBatch(context, 3)?; if (removed < 0 || removed > 3) { return fail(errors.New("prune exceeded its deletion limit")); } total += removed; if (removed == 0) { break; } }
+  if (total != 32) { return fail(errors.New("concurrent prune lost or double-counted expired rows")); }
+  const stillActive = first.load(context, active.id())?; if (stillActive.subject() != "prune/active") { return fail(errors.New("concurrent prune removed a live session")); }
+  return ok();
+}
+
+function exercise(database: SQLDatabase, context: contextpkg.Context, backend: bstring, driver: bstring, dsn: bstring): Result<void> {
+  const pool = database.native()?;
+  applyMigration(pool, context, "000001_create_kranbelk_sessions.up.sql")?;
+  const store = createSQLSessionStore(database, backend)?;
+  const lifetime = SessionLifetime { idleTimeout: time.Minute, absoluteTimeout: time.Hour };
+  const first = store.create(context, "", lifetime)?;
+  // Add the optional flash columns to an existing session table and row.
+  applyMigration(pool, context, "000002_add_session_flash.up.sql")?;
+  applyMigration(pool, context, "000003_add_session_attributes.up.sql")?;
+  const secondDatabase = openSQLDatabase(context, driver, dsn)?;
+  const second = createSQLSessionStore(secondDatabase, backend)?;
+  const loaded = second.load(context, first.id())?;
+  if (loaded.id() != first.id() || loaded.csrfToken() != first.csrfToken() || loaded.expires().After(loaded.absoluteExpires())) {
+    return fail(errors.New("shared SQL session was not loaded"));
+  }
+  const [_, changedCaseError] = second.load(context, strings.ToLower(first.id()));
+  if (!errors.Is(changedCaseError, authenticationRequired())) { return fail(errors.New("noncanonical SQL session ID was accepted")); }
+  store.flashAdapter().put(context, first.id(), "notice", "before rotation")?;
+  const sharedFlash = second.flashAdapter().take(context, first.id(), "notice")?;
+  if (sharedFlash == null) { return fail(errors.New("flash adapter returned no result")); }
+  if (!sharedFlash.found() || sharedFlash.value() != "before rotation") {
+    return fail(errors.New("SQL flash was not shared across connections"));
+  }
+  const spentFlash = store.flashAdapter().take(context, first.id(), "notice")?;
+  if (spentFlash == null) { return fail(errors.New("flash adapter returned no result")); }
+  if (spentFlash.found()) { return fail(errors.New("SQL flash was consumed twice")); }
+  store.attributeAdapter().put(context, first.id(), "theme", "dark")?;
+  store.attributeAdapter().put(context, first.id(), "empty", "")?;
+  for (let index = 0; index < 2; index++) {
+    const persistent = second.attributeAdapter().get(context, first.id(), "theme")?;
+    if (persistent == null) { return fail(errors.New("attribute adapter returned no result")); }
+    if (!persistent.found() || persistent.value() != "dark") { return fail(errors.New("SQL attribute was not persistent across connections")); }
+  }
+  const emptyAttribute = second.attributeAdapter().get(context, first.id(), "empty")?;
+  if (emptyAttribute == null) { return fail(errors.New("attribute adapter returned no result")); }
+  if (!emptyAttribute.found() || emptyAttribute.value() != "") { return fail(errors.New("empty SQL attribute was treated as missing")); }
+  const [_, invalidAttributeKey] = store.attributeAdapter().get(context, first.id(), " bad");
+  if (invalidAttributeKey == nil) { return fail(errors.New("invalid SQL attribute key was accepted")); }
+  const [invalidAttributeValue] = store.attributeAdapter().put(context, first.id(), "valid", strings.Repeat("x", 16385));
+  if (invalidAttributeValue == nil) { return fail(errors.New("oversized SQL attribute was accepted")); }
+  const [_, changedCaseAttribute] = second.attributeAdapter().get(context, strings.ToLower(first.id()), "theme");
+  if (!errors.Is(changedCaseAttribute, authenticationRequired())) { return fail(errors.New("noncanonical SQL attribute ID was accepted")); }
+  second.flashAdapter().put(context, first.id(), "empty", "")?;
+  const emptyFlash = store.flashAdapter().take(context, first.id(), "empty")?;
+  if (emptyFlash == null) { return fail(errors.New("flash adapter returned no result")); }
+  if (!emptyFlash.found() || emptyFlash.value() != "") { return fail(errors.New("empty SQL flash was treated as missing")); }
+  const [invalidKey] = store.flashAdapter().put(context, first.id(), " bad", "value");
+  if (invalidKey == nil) { return fail(errors.New("invalid SQL flash key was accepted")); }
+  const [invalidValue] = store.flashAdapter().put(context, first.id(), "valid", strings.Repeat("x", 16385));
+  if (invalidValue == nil) { return fail(errors.New("oversized SQL flash value was accepted")); }
+  const [_, changedCaseFlashError] = second.flashAdapter().take(context, strings.ToLower(first.id()), "notice");
+  if (!errors.Is(changedCaseFlashError, authenticationRequired())) { return fail(errors.New("noncanonical SQL flash session ID was accepted")); }
+  const [canceledContext, cancelFlash] = contextpkg.WithCancel(context);
+  cancelFlash();
+  const [_, canceledFlashError] = second.flashAdapter().take(canceledContext, first.id(), "notice");
+  if (!errors.Is(canceledFlashError, contextpkg.Canceled)) { return fail(errors.New("canceled SQL flash read was accepted")); }
+  store.flashAdapter().put(context, first.id(), "notice", "old")?;
+  second.flashAdapter().put(context, first.id(), "notice", "unread")?;
+  const rotated = second.rotate(context, first.id(), "account-1")?;
+  if (rotated.id() == first.id() || rotated.csrfToken() == first.csrfToken() || rotated.subject() != "account-1") {
+    return fail(errors.New("SQL session rotation did not replace credentials"));
+  }
+  const [_, oldError] = store.load(context, first.id());
+  if (!errors.Is(oldError, authenticationRequired())) { return fail(errors.New("old SQL session ID remained valid")); }
+  const [_, oldFlashError] = store.flashAdapter().take(context, first.id(), "notice");
+  if (!errors.Is(oldFlashError, authenticationRequired())) { return fail(errors.New("old SQL session ID retained flash access")); }
+  const [_, oldAttributeError] = store.attributeAdapter().get(context, first.id(), "theme");
+  if (!errors.Is(oldAttributeError, authenticationRequired())) { return fail(errors.New("old SQL session ID retained attribute access")); }
+  const transferredAttribute = store.attributeAdapter().get(context, rotated.id(), "theme")?;
+  if (transferredAttribute == null) { return fail(errors.New("attribute adapter returned no result")); }
+  if (!transferredAttribute.found() || transferredAttribute.value() != "dark") { return fail(errors.New("rotation lost SQL attribute")); }
+  second.attributeAdapter().remove(context, rotated.id(), "theme")?;
+  second.attributeAdapter().remove(context, rotated.id(), "theme")?;
+  const removedAttribute = store.attributeAdapter().get(context, rotated.id(), "theme")?;
+  if (removedAttribute == null) { return fail(errors.New("attribute adapter returned no result")); }
+  if (removedAttribute.found()) { return fail(errors.New("removed SQL attribute remained visible")); }
+  const transferred = store.flashAdapter().take(context, rotated.id(), "notice")?;
+  if (transferred == null) { return fail(errors.New("flash adapter returned no result")); }
+  if (!transferred.found() || transferred.value() != "unread") { return fail(errors.New("rotation lost unread SQL flash")); }
+  const renewed = store.load(context, rotated.id())?;
+  if (renewed.subject() != "account-1") { return fail(errors.New("rotated SQL session was not shared")); }
+  second.flashAdapter().put(context, rotated.id(), "logout", "discard")?;
+  second.revoke(context, rotated.id())?;
+  const [_, revokedError] = store.load(context, rotated.id());
+  if (!errors.Is(revokedError, authenticationRequired())) { return fail(errors.New("revoked SQL session remained valid")); }
+  const [_, revokedFlashError] = store.flashAdapter().take(context, rotated.id(), "logout");
+  if (!errors.Is(revokedFlashError, authenticationRequired())) { return fail(errors.New("revoked SQL session retained flash")); }
+  const [_, revokedAttributeError] = store.attributeAdapter().get(context, rotated.id(), "empty");
+  if (!errors.Is(revokedAttributeError, authenticationRequired())) { return fail(errors.New("revoked SQL session retained attributes")); }
+  const capacitySession = store.create(context, "capacity", lifetime)?;
+  for (let index = 0; index < 32; index++) {
+    store.flashAdapter().put(context, capacitySession.id(), fmt.Sprintf("key-%d", index), "value")?;
+  }
+  const [fullError] = store.flashAdapter().put(context, capacitySession.id(), "overflow", "value");
+  if (fullError == nil) { return fail(errors.New("SQL flash capacity was exceeded")); }
+  store.flashAdapter().put(context, capacitySession.id(), "key-0", "replacement")?;
+  const replaced = second.flashAdapter().take(context, capacitySession.id(), "key-0")?;
+  if (replaced == null) { return fail(errors.New("flash adapter returned no result")); }
+  if (!replaced.found() || replaced.value() != "replacement") { return fail(errors.New("SQL flash overwrite failed")); }
+  for (let index = 0; index < 32; index++) {
+    store.attributeAdapter().put(context, capacitySession.id(), fmt.Sprintf("key-%d", index), "value")?;
+  }
+  const [attributeFull] = store.attributeAdapter().put(context, capacitySession.id(), "overflow", "value");
+  if (attributeFull == nil) { return fail(errors.New("SQL attribute capacity was exceeded")); }
+  store.attributeAdapter().put(context, capacitySession.id(), "key-0", "replacement")?;
+  const replacedAttribute = second.attributeAdapter().get(context, capacitySession.id(), "key-0")?;
+  if (replacedAttribute == null) { return fail(errors.New("attribute adapter returned no result")); }
+  if (!replacedAttribute.found() || replacedAttribute.value() != "replacement") { return fail(errors.New("SQL attribute overwrite failed")); }
+  store.revoke(context, capacitySession.id())?;
+  const concurrent = store.create(context, "concurrent", lifetime)?;
+  store.flashAdapter().put(context, concurrent.id(), "once", "only one")?;
+  if (backend == "sqlite") {
+    const secondPool = secondDatabase.native()?;
+    pool.SetMaxOpenConns(1);
+    secondPool.SetMaxOpenConns(1);
+    const [_, firstPragmaError] = pool.ExecContext(context, "PRAGMA busy_timeout = 5000");
+    if (firstPragmaError != nil) { return fail(firstPragmaError); }
+    const [_, secondPragmaError] = secondPool.ExecContext(context, "PRAGMA busy_timeout = 5000");
+    if (secondPragmaError != nil) { return fail(secondPragmaError); }
+  }
+  const outcomes = goChannel[int](8);
+  const attemptFirst = (): void => {
+    const [result, takeError] = store.flashAdapter().take(context, concurrent.id(), "once");
+    if (takeError != nil) { outcomes <- -1; return; }
+    if (result == null) { outcomes <- -1; return; }
+    if (result.found()) { outcomes <- 1; }
+    else { outcomes <- 0; }
+  };
+  const attemptSecond = (): void => {
+    const [result, takeError] = second.flashAdapter().take(context, concurrent.id(), "once");
+    if (takeError != nil) { outcomes <- -1; return; }
+    if (result == null) { outcomes <- -1; return; }
+    if (result.found()) { outcomes <- 1; }
+    else { outcomes <- 0; }
+  };
+  for (let index = 0; index < 4; index++) { go attemptFirst(); go attemptSecond(); }
+  let winners = 0; let failures = 0;
+  for (let index = 0; index < 8; index++) {
+    const outcome = <-outcomes;
+    if (outcome == 1) { winners++; }
+    if (outcome == -1) { failures++; }
+  }
+  if (winners != 1) { return fail(fmt.Errorf("concurrent SQL flash take was not one-shot: winners=%d failures=%d", winners, failures)); }
+  store.revoke(context, concurrent.id())?;
+  const corruptSession = store.create(context, "corrupt", lifetime)?;
+  let marker: bstring = "?";
+  if (backend == "postgres") { marker = "$1"; }
+  const [_, corruptError] = pool.ExecContext(context,
+    "UPDATE kranbelk_sessions SET flash_json = '{' WHERE id = " + marker, corruptSession.id());
+  if (corruptError != nil) { return fail(corruptError); }
+  const [_, decodeError] = second.flashAdapter().take(context, corruptSession.id(), "notice");
+  if (decodeError == nil) { return fail(errors.New("corrupt SQL flash JSON was accepted")); }
+  const [_, corruptAttributeError] = pool.ExecContext(context,
+    "UPDATE kranbelk_sessions SET attributes_json = '{' WHERE id = " + marker, corruptSession.id());
+  if (corruptAttributeError != nil) { return fail(corruptAttributeError); }
+  const [_, attributeDecodeError] = second.attributeAdapter().get(context, corruptSession.id(), "theme");
+  if (attributeDecodeError == nil) { return fail(errors.New("corrupt SQL attribute JSON was accepted")); }
+  store.revoke(context, corruptSession.id())?;
+  const short = store.create(context, "short", SessionLifetime { idleTimeout: 100 * time.Millisecond, absoluteTimeout: time.Second })?;
+  store.flashAdapter().put(context, short.id(), "short", "discard")?;
+  store.attributeAdapter().put(context, short.id(), "short", "discard")?;
+  time.Sleep(150 * time.Millisecond);
+  const [_, expiredError] = second.load(context, short.id());
+  if (!errors.Is(expiredError, authenticationRequired())) { return fail(errors.New("expired SQL session remained valid")); }
+  const [_, expiredFlashError] = second.flashAdapter().take(context, short.id(), "short");
+  if (!errors.Is(expiredFlashError, authenticationRequired())) { return fail(errors.New("expired SQL session retained flash")); }
+  const [_, expiredAttributeError] = second.attributeAdapter().get(context, short.id(), "short");
+  if (!errors.Is(expiredAttributeError, authenticationRequired())) { return fail(errors.New("expired SQL session retained attributes")); }
+  const removed = second.prune(context)?;
+  if (removed != 1) { return fail(errors.New("expired SQL session was not pruned")); }
+  const bounded = store.create(context, "bounded", SessionLifetime { idleTimeout: 80 * time.Millisecond, absoluteTimeout: 160 * time.Millisecond })?;
+  time.Sleep(40 * time.Millisecond);
+  const touched = second.load(context, bounded.id())?;
+  if (touched.expires().After(touched.absoluteExpires())) { return fail(errors.New("SQL idle touch exceeded absolute deadline")); }
+  time.Sleep(140 * time.Millisecond);
+  const [_, absoluteError] = store.load(context, bounded.id());
+  if (!errors.Is(absoluteError, authenticationRequired())) { return fail(errors.New("absolute SQL session deadline was extended")); }
+  const absoluteRemoved = second.prune(context)?;
+  if (absoluteRemoved != 1) { return fail(errors.New("absolute-expired SQL session was not pruned")); }
+  verifyCredentialBindings(store, second)?;
+  verifySQLSubjectRevocation(store, second, context)?;
+  verifySQLPruneBatch(store, second, database, context, backend)?;
+  if (backend == "sqlite") { verifySQLiteSubjectCollation(driver)?; }
+  applyMigration(pool, context, "000003_add_session_attributes.down.sql")?;
+  applyMigration(pool, context, "000002_add_session_flash.down.sql")?;
+  applyMigration(pool, context, "000001_create_kranbelk_sessions.down.sql")?;
+  const [_, missingPrune] = store.pruneBatch(context, 1);
+  if (missingPrune == nil) { return fail(errors.New("batch pruning installed missing session storage")); }
+  secondDatabase.close()?;
+  const [_, closedPrune] = second.pruneBatch(context, 1);
+  if (closedPrune == nil) { return fail(errors.New("closed SQL store accepted batch pruning")); }
+  const [_, closedFailure] = second.revokeSubject(context, "bulk/Alice");
+  if (closedFailure == nil) { return fail(errors.New("closed SQL revocation store accepted a call")); }
+  fmt.Println("SQL session integration ok");
+  return ok();
+}
