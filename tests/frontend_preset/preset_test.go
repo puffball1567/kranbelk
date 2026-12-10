@@ -138,14 +138,16 @@ func TestFrontendPresetHTTPAndStartupFailure(t *testing.T) {
 			}
 		}
 	})
-	client := &http.Client{Timeout: time.Second}
+	transport := &http.Transport{DisableKeepAlives: true}
+	client := &http.Client{Transport: transport, Timeout: time.Second}
 	deadline := time.Now().Add(5 * time.Second)
 	ready := false
 	for time.Now().Before(deadline) {
 		response, err := client.Get("http://" + address + "/health")
 		if err == nil {
+			_, readErr := io.Copy(io.Discard, response.Body)
 			response.Body.Close()
-			if response.StatusCode == 200 {
+			if readErr == nil && response.StatusCode == 200 {
 				ready = true
 				break
 			}

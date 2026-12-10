@@ -785,7 +785,6 @@ func TestManagedSQLBatchProgressFeedBootAndFailures(t *testing.T) {
 	databaseKey := ServiceKey[*SQLDatabase]{Name: "database"}
 	feedKey := ServiceKey[*SQLBatchProgressFeed]{Name: "reports.progress"}
 	options := defaultSQLBatchProgressFeedOptions("managed-run")
-	options.PollInterval = 100 * time.Millisecond
 	if err := installSQLBatchProgressFeed(nil, feedKey, databaseKey, "sqlite", options, nil); err == nil {
 		t.Fatal("accepted a missing kernel")
 	}
@@ -810,6 +809,7 @@ func TestManagedSQLBatchProgressFeedBootAndFailures(t *testing.T) {
 				source = filepath.Join(t.TempDir(), "not-migrated.db")
 			} else {
 				db, source = batchDatabase(t)
+				execBatchSQL(t, db, "PRAGMA journal_mode=WAL")
 			}
 			if state == "already complete" {
 				execBatchSQL(t, db, "INSERT INTO kranbelk_batch_checkpoints VALUES (?,0,0,1)", options.RunKey)
@@ -822,7 +822,12 @@ func TestManagedSQLBatchProgressFeedBootAndFailures(t *testing.T) {
 			reported := make(chan error, 1)
 			released := make(chan struct{})
 			var release sync.Once
-			defer release.Do(func() { close(released) })
+			defer func() {
+				release.Do(func() { close(released) })
+				cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = kernel.Shutdown(cleanup)
+			}()
 			if err := kernel.Add(ServiceProvider{Name: "observer", Shutdown: func(context.Context) error {
 				if kernel.LifetimeContext().Err() == nil {
 					t.Error("provider shutdown began before the lifetime was canceled")
