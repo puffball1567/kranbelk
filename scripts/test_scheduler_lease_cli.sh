@@ -52,6 +52,10 @@ for backend in interval cron; do
   KRANBELK_SCHEDULER_LEASE_PREFIX="kranbelk-scheduler-${work_dir##*/}-$backend"
   KRANBELK_SCHEDULER_LEASE_NAME=main
   KRANBELK_SCHEDULER_LEASE_DURATION=1s
+  # Leave room for a TLS handshake under the race detector.
+  case "$KRANBELK_REDIS_URL" in
+    rediss://*) KRANBELK_SCHEDULER_LEASE_DURATION=3s ;;
+  esac
   KRANBELK_SCHEDULER_LEASE_TIMEOUT=10s
   KRANBELK_SCHEDULER_TEST_BINARY="$work_dir/bin/$backend"
   KRANBELK_SCHEDULER_TEST_CLI=$cli

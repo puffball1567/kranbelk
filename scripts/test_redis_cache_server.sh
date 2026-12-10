@@ -39,7 +39,16 @@ for mode in $modes; do
     docker run --rm -d --name "$name" --label kranbelk-test=redis-cache -p 127.0.0.1::6379 redis:7-alpine redis-server --save '' --appendonly no --requirepass fixture-server-password >/dev/null
   else
     name=$tls
-    docker create --name "$name" --label kranbelk-test=redis-cache -p 127.0.0.1::6379 redis:7-alpine sh -c 'mkdir -m 700 /tmp/kranbelk-certs && mv /tmp/server.crt /tmp/server.key /tmp/ca.crt /tmp/kranbelk-certs/ && chown -R redis:redis /tmp/kranbelk-certs && exec /usr/bin/setpriv --reuid redis --regid redis --clear-groups redis-server --save "" --appendonly no --requirepass fixture-server-password --port 0 --tls-port 6379 --tls-cert-file /tmp/kranbelk-certs/server.crt --tls-key-file /tmp/kranbelk-certs/server.key --tls-ca-cert-file /tmp/kranbelk-certs/ca.crt --tls-auth-clients no' >/dev/null
+    docker create --name "$name" --label kranbelk-test=redis-cache -p 127.0.0.1::6379 redis:7-alpine sh -ec '
+      mkdir -m 700 /tmp/kranbelk-certs
+      mv /tmp/server.crt /tmp/server.key /tmp/ca.crt /tmp/kranbelk-certs/
+      chown -R redis:redis /tmp/kranbelk-certs
+      exec docker-entrypoint.sh redis-server --save "" --appendonly no \
+        --requirepass fixture-server-password --port 0 --tls-port 6379 \
+        --tls-cert-file /tmp/kranbelk-certs/server.crt \
+        --tls-key-file /tmp/kranbelk-certs/server.key \
+        --tls-ca-cert-file /tmp/kranbelk-certs/ca.crt --tls-auth-clients no
+    ' >/dev/null
     docker cp "$owned_dir/server.crt" "$name:/tmp/server.crt" >/dev/null
     docker cp "$owned_dir/server.key" "$name:/tmp/server.key" >/dev/null
     docker cp "$owned_dir/ca.crt" "$name:/tmp/ca.crt" >/dev/null
