@@ -56,6 +56,8 @@ func TestSharedLiveFeedAcrossProcesses(t *testing.T) {
 		return
 	}
 	fixture := sqliteCache(t, 8)
+	// Let the relay read the last committed snapshot while a child writes.
+	cacheSQL(t, fixture, "PRAGMA journal_mode=WAL")
 	if err := fixture.store.Configure(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +117,12 @@ func TestSharedLiveFeedAcrossProcesses(t *testing.T) {
 	runChild("finish")
 	remaining, err := io.ReadAll(reader)
 	if err != nil || string(remaining) != "\nevent: progress\ndata: \"done\"\n\n" {
-		t.Fatalf("terminal stream = %q, error %v", remaining, err)
+		select {
+		case relayErr := <-relay:
+			t.Fatalf("terminal stream = %q, error %v, relay result %v", remaining, err, relayErr)
+		default:
+			t.Fatalf("terminal stream = %q, error %v while relay still running", remaining, err)
+		}
 	}
 	expectFeedStopped(t, relay, nil)
 	closed := httptest.NewRecorder()

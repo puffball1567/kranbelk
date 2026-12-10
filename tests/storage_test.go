@@ -202,11 +202,27 @@ func TestLocalStorageCreationAndIOErrors(t *testing.T) {
 	if _, err := store.Get(context.Background(), "parent/child"); err == nil {
 		t.Fatal("get ignored invalid parent")
 	}
+	if err := store.Remove(context.Background(), "parent/missing/child"); err == nil {
+		t.Fatal("remove ignored invalid ancestor")
+	}
+	// Exercise the missing-path check on platforms where Open reports ENOTDIR.
+	if err := store.checkMissingParents("parent/child"); err == nil {
+		t.Fatal("missing path check ignored invalid parent")
+	}
+	if err := store.checkMissingParents("parent/missing/child"); err == nil {
+		t.Fatal("missing path check ignored invalid ancestor")
+	}
 	if err := store.Remove(context.Background(), "parent"); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(filepath.Join(directory, "folder"), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	if read, err := store.Get(context.Background(), "folder/missing/child"); err != nil || read.Found() {
+		t.Fatalf("missing nested file = %v, %v", read, err)
+	}
+	if err := store.Remove(context.Background(), "folder/missing/child"); err != nil {
+		t.Fatal("remove of a missing nested file must be idempotent:", err)
 	}
 	if _, err := store.Get(context.Background(), "folder"); err == nil {
 		t.Fatal("reading a directory as a file succeeded")

@@ -467,7 +467,8 @@ func TestSQLBatchProgressFeedAcrossProcesses(t *testing.T) {
 		return
 	}
 
-	_, source := batchDatabase(t)
+	database, source := batchDatabase(t)
+	execBatchSQL(t, database, "PRAGMA journal_mode=WAL")
 	observer := openBatchDatabase(t, source+"&mode=ro&_txlock=immediate")
 	options := defaultSQLBatchProgressFeedOptions(runKey)
 	options.PollInterval = 100 * time.Millisecond

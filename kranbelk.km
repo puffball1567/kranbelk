@@ -7706,6 +7706,18 @@ export class LocalStorageStore {
     return StorageStore { get: this.get, put: this.put, remove: this.remove, url: this.url };
   }
 
+  private function checkMissingParents(key: bstring): Result<void> {
+    // Some filesystems report a missing path when an ancestor is a regular file.
+    for (let parent = pathpkg.Dir(key); parent != "."; parent = pathpkg.Dir(parent)) {
+      const [entry, failure] = this.root.Stat(parent);
+      if (errors.Is(failure, os.ErrNotExist)) { continue; }
+      if (failure != nil) { return fail(failure); }
+      if (!entry.IsDir()) { return fail(errors.New("storage key parent is not a directory")); }
+      break;
+    }
+    return ok();
+  }
+
   public function get(context: contextpkg.Context, key: bstring): Result<StorageRead> {
     validateStorageKey(key)?;
     checkStorageContext(context)?;
@@ -7713,7 +7725,10 @@ export class LocalStorageStore {
     if (this.closed) { return fail(errors.New("storage store is closed")); }
     checkStorageContext(context)?;
     const [file, openError] = this.root.Open(key);
-    if (errors.Is(openError, os.ErrNotExist)) { return ok(new StorageRead(nil, false)); }
+    if (errors.Is(openError, os.ErrNotExist)) {
+      this.checkMissingParents(key)?;
+      return ok(new StorageRead(nil, false));
+    }
     if (openError != nil) { return fail(openError); }
     defer file.Close();
     const [contents, readError] = io.ReadAll(io.LimitReader(file, int64(maximumStoredFileBytes) + 1));
@@ -7752,7 +7767,8 @@ export class LocalStorageStore {
     if (this.closed) { return fail(errors.New("storage store is closed")); }
     checkStorageContext(context)?;
     const err = this.root.Remove(key);
-    if (err != nil && !errors.Is(err, os.ErrNotExist)) { return fail(err); }
+    if (errors.Is(err, os.ErrNotExist)) { return this.checkMissingParents(key); }
+    if (err != nil) { return fail(err); }
     return ok();
   }
 
