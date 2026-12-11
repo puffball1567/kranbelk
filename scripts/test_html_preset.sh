@@ -7,7 +7,9 @@ keika_command=${KEIKA:-keika}
 PATH="$(go env GOROOT)/bin:$PATH"
 export PATH
 cd "$project_dir"
-cli=${KRANBELK_CLI_BINARY:-$test_dir/kranbelk$(go env GOEXE)}
+executable_suffix=$(go env GOEXE)
+cli=${KRANBELK_CLI_BINARY:-$test_dir/kranbelk$executable_suffix}
+server="$test_dir/server$executable_suffix"
 if [ -z "${KRANBELK_CLI_BINARY:-}" ]; then
   "$keika_command" build -o "$cli" cmd/kranbelk/main.km
 fi
@@ -24,14 +26,14 @@ cp "$project_dir/tests/fixtures/generated_html.km" tests/generated-html.km
 "$keika_command" build -o "$test_dir/html-fixture" tests/generated-html.km
 GIN_MODE=release "$test_dir/html-fixture"
 "$cli" test
-"$cli" build --output "$test_dir/server"
+"$cli" build --output "$server"
 . "$project_dir/scripts/compiler_cache.sh"
 install_test_compiler_cache
 
 cd "$test_dir/checks"
 go mod init example.com/html-preset-checks >/dev/null
 go mod edit -go=1.25
-KRANBELK_CLI_BINARY="$cli" KRANBELK_HTML_APP="$test_dir/app" KRANBELK_HTML_SERVER="$test_dir/server" go test -v -timeout 3m ./...
+KRANBELK_CLI_BINARY="$cli" KRANBELK_HTML_APP="$test_dir/app" KRANBELK_HTML_SERVER="$server" go test -v -timeout 3m ./...
 if [ "${KRANBELK_RACE:-0}" = "1" ]; then
-  KRANBELK_CLI_BINARY="$cli" KRANBELK_HTML_APP="$test_dir/app" KRANBELK_HTML_SERVER="$test_dir/server" go test -race -timeout 3m ./...
+  KRANBELK_CLI_BINARY="$cli" KRANBELK_HTML_APP="$test_dir/app" KRANBELK_HTML_SERVER="$server" go test -race -timeout 3m ./...
 fi
