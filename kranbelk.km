@@ -1528,10 +1528,10 @@ export function createFrontendBundle(directory: bstring): Result<FrontendBundle>
 // The supported release floors include known HTML escaping and HTTP server fixes.
 function secureHTMLTemplateVersion(value: bstring): boolean {
   if (!regexp.MustCompile("^go[0-9]+\\.[0-9]+\\.[0-9]+$").MatchString(value)) { return false; }
-  return (goversion.Compare(value, "go1.26.11") >= 0 && goversion.Compare(value, "go1.27.0") < 0) || goversion.Compare(value, "go1.27.4") >= 0;
+  return (goversion.Compare(value, "go1.26.12") >= 0 && goversion.Compare(value, "go1.27.0") < 0) || goversion.Compare(value, "go1.27.5") >= 0;
 }
 function checkHTMLTemplateVersion(value: bstring): Result<void> {
-  if (!secureHTMLTemplateVersion(value)) { return fail(errors.New("HTML templates require a patched stable Go runtime: 1.26.11 or 1.27.4 and later supported releases")); }
+  if (!secureHTMLTemplateVersion(value)) { return fail(errors.New("HTML templates require a patched stable Go runtime: 1.26.12 or 1.27.5 and later supported releases")); }
   return ok();
 }
 

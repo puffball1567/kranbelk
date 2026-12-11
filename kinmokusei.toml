@@ -22,6 +22,6 @@ cgo = "disabled"
 [go.dependencies]
 "github.com/gin-gonic/gin" = "v1.12.0"
 # Minimum patched versions for transitive Unicode and HTTP dependencies.
-"golang.org/x/text" = "v0.41.0"
-"golang.org/x/net" = "v0.60.0"
+"golang.org/x/text" = "v0.44.0"
+"golang.org/x/net" = "v0.64.0"
 "github.com/quic-go/quic-go" = "v0.59.1"

@@ -206,17 +206,18 @@ after a finding. There is no advisory suppression list. Source checks use
 job on full validation runs; release promotion retains its exact tested devel
 HEAD requirement.
 
-The framework's dependency floors are `golang.org/x/text@v0.41.0`,
-`golang.org/x/net@v0.60.0` and `github.com/quic-go/quic-go@v0.59.1`.
-GORM also selects the patched Unicode dependency. The current framework lock
-resolves x/text to v0.42.0 through x/net; the GORM module selects v0.41.0.
+The framework's dependency floors are `golang.org/x/text@v0.44.0`,
+`golang.org/x/net@v0.64.0` and `github.com/quic-go/quic-go@v0.59.1`.
+The GORM module selects `golang.org/x/text@v0.41.0`.
 Build applications with
-Go 1.26.11+ on the 1.26 branch, or Go 1.27.4+ on newer supported branches.
+Go 1.26.12+ on the 1.26 branch, or Go 1.27.5+ on newer supported branches.
 These floors address the observed Unicode/HTTP findings, including
 [Unicode normalization](https://pkg.go.dev/vuln/GO-2026-6629),
 [HTTP/2](https://pkg.go.dev/vuln/GO-2026-6617),
 [HTTP/3](https://pkg.go.dev/vuln/GO-2026-5676) and the
-[standard HTTP server](https://pkg.go.dev/vuln/GO-2026-6859).
+[standard HTTP server](https://pkg.go.dev/vuln/GO-2026-6859). Go 1.26.12 and
+1.27.5 also include the December 2026 HTTP and MIME fixes
+([Go release history](https://go.dev/doc/devel/release)).
 The module language level remains independent of the security toolchain floor.
 A locally configured `GOTOOLCHAIN` can select an older compiler even when a
 newer executable is on PATH; select the intended patched toolchain explicitly

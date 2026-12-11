@@ -195,7 +195,7 @@ func TestHTMLTemplateSecurityRuntimeFloors(t *testing.T) {
 	for _, input := range []struct {
 		version string
 		allowed bool
-	}{{"go1.25.0", false}, {"go1.26.9", false}, {"go1.26.10", false}, {"go1.26.11", true}, {"go1.27.0", false}, {"go1.27.2", false}, {"go1.27.3", false}, {"go1.27.4", true}, {"go1.28.0", true}, {"go1.28rc1", false}, {"devel go1.28", false}, {"go1.26.10 custom", false}, {"invalid", false}} {
+	}{{"go1.25.0", false}, {"go1.26.9", false}, {"go1.26.10", false}, {"go1.26.11", false}, {"go1.26.12", true}, {"go1.27.0", false}, {"go1.27.2", false}, {"go1.27.3", false}, {"go1.27.4", false}, {"go1.27.5", true}, {"go1.28.0", true}, {"go1.28rc1", false}, {"devel go1.28", false}, {"go1.26.10 custom", false}, {"invalid", false}} {
 		if secureHTMLTemplateVersion(input.version) != input.allowed || (checkHTMLTemplateVersion(input.version) == nil) != input.allowed {
 			t.Fatal("wrong HTML runtime policy", input)
 		}

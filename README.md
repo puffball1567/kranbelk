@@ -138,10 +138,11 @@ backend for bounded binary files, with a validated multipart request flow.
   Generated applications use published kinmokusei-log v0.2.1; the optional
   Vasest v0.1.1 integration requires v0.4.12. The complete local SQLite/React/race
   suite passes with published dependencies; see the [test matrix](tests/TEST_MATRIX.md).
-- A patched stable Go toolchain: Go 1.26.11+ on the 1.26 branch, or Go 1.27.4+ on newer supported release branches
+- Use Go 1.26.12+ on the 1.26 branch or Go 1.27.5+ on newer supported release branches.
 
-The module language level remains Go 1.25 for source compatibility. This is not
-the supported security toolchain floor; HTML templates refuse older runtimes.
+Framework sources and new projects declare the Go 1.25 language level. The
+resolved HTTP dependencies require Go 1.26 or later, and HTML templates enforce
+the patched runtime floor above.
 Put the selected patched toolchain's `go` binary on `PATH` before invoking the
 compiler. The test scripts use `go env GOROOT` to select that binary.
 

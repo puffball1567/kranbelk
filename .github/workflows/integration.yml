@@ -40,7 +40,7 @@ jobs:
           path: integration-sources/km-validate
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12

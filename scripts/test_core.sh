@@ -27,8 +27,8 @@ license = "Apache-2.0"
 cgo = "disabled"
 [go.dependencies]
 "github.com/gin-gonic/gin" = "v1.12.0"
-"golang.org/x/text" = "v0.41.0"
-"golang.org/x/net" = "v0.60.0"
+"golang.org/x/text" = "v0.44.0"
+"golang.org/x/net" = "v0.64.0"
 "github.com/quic-go/quic-go" = "v0.59.1"
 "github.com/puffball1567/kranbelk/tests/native_support" = "v0.0.0"
 [go.replacements]
@@ -40,7 +40,7 @@ cd "$test_dir/source"
 cp "$project_dir/tests/"*_test.go "$test_dir/checks/"
 cd "$test_dir/checks"
 go mod init example.com/kranbelk-test >/dev/null
-go mod edit -go=1.25 -require=github.com/gin-gonic/gin@v1.12.0 -require=golang.org/x/text@v0.41.0 -require=golang.org/x/net@v0.60.0 -require=github.com/quic-go/quic-go@v0.59.1 -require=github.com/puffball1567/kranbelk/tests/native_support@v0.0.0 -require=modernc.org/sqlite@v1.41.0
+go mod edit -go=1.25 -require=github.com/gin-gonic/gin@v1.12.0 -require=golang.org/x/text@v0.44.0 -require=golang.org/x/net@v0.64.0 -require=github.com/quic-go/quic-go@v0.59.1 -require=github.com/puffball1567/kranbelk/tests/native_support@v0.0.0 -require=modernc.org/sqlite@v1.41.0
 go mod edit -replace=github.com/puffball1567/kranbelk/tests/native_support=../source/support
 go mod tidy
 go test -timeout 5m -coverprofile=raw-coverage.out ./...
