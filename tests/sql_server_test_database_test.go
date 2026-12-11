@@ -7,9 +7,28 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+const serverTestCommandExit = "KRANBELK_TEST_MIGRATION_EXIT"
+
+func TestMain(m *testing.M) {
+	if status, fixture := os.LookupEnv(serverTestCommandExit); fixture {
+		code, err := strconv.Atoi(status)
+		if err != nil || len(os.Args) != 2 {
+			os.Exit(2)
+		}
+		trace := os.Args[1] + "\n" + os.Getenv("KRANBELK_MIGRATION_DATABASE_URL") + "\n"
+		if err := os.WriteFile(os.Getenv("KRANBELK_TEST_TRACE"), []byte(trace), 0600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		os.Exit(code)
+	}
+	os.Exit(m.Run())
+}
 
 func serverTestOptions(t *testing.T, admin *SQLDatabase, driverName, backend, command string) SQLServerTestOptions {
 	t.Helper()
@@ -31,14 +50,11 @@ func serverTestOptions(t *testing.T, admin *SQLDatabase, driverName, backend, co
 
 func serverTestCommand(t *testing.T, exitCode int) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "kranbelk-test-cli")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$1\" \"$KRANBELK_MIGRATION_DATABASE_URL\" > \"$KRANBELK_TEST_TRACE\"\n"
-	if exitCode != 0 {
-		script += fmt.Sprintf("exit %d\n", exitCode)
-	}
-	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
+	path, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv(serverTestCommandExit, strconv.Itoa(exitCode))
 	return path
 }
 

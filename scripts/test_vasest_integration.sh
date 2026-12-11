@@ -41,15 +41,15 @@ fi
 
 cd "$test_dir/app"
 "$keika_command" deps remove github.com/puffball1567/kranbelk
-"$keika_command" deps add --offline --replace ../kranbelk-library github.com/puffball1567/kranbelk@v0.1.0
-"$keika_command" deps add --offline --replace ../vasest-library github.com/puffball1567/vasest@v0.1.1
+"$keika_command" deps add --replace ../kranbelk-library github.com/puffball1567/kranbelk@v0.1.0
+"$keika_command" deps add --replace ../vasest-library github.com/puffball1567/vasest@v0.1.1
 cp "$project_dir/tests/fixtures/http.test.km" tests/http.test.km
 "$keika_command" check tests/http.test.km
 expected_files=1
 if [ -n "$validation_source" ]; then
   mkdir -p "$test_dir/validation-library"
   cp "$validation_source/LICENSE" "$validation_source/validate.km" "$validation_source/go.mod" "$validation_source/kinmokusei.toml" "$validation_source/kinmokusei.lock" "$test_dir/validation-library/"
-  "$keika_command" deps add --offline --replace ../validation-library github.com/puffball1567/km-validate@v0.3.0
+  "$keika_command" deps add --replace ../validation-library github.com/puffball1567/km-validate@v0.3.0
   cp "$project_dir/tests/fixtures/validation.test.km" tests/validation.test.km
   "$keika_command" check tests/validation.test.km
   expected_files=2

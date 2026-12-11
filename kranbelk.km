@@ -1528,10 +1528,10 @@ export function createFrontendBundle(directory: bstring): Result<FrontendBundle>
 // The supported release floors include known HTML escaping and HTTP server fixes.
 function secureHTMLTemplateVersion(value: bstring): boolean {
   if (!regexp.MustCompile("^go[0-9]+\\.[0-9]+\\.[0-9]+$").MatchString(value)) { return false; }
-  return (goversion.Compare(value, "go1.26.11") >= 0 && goversion.Compare(value, "go1.27.0") < 0) || goversion.Compare(value, "go1.27.4") >= 0;
+  return (goversion.Compare(value, "go1.26.12") >= 0 && goversion.Compare(value, "go1.27.0") < 0) || goversion.Compare(value, "go1.27.5") >= 0;
 }
 function checkHTMLTemplateVersion(value: bstring): Result<void> {
-  if (!secureHTMLTemplateVersion(value)) { return fail(errors.New("HTML templates require a patched stable Go runtime: 1.26.11 or 1.27.4 and later supported releases")); }
+  if (!secureHTMLTemplateVersion(value)) { return fail(errors.New("HTML templates require a patched stable Go runtime: 1.26.12 or 1.27.5 and later supported releases")); }
   return ok();
 }
 
@@ -7706,6 +7706,18 @@ export class LocalStorageStore {
     return StorageStore { get: this.get, put: this.put, remove: this.remove, url: this.url };
   }
 
+  private function checkMissingParents(key: bstring): Result<void> {
+    // Some filesystems report a missing path when an ancestor is a regular file.
+    for (let parent = pathpkg.Dir(key); parent != "."; parent = pathpkg.Dir(parent)) {
+      const [entry, failure] = this.root.Stat(parent);
+      if (errors.Is(failure, os.ErrNotExist)) { continue; }
+      if (failure != nil) { return fail(failure); }
+      if (!entry.IsDir()) { return fail(errors.New("storage key parent is not a directory")); }
+      break;
+    }
+    return ok();
+  }
+
   public function get(context: contextpkg.Context, key: bstring): Result<StorageRead> {
     validateStorageKey(key)?;
     checkStorageContext(context)?;
@@ -7713,7 +7725,10 @@ export class LocalStorageStore {
     if (this.closed) { return fail(errors.New("storage store is closed")); }
     checkStorageContext(context)?;
     const [file, openError] = this.root.Open(key);
-    if (errors.Is(openError, os.ErrNotExist)) { return ok(new StorageRead(nil, false)); }
+    if (errors.Is(openError, os.ErrNotExist)) {
+      this.checkMissingParents(key)?;
+      return ok(new StorageRead(nil, false));
+    }
     if (openError != nil) { return fail(openError); }
     defer file.Close();
     const [contents, readError] = io.ReadAll(io.LimitReader(file, int64(maximumStoredFileBytes) + 1));
@@ -7752,7 +7767,8 @@ export class LocalStorageStore {
     if (this.closed) { return fail(errors.New("storage store is closed")); }
     checkStorageContext(context)?;
     const err = this.root.Remove(key);
-    if (err != nil && !errors.Is(err, os.ErrNotExist)) { return fail(err); }
+    if (errors.Is(err, os.ErrNotExist)) { return this.checkMissingParents(key); }
+    if (err != nil) { return fail(err); }
     return ok();
   }
 

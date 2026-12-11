@@ -6,7 +6,9 @@ work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT HUP INT TERM
 keika_command=${KEIKA:-keika}
 cli=${KRANBELK_CLI_BINARY:-"$work_dir/kranbelk"}
-if [ -z "${KRANBELK_CLI_BINARY:-}" ]; then (cd "$project_dir" && "$keika_command" build -o "$cli" cmd/kranbelk/main.km); fi
+if [ -z "${KRANBELK_CLI_BINARY:-}" ]; then
+  (cd "$project_dir" && "$keika_command" deps lock && "$keika_command" build -o "$cli" cmd/kranbelk/main.km)
+fi
 mkdir -p "$work_dir/library" "$work_dir/redis-client" "$work_dir/redis-lease" "$work_dir/cron" "$work_dir/bin"
 cp "$project_dir/kranbelk.km" "$project_dir/go.mod" "$project_dir/kinmokusei.toml" "$project_dir/kinmokusei.lock" "$project_dir/LICENSE" "$work_dir/library/"
 for adapter in redis-client redis-lease cron; do
@@ -19,8 +21,8 @@ sed 's/go-version = "1.25"/go-version = "1.26.0"/' kinmokusei.toml > "$work_dir/
 mv "$work_dir/manifest" kinmokusei.toml
 printf 'module example.com/scheduler-lease-cli\n\ngo 1.26.0\n' > go.mod
 "$keika_command" deps remove github.com/puffball1567/kranbelk
-"$keika_command" deps add --offline --replace ../library github.com/puffball1567/kranbelk@v0.1.0
-for adapter in redis-client redis-lease cron; do "$keika_command" deps add --offline --replace "../$adapter" "github.com/puffball1567/kranbelk/adapters/$adapter@v0.1.0"; done
+"$keika_command" deps add --replace ../library github.com/puffball1567/kranbelk@v0.1.0
+for adapter in redis-client redis-lease cron; do "$keika_command" deps add --replace "../$adapter" "github.com/puffball1567/kranbelk/adapters/$adapter@v0.1.0"; done
 "$keika_command" deps lock
 test_dir=$work_dir
 . "$project_dir/scripts/compiler_cache.sh"
@@ -50,6 +52,10 @@ for backend in interval cron; do
   KRANBELK_SCHEDULER_LEASE_PREFIX="kranbelk-scheduler-${work_dir##*/}-$backend"
   KRANBELK_SCHEDULER_LEASE_NAME=main
   KRANBELK_SCHEDULER_LEASE_DURATION=1s
+  # Leave room for a TLS handshake under the race detector.
+  case "$KRANBELK_REDIS_URL" in
+    rediss://*) KRANBELK_SCHEDULER_LEASE_DURATION=3s ;;
+  esac
   KRANBELK_SCHEDULER_LEASE_TIMEOUT=10s
   KRANBELK_SCHEDULER_TEST_BINARY="$work_dir/bin/$backend"
   KRANBELK_SCHEDULER_TEST_CLI=$cli

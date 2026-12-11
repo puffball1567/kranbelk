@@ -22,8 +22,8 @@ it is not bundled with Kranbelk.
 | [gorm.io/driver/postgres](https://github.com/go-gorm/postgres) | v1.6.3 | [MIT](https://github.com/go-gorm/postgres/blob/v1.6.3/License) |
 | [gorm.io/driver/sqlite](https://github.com/go-gorm/sqlite) | v1.6.0 | [MIT](https://github.com/go-gorm/sqlite/blob/v1.6.0/License) |
 | [mattn/go-sqlite3](https://github.com/mattn/go-sqlite3) (SQLite dialect dependency) | v1.14.22 | [MIT](https://github.com/mattn/go-sqlite3/blob/v1.14.22/LICENSE) |
-| [golang.org/x/text](https://pkg.go.dev/golang.org/x/text) (security floor) | v0.42.0 (framework), v0.41.0 (GORM) | [BSD-3-Clause](https://go.googlesource.com/text/+/refs/tags/v0.42.0/LICENSE) |
-| [golang.org/x/net](https://pkg.go.dev/golang.org/x/net) (security floor) | v0.60.0 | [BSD-3-Clause](https://go.googlesource.com/net/+/refs/tags/v0.60.0/LICENSE) |
+| [golang.org/x/text](https://pkg.go.dev/golang.org/x/text) (security floor) | v0.44.0 (framework), v0.41.0 (GORM) | [BSD-3-Clause](https://go.googlesource.com/text/+/refs/tags/v0.44.0/LICENSE) |
+| [golang.org/x/net](https://pkg.go.dev/golang.org/x/net) (security floor) | v0.64.0 | [BSD-3-Clause](https://go.googlesource.com/net/+/refs/tags/v0.64.0/LICENSE) |
 | [quic-go](https://github.com/quic-go/quic-go) (security floor) | v0.59.1 | [MIT](https://github.com/quic-go/quic-go/blob/v0.59.1/LICENSE) |
 | [govulncheck](https://pkg.go.dev/golang.org/x/vuln/cmd/govulncheck) (development/CI only) | v1.9.0 | [BSD-3-Clause](https://go.googlesource.com/vuln/+/refs/tags/v1.9.0/LICENSE) |
 | [modernc.org/sqlite](https://gitlab.com/cznic/sqlite) (adapter test driver) | v1.41.0 | [BSD-3-Clause](https://gitlab.com/cznic/sqlite/-/blob/v1.41.0/LICENSE) |

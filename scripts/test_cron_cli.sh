@@ -13,8 +13,8 @@ sed 's@= "../.."@= "../library"@' "$project_dir/adapters/cron/kinmokusei.toml" >
 "$cli" new "$test_dir/app" --module example.com/cron-cli
 cd "$test_dir/app"
 "$keika_command" deps remove github.com/puffball1567/kranbelk
-"$keika_command" deps add --offline --replace ../library github.com/puffball1567/kranbelk@v0.1.0
-"$keika_command" deps add --offline --replace ../adapter github.com/puffball1567/kranbelk/adapters/cron@v0.1.0
+"$keika_command" deps add --replace ../library github.com/puffball1567/kranbelk@v0.1.0
+"$keika_command" deps add --replace ../adapter github.com/puffball1567/kranbelk/adapters/cron@v0.1.0
 cp app/scheduler.km "$test_dir/templates/interval.km"
 "$cli" make scheduler --backend cron --timezone Asia/Tokyo --force
 cp app/scheduler.km "$test_dir/templates/cron.km"

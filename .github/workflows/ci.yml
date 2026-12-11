@@ -55,11 +55,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            go: "1.26.x"
+            go: "1.26.12"
           - os: macos-latest
-            go: "1.26.x"
+            go: "1.26.12"
           - os: windows-latest
-            go: "1.26.x"
+            go: "1.26.12"
           - os: ubuntu-latest
             go: stable
     runs-on: ${{ matrix.os }}
@@ -68,7 +68,17 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
+          check-latest: true
           cache: false
+      - name: Use workspace drive for Windows build inputs
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          build_dir="$(cygpath -u "$RUNNER_TEMP")/kranbelk-build"
+          mkdir -p "$build_dir/go-mod" "$build_dir/tmp"
+          go_modules="$(cygpath -w "$build_dir/go-mod")"
+          go_tmp="$(cygpath -w "$build_dir/tmp")"
+          printf 'GOMODCACHE=%s\nTEMP=%s\nTMP=%s\nTMPDIR=%s\n' "$go_modules" "$go_tmp" "$go_tmp" "$build_dir/tmp" >> "$GITHUB_ENV"
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
       - name: Test
@@ -101,7 +111,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
@@ -123,7 +133,7 @@ jobs:
         run: CGO_ENABLED=0 KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_shared_cache.sh
       - name: Refuse HTML rendering on unsupported Go
         run: |
-          GOTOOLCHAIN=go1.26.10 KRANBELK_HTML_RUNTIME_EXPECT=deny KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_html_template_runtime.sh
+          GOTOOLCHAIN=go1.26.11 KRANBELK_HTML_RUNTIME_EXPECT=deny KEIKA="$(go env GOPATH)/bin/keika" sh scripts/test_html_template_runtime.sh
 
   gorm-adapter:
     needs: classify-flow
@@ -134,7 +144,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Test GORM adapter independently of Kinmokusei
         run: go test -race ./...
@@ -154,7 +164,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
@@ -170,7 +180,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
@@ -183,12 +193,12 @@ jobs:
     needs: classify-flow
     if: ${{ needs.classify-flow.outputs.mode == 'full' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - uses: actions/setup-node@v4
         with:
@@ -217,7 +227,7 @@ jobs:
           path: integration-sources/vasest
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12
@@ -234,7 +244,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.x"
+          go-version: "1.26.12"
           cache: false
       - name: Install Kinmokusei
         run: go install github.com/puffball1567/kinmokusei/cmd/keika@v0.4.12

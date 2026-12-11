@@ -8,7 +8,7 @@ keika_command=${KEIKA:-keika}
 PATH="$(go env GOROOT)/bin:$PATH"
 export PATH
 cd "$project_dir"
-cli=${KRANBELK_CLI_BINARY:-$test_dir/kranbelk}
+cli=${KRANBELK_CLI_BINARY:-$test_dir/kranbelk$(go env GOEXE)}
 if [ -z "${KRANBELK_CLI_BINARY:-}" ]; then
   "$keika_command" build -o "$cli" cmd/kranbelk/main.km
 fi

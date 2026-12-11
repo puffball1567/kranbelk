@@ -647,6 +647,55 @@ func TestOutboxRunPollingDrainCancellationAndFailure(t *testing.T) {
 	}
 }
 
+func TestOutboxRunCancelsAfterEmptyPoll(t *testing.T) {
+	f := newOutboxFixture(t, defaultOutboxOptions())
+	pool, err := f.db.Native()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	polling := make(chan struct{})
+	var firstPoll sync.Once
+	clock := f.box.clock
+	f.box.clock = func() time.Time {
+		firstPoll.Do(func() { close(polling) })
+		return clock()
+	}
+	finished := make(chan error, 1)
+	go func() {
+		finished <- f.box.Run(ctx, time.Minute, func(context.Context, string, *Job) error {
+			return errors.New("empty outbox invoked delivery")
+		})
+	}()
+	select {
+	case <-polling:
+	case err := <-finished:
+		t.Fatalf("runner stopped before polling: %v", err)
+	case <-ctx.Done():
+		t.Fatal("runner did not poll")
+	}
+	// Wait for the empty claim transaction to finish before interrupting the interval.
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for pool.Stats().InUse != 0 {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("empty poll did not release its SQL connection")
+		}
+	}
+	cancel()
+	select {
+	case err := <-finished:
+		if err != context.Canceled {
+			t.Fatalf("idle runner returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle runner did not stop after cancellation")
+	}
+}
+
 func TestOutboxPureCancellationPreservesErrorIdentity(t *testing.T) {
 	for _, returnError := range []bool{false, true} {
 		f := newOutboxFixture(t, defaultOutboxOptions())
